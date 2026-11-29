@@ -46,45 +46,40 @@ pipeline {
             steps {
                 script {
                     if (!params.PUBLISH) {
-                        echo "PUBLISH is off: nothing built, no build pod. To push an image, Build with Parameters with PUBLISH set and NAME set to this branch lane (now: ${params.NAME ?: 'glm53'})."
+                        echo "PUBLISH is off: nothing built, no build pod. To push an image, Build with Parameters with PUBLISH set and NAME set to this branch's lane (now: ${params.NAME ?: 'glm53'})."
                     } else {
-                        // Order matters. Declarative enters a stage's `options`
-                        // and `agent` before its `when` unless `beforeOptions`/
-                        // `beforeAgent` say otherwise, so an idle run took the
-                        // lane lock and provisioned the fat pod just to skip
-                        // the stage. Here the wait and the pod are explicit: no
-                        // pod and no lock unless PUBLISH is on, and the lock
-                        // always precedes the pod, so a second lane queues
-                        // without one and never parks in the entrypoint flock,
-                        // where the kubernetes plugin would delete it after
-                        // 1000s without a connection. The entrypoint flock
-                        // stays as the backstop that does not depend on this
-                        // file.
+                        // Order matters, so this stage stays scripted to
+                        // express the exact nesting: no lock and no pod unless
+                        // PUBLISH is on, and lock precedes timeout precedes
+                        // node (which declarative stage options/agent cannot
+                        // nest). A waiting lane therefore queues with no pod
+                        // (never parking in the entrypoint flock, where the
+                        // kubernetes plugin would delete it after 1000s without
+                        // a connection), and once the lock is held both pod
+                        // startup and the build are bounded by the timeout. The
+                        // entrypoint flock stays as the backstop that does not
+                        // depend on this file.
                         lock('vllm-build-cache') {
-                            node('vllm-build') {
-                                // The workflow's timeout-minutes: 300, with
-                                // room; inside the lock and node so a queued
-                                // lane keeps its full build budget while
-                                // waiting for vllm-build-cache. The pod's
-                                // activeDeadlineSeconds (21600s) is the outer
-                                // bound once the pod starts.
-                                timeout(time: 330, unit: 'MINUTES') {
+                            // The workflow's timeout-minutes: 300, with room;
+                            // inside the lock so a queued lane keeps its full
+                            // budget while waiting for vllm-build-cache, and
+                            // outside node so pod provisioning is bounded while
+                            // the lock is held. The pod's activeDeadlineSeconds
+                            // (21600s) is the outer bound once the pod starts.
+                            timeout(time: 330, unit: 'MINUTES') {
+                                node('vllm-build') {
                                     def scmVars = checkout scm
                                     withEnv(["GIT_COMMIT=${scmVars?.GIT_COMMIT ?: ''}"]) {
                                         sh '''#!/bin/sh
                         set -eu
                         : "${GIT_COMMIT:?GIT_COMMIT must be set}"
                         SHA=$(printf %s "$GIT_COMMIT" | cut -c1-9)
-                        : "${SHA:?SHA must be non-empty}"
                         IMG="k8s-w-5.lan:5000/vllm-backport/${NAME}:${SHA}-serve"
 
-                        # The registry cache needs a buildx driver that can export
-                        # it (the default docker driver cannot). The builder config
-                        # is the agent image one, /etc/buildkit/buildkitd.toml:
-                        # plain HTTP to both zot names, and the 140 GiB layer-cache
-                        # cap with the disk sum it comes from. At 40 GiB the GC
-                        # evicted the compiled CUDA layer and the ccache mount after
-                        # every build, so every rebuild recompiled csrc (~30 min).
+                        # The buildx container driver reads /etc/buildkit/buildkitd.toml
+                        # from the agent image (plain HTTP to both zot names, and the
+                        # 140 GiB layer-cache cap; see artlair/jenkins
+                        # docker/buildkitd.toml for the disk sum and eviction history).
                         #
                         # Recreate the builder container each run so the current
                         # config always applies. Its state volume is named after the
