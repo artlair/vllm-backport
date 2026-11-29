@@ -68,18 +68,21 @@ pipeline {
                         # CUDA layer and the ccache mount after every build, so
                         # every rebuild recompiled csrc (~30 min). 140 GiB holds
                         # a full build with headroom.
-                        cat > /tmp/buildkitd.toml <<'EOF'
-                        [registry."zot.apps.lan"]
-                          http = true
+                        # Flush left, every line: a heredoc delimiter has to
+                        # start at column 0 and Groovy keeps this string's
+                        # indentation.
+cat > /tmp/buildkitd.toml <<'EOF'
+[registry."zot.apps.lan"]
+  http = true
 
-                        [registry."k8s-w-5.lan:5000"]
-                          http = true
+[registry."k8s-w-5.lan:5000"]
+  http = true
 
-                        [worker.oci]
-                          [[worker.oci.gcpolicy]]
-                            keepBytes = 150323855360
-                            all = true
-                        EOF
+[worker.oci]
+  [[worker.oci.gcpolicy]]
+    keepBytes = 150323855360
+    all = true
+EOF
                         # Recreate the builder container each run so the current
                         # toml always applies. Its state volume is named after
                         # the builder and survives docker rm -f, which is how
