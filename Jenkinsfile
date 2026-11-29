@@ -61,7 +61,7 @@ pipeline {
 
                     # The registry cache needs a buildx driver that can
                     # export it (the default docker driver cannot). The
-                    # builder config is the agent image's
+                    # builder config is in the agent image:
                     # (/etc/buildkit/buildkitd.toml): plain HTTP to both
                     # zot names, and the 140 GiB layer-cache cap with the
                     # disk sum it comes from. At 40 GiB the GC evicted the
@@ -77,16 +77,16 @@ pipeline {
                       --config /etc/buildkit/buildkitd.toml >/dev/null
                     docker buildx inspect --bootstrap zotbuilder >/dev/null 2>&1
 
-                    # sm86 only: the fleet's GPUs (RTX 3090, A6000) are all
+                    # sm86 only: every fleet GPU (RTX 3090, A6000) is
                     # SM86, and the upstream sm80/sm89 matrix would triple
                     # build time for hardware nobody here runs.
                     #
-                    # Push hardened: buildkit's chunked blob uploads through
-                    # Traefik occasionally trip zot's upload-session range
+                    # Push hardened: buildkit chunked blob uploads through
+                    # Traefik occasionally trip zot upload-session range
                     # checks, so retry the --push, then fall back to loading
                     # the image into the daemon and docker push. The rebuild
                     # after a failed push comes from the local cache.
-                    # --provenance/--sbom off: buildx's attestation
+                    # --provenance/--sbom off: buildx attestation
                     # manifests make the image an OCI index that zot rejects
                     # with 415, and the docker-push fallback inherits one
                     # when the image is loaded.
