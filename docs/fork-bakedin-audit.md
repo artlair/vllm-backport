@@ -4,7 +4,7 @@ Full delta = 124 files. Rerun `python3` coverage check after any rebase.
 
 - 110 files: >=90% of fork-added lines present verbatim on master.
 - Justified exceptions (feature present in different form, or superseded):
-  - `.github/workflows.disabled/{notify-ci-authorized,pre-commit,record-ci-approval}.yml` — upstream's newer copies, parked disabled (policy: only docker-publish active).
+  - `.github/workflows.disabled/{notify-ci-authorized,pre-commit,record-ci-approval}.yml`: upstream's newer copies, parked disabled (policy: no GitHub workflow is active, the image lane is `Jenkinsfile`; `matchers/` and `scripts/` stay because they are upstream-owned and deleting them conflicts on sync, and some parked workflows still reference them).
   - `vllm/v1/worker/gpu/pp_utils.py` — fork's pre-PR46994 draft-token broadcast; superseded by PR46994's broadcast_draft (ported).
   - `vllm/v1/worker/utils.py` — fork's chunk-based zeroer kernel superseded by upstream's segment kernel; the fork's GROUP-SCOPED dispatch (#50576) re-implemented on top (`_group_meta`, `zero_block_ids(list[list[int]])`, `build_meta`).
   - `vllm/v1/worker/gpu/sample/gumbel.py` + `rejection_sampler_utils.py` — #50843 argmax clamps ported; surrounding old-structure lines superseded.
