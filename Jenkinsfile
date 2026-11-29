@@ -26,10 +26,14 @@ pipeline {
         // The workflow's timeout-minutes: 300, with room; the pod's own
         // activeDeadlineSeconds is the outer bound.
         timeout(time: 330, unit: 'MINUTES')
-        // One build per branch; the lockable resource below is what serialises
-        // across branches, since every lane shares one dockerd root.
         disableConcurrentBuilds()
         buildDiscarder(logRotator(numToKeepStr: '20'))
+        // Every lane shares one dockerd root on the agent, and only one build
+        // may hold it. Pipeline-level, not in `steps`: this way the build
+        // queues here and no pod is created (and left waiting) until the
+        // scratch is free. The image's entrypoint flocks it too, as the
+        // backstop that does not depend on this file.
+        lock('vllm-build-cache')
     }
     parameters {
         booleanParam(name: 'PUBLISH',
@@ -49,106 +53,84 @@ pipeline {
         stage('build and push') {
             when { expression { params.PUBLISH } }
             steps {
-                // One dockerd root for every build: a second pod must not
-                // start its daemon over one a build is using. The image
-                // entrypoint takes the same lock with flock, so this is the
-                // queue in front of it, not the only guard.
-                lock('vllm-build-cache') {
-                    sh '''#!/bin/sh
-                        set -eu
-                        NAME="$NAME"
-                        SHA=$(printf %s "$GIT_COMMIT" | cut -c1-9)
-                        IMG="k8s-w-5.lan:5000/vllm-backport/${NAME}:${SHA}-serve"
+                sh '''#!/bin/sh
+                    set -eu
+                    NAME="$NAME"
+                    SHA=$(printf %s "$GIT_COMMIT" | cut -c1-9)
+                    IMG="k8s-w-5.lan:5000/vllm-backport/${NAME}:${SHA}-serve"
 
-                        # The registry cache needs a buildx driver that can
-                        # export it (the default docker driver cannot). Plain
-                        # HTTP to both zot names (self-signed TLS is skipped
-                        # that way), and the GC policy keeps the persistent
-                        # scratch bounded: at 40 GiB the GC evicted the compiled
-                        # CUDA layer and the ccache mount after every build, so
-                        # every rebuild recompiled csrc (~30 min). 140 GiB holds
-                        # a full build with headroom.
-                        # Flush left, every line: a heredoc delimiter has to
-                        # start at column 0 and Groovy keeps this string's
-                        # indentation.
-cat > /tmp/buildkitd.toml <<'EOF'
-[registry."zot.apps.lan"]
-  http = true
+                    # The registry cache needs a buildx driver that can
+                    # export it (the default docker driver cannot). The
+                    # builder config is the agent image's
+                    # (/etc/buildkit/buildkitd.toml): plain HTTP to both
+                    # zot names, and the 140 GiB layer-cache cap with the
+                    # disk sum it comes from. At 40 GiB the GC evicted the
+                    # compiled CUDA layer and the ccache mount after every
+                    # build, so every rebuild recompiled csrc (~30 min).
+                    # Recreate the builder container each run so the current
+                    # toml always applies. Its state volume is named after
+                    # the builder and survives docker rm -f, which is how
+                    # the cache persists; docker buildx rm would delete it.
+                    docker rm -f buildx_buildkit_zotbuilder0 >/dev/null 2>&1 || true
+                    docker buildx create --use --name zotbuilder \
+                      --driver-opt network=host \
+                      --config /etc/buildkit/buildkitd.toml >/dev/null
+                    docker buildx inspect --bootstrap zotbuilder >/dev/null 2>&1
 
-[registry."k8s-w-5.lan:5000"]
-  http = true
+                    # sm86 only: the fleet's GPUs (RTX 3090, A6000) are all
+                    # SM86, and the upstream sm80/sm89 matrix would triple
+                    # build time for hardware nobody here runs.
+                    #
+                    # Push hardened: buildkit's chunked blob uploads through
+                    # Traefik occasionally trip zot's upload-session range
+                    # checks, so retry the --push, then fall back to loading
+                    # the image into the daemon and docker push. The rebuild
+                    # after a failed push comes from the local cache.
+                    # --provenance/--sbom off: buildx's attestation
+                    # manifests make the image an OCI index that zot rejects
+                    # with 415, and the docker-push fallback inherits one
+                    # when the image is loaded.
+                    push_ok=0
+                    for i in 1 2 3; do
+                      if docker buildx build \
+                        --provenance=false --sbom=false \
+                        --file docker/Dockerfile \
+                        --target vllm-openai-ray \
+                        --build-arg torch_cuda_arch_list="8.6" \
+                        --build-arg max_jobs="$(nproc)" \
+                        --build-arg nvcc_threads=1 \
+                        --tag "${IMG}" \
+                        --push \
+                        .
+                      then push_ok=1; break; fi
+                      echo "buildx push attempt ${i} failed"; sleep 60
+                    done
+                    if [ "${push_ok}" != "1" ]; then
+                      echo "falling back to docker push via the daemon"
+                      docker buildx build --provenance=false --sbom=false \
+                        --file docker/Dockerfile --target vllm-openai-ray \
+                        --build-arg torch_cuda_arch_list="8.6" \
+                        --build-arg max_jobs="$(nproc)" --build-arg nvcc_threads=1 \
+                        --load --tag "${IMG}" .
+                      for i in 1 2 3; do
+                        if docker push "${IMG}"; then push_ok=1; break; fi
+                        echo "docker push attempt ${i} failed"; sleep 60
+                      done
+                    fi
+                    [ "${push_ok}" = "1" ]
 
-[worker.oci]
-  [[worker.oci.gcpolicy]]
-    keepBytes = 150323855360
-    all = true
-EOF
-                        # Recreate the builder container each run so the current
-                        # toml always applies. Its state volume is named after
-                        # the builder and survives docker rm -f, which is how
-                        # the cache persists; docker buildx rm would delete it.
-                        docker rm -f buildx_buildkit_zotbuilder0 >/dev/null 2>&1 || true
-                        docker buildx create --use --name zotbuilder \
-                          --driver-opt network=host --config /tmp/buildkitd.toml >/dev/null
-                        docker buildx inspect --bootstrap zotbuilder >/dev/null 2>&1
-
-                        # sm86 only: the fleet's GPUs (RTX 3090, A6000) are all
-                        # SM86, and the upstream sm80/sm89 matrix would triple
-                        # build time for hardware nobody here runs.
-                        #
-                        # Push hardened: buildkit's chunked blob uploads through
-                        # Traefik occasionally trip zot's upload-session range
-                        # checks, so retry the --push, then fall back to loading
-                        # the image into the daemon and docker push. The rebuild
-                        # after a failed push comes from the local cache.
-                        # --provenance/--sbom off: buildx's attestation
-                        # manifests make the image an OCI index that zot rejects
-                        # with 415, and the docker-push fallback inherits one
-                        # when the image is loaded.
-                        push_ok=0
-                        for i in 1 2 3; do
-                          if docker buildx build \
-                            --provenance=false --sbom=false \
-                            --file docker/Dockerfile \
-                            --target vllm-openai-ray \
-                            --build-arg torch_cuda_arch_list="8.6" \
-                            --build-arg max_jobs="$(nproc)" \
-                            --build-arg nvcc_threads=1 \
-                            --tag "${IMG}" \
-                            --push \
-                            .
-                          then push_ok=1; break; fi
-                          echo "buildx push attempt ${i} failed"; sleep 60
-                        done
-                        if [ "${push_ok}" != "1" ]; then
-                          echo "falling back to docker push via the daemon"
-                          docker buildx build --provenance=false --sbom=false \
-                            --file docker/Dockerfile --target vllm-openai-ray \
-                            --build-arg torch_cuda_arch_list="8.6" \
-                            --build-arg max_jobs="$(nproc)" --build-arg nvcc_threads=1 \
-                            --load --tag "${IMG}" .
-                          for i in 1 2 3; do
-                            if docker push "${IMG}"; then push_ok=1; break; fi
-                            echo "docker push attempt ${i} failed"; sleep 60
-                          done
-                        fi
-                        [ "${push_ok}" = "1" ]
-
-                        echo "pushed ${IMG} (pullable as zot.lan/vllm-backport/${NAME}:${SHA}-serve)"
-                    '''
-                }
+                    echo "pushed ${IMG} (pullable as zot.lan/vllm-backport/${NAME}:${SHA}-serve)"
+                '''
             }
         }
         stage('smoke check') {
             when { expression { params.PUBLISH } }
             steps {
-                lock('vllm-build-cache') {
-                    sh '''#!/bin/sh
-                        set -eu
-                        SHA=$(printf %s "$GIT_COMMIT" | cut -c1-9)
-                        curl -sk "https://zot.lan/v2/vllm-backport/${NAME}/tags/list" | grep -o "${SHA}-serve"
-                    '''
-                }
+                sh '''#!/bin/sh
+                    set -eu
+                    SHA=$(printf %s "$GIT_COMMIT" | cut -c1-9)
+                    curl -sk "https://zot.lan/v2/vllm-backport/${NAME}/tags/list" | grep -o "${SHA}-serve"
+                '''
             }
         }
     }
