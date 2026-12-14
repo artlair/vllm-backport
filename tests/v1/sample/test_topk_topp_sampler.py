@@ -1216,16 +1216,39 @@ class TestTritonTopkTopp:
 
         # At the last FP32 probability below one, reducing these weights in
         # FP32 first can either round away the tail or keep all of it.
-        logits = torch.full((2, 65537), -torch.inf)
+        logits = torch.full((4, 65537), -torch.inf)
         logits[:, 0] = 0
         logits[0, 1:3] = -16.6
         logits[0, 17:30] = -22
         indices = [2**i for i in range(12)]
         logits[1, indices] = -16.64
-        p = torch.full((2,), 1 - 2**-24)
-        result = apply_top_k_top_p_triton(logits, None, p)
+        # A window larger than the tiers, then a tie too large to gather.
+        logits[2, 1:400] = -10
+        logits[2, 400:402] = -16.6
+        logits[2, 402:415] = -22
+        logits[3, 1:5000] = -16.64
+        k = torch.tensor([65537, 65537, 500, 65537], dtype=torch.int32)
+        p = torch.full((4,), 1 - 2**-24)
+        result = apply_top_k_top_p_triton(logits, k, p)
         assert result[0].isfinite().nonzero().flatten().tolist() == [0, 1, 2]
         assert result[1].isfinite().nonzero().flatten().tolist() == [0, *indices[:-1]]
+        assert result[2].isfinite().nonzero().flatten().tolist() == list(range(402))
+        assert result[3].isfinite().nonzero().flatten().tolist() == list(range(4999))
+
+    def test_near_one_rising_max_across_blocks(self):
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        row = torch.full((129280,), -torch.inf)
+        row[:3000] = 0
+        row[3000:3900] = -12
+        for i in range(1, 5):
+            row[4096 * i] = 1e-5 * i
+        p = torch.full((80,), 1 - 2**-24)
+        # Batch size changes the split count and which maxima each split sees.
+        batch = apply_top_k_top_p_triton(row.repeat(80, 1), None, p)
+        single = apply_top_k_top_p_triton(row.view(1, -1), None, p[:1])
+        assert single.isfinite().sum().item() == 3875
+        torch.testing.assert_close(batch, single.expand_as(batch))
 
     def test_tier_keeps_contiguous_prefix_across_calls(self):
         from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton

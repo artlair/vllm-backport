@@ -3,7 +3,7 @@
 """Top-k/top-p masking of FP32 logits through group maxima, in two launches.
 
 1. Levels (rows x splits): stream each row once and write the max of every group of
-   16 logits (level 1) and of every 256 (level 2), the row max, and the sum of exp.
+   16 logits (level 1), of every 256 (level 2), and of the split.
    No compaction, so it runs close to the streaming bandwidth.
 2. One persistent cooperative kernel, with phases separated by grid barriers:
    a. Select (per row): exact selection through the levels, in one tier of 32, 64,
@@ -315,7 +315,7 @@ def buffers(device: torch.device, rows: int, vocab: int) -> dict[str, torch.Tens
 
 
 def allocate(device: torch.device, rows: int, vocab: int) -> dict[str, torch.Tensor]:
-    """Level 1 and 2 maxima, (max, sum of exp) per split and per row, row states, kept
+    """Level 1, 2 and split maxima, (max, sum of exp) per row, row states, kept
     keys, histograms, per-row gather scratch, windows, gather counts and masses, spans
     (top, floor, scale, flag) with the count and mass above (and mass below) them, the
     best logit in their open last bin and the lowest finite logit, the rows queued for
@@ -326,7 +326,7 @@ def allocate(device: torch.device, rows: int, vocab: int) -> dict[str, torch.Ten
     return dict(
         level1=empty(rows * triton.cdiv(vocab, 16), dtype=torch.float32),
         level2=empty(rows * triton.cdiv(vocab, 256), dtype=torch.float32),
-        stats=empty(rows * MAX_SPLITS * 2, dtype=torch.float64),
+        stats=empty(rows * MAX_SPLITS, dtype=torch.float32),
         row_stats=empty(rows * 2, dtype=torch.float64),
         state=empty(rows, dtype=torch.int32),
         kept=empty(rows * KEPT, dtype=torch.int64),
@@ -391,12 +391,10 @@ def _levels_kernel(
         return
     level1_row = level1_ptr + row.to(tl.int64) * groups
     level2_row = level2_ptr + row.to(tl.int64) * supergroups
-    with_sum = (p < 1.0) & (k >= vocab)
     offs = tl.arange(0, BLOCK)
     lo = split * chunk
     hi = tl.minimum(lo + chunk, vocab)
     row_max = LOWEST
-    row_sum = (lo * 0).to(tl.float64)
     for start in range(lo, hi, BLOCK):
         idx = start + offs
         x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
@@ -410,14 +408,8 @@ def _levels_kernel(
         supergroup = start // 256 + tl.arange(0, BLOCK // 256)
         supergroup_max = tl.max(tl.reshape(group_max, [BLOCK // 256, 16]), 1)
         tl.store(level2_row + supergroup, supergroup_max, mask=supergroup < supergroups)
-        new_max = tl.maximum(row_max, tl.max(supergroup_max))
-        if with_sum:
-            rescale = tl.exp(row_max - new_max).to(tl.float64)
-            row_sum = row_sum * rescale + tl.sum(tl.exp(x - new_max).to(tl.float64))
-        row_max = new_max
-    program = row * MAX_SPLITS + split
-    tl.store(stats_ptr + 2 * program, tl.cast(row_max, tl.float64))
-    tl.store(stats_ptr + 2 * program + 1, row_sum)
+        row_max = tl.maximum(row_max, tl.max(supergroup_max))
+    tl.store(stats_ptr + row * MAX_SPLITS + split, row_max)
 
 
 @triton.jit(do_not_specialize=FILTER_INTS)
@@ -677,11 +669,21 @@ def _select_row(
     resolved = noop
     kept = -1
     if not noop:
-        row_max, row_sum = _row_stats(stats_ptr, row, splits, MAX_SPLITS)
+        split = tl.arange(0, MAX_SPLITS)
+        maxima = tl.load(
+            stats_ptr + row * MAX_SPLITS + split, mask=split < splits, other=LOWEST
+        )
+        row_max = tl.max(maxima)
+        row_ptr = logits_ptr + row.to(tl.int64) * stride
+        row_sum = (row * 0).to(tl.float64)
+        if no_k and row_max != float("inf"):
+            # Use the same final maximum as every prefix weight. Rescaling
+            # intermediate sums changes near-one cuts when split counts vary.
+            row_sum = _bounded_mass(row_ptr, vocab, 0, 0, row_max, 4096)
         tl.store(row_stats_ptr + 2 * row, row_max.to(tl.float64))
         tl.store(row_stats_ptr + 2 * row + 1, row_sum)
         args = (
-            logits_ptr + row.to(tl.int64) * stride,
+            row_ptr,
             level1_ptr + row.to(tl.int64) * groups,
             kept_ptr + row.to(tl.int64) * KEPT,
             level2_ptr + row.to(tl.int64) * supergroups,
@@ -956,8 +958,8 @@ def _histogram(
             _track_tail(row_ptr, tail_row, top, scale, lo, hi, BINS, BLOCK)
     else:
         n_above = tl.zeros([BLOCK], tl.int32)
-        m_above = tl.zeros([BLOCK], tl.float32)
-        m_below = tl.zeros([BLOCK], tl.float32)
+        m_above = tl.zeros([BLOCK], tl.float64)
+        m_below = tl.zeros([BLOCK], tl.float64)
         for start in range(lo, hi, BLOCK):
             idx = start + offs
             x = x_next
@@ -976,9 +978,9 @@ def _histogram(
             m_below += tl.where((idx < hi) & (b > BINS), tl.exp(x - row_max), 0.0)
         n = tl.sum(n_above).to(tl.float64)
         tl.atomic_add(above_row, n, sem="relaxed", scope="gpu")
-        m = tl.sum(m_above).to(tl.float64)
+        m = tl.sum(m_above)
         tl.atomic_add(above_row + 1, m, sem="relaxed", scope="gpu")
-        m = tl.sum(m_below).to(tl.float64)
+        m = tl.sum(m_below)
         tl.atomic_add(above_row + 2, m, sem="relaxed", scope="gpu")
     if not DIRECT_HIST:
         tl.atomic_add(
@@ -1074,13 +1076,13 @@ def _plan_row(
     use_p = p < 1.0
     # Exact count and mass above the span (and mass below), in the first round none.
     # Masses are in units of exp(top - row max).
-    unit = tl.exp(row_max - top)
+    unit = tl.exp(row_max - top).to(tl.float64)
     mass_up = unit * 0.0
     mass_down = mass_up
     if not first:
         k -= tl.load(above_row, volatile=True).to(tl.int32)
-        mass_up = tl.load(above_row + 1, volatile=True).to(tl.float32) * unit
-        mass_down = tl.load(above_row + 2, volatile=True).to(tl.float32) * unit
+        mass_up = tl.load(above_row + 1, volatile=True) * unit
+        mass_down = tl.load(above_row + 2, volatile=True) * unit
     floor_w = tl.exp(floor - top)
     c = tl.arange(0, NC)
     j = c[:, None] * F + tl.arange(0, F)[None, :]
@@ -1106,9 +1108,9 @@ def _plan_row(
         )
     lo = tl.minimum(kb, BINS - 1)
     hi = lo
-    upper = tl.zeros([NC], tl.float32)
+    upper = tl.zeros([NC], tl.float64)
     lower = upper
-    total_lo = row_sum.to(tl.float32) * unit
+    total_lo = row_sum * unit
     total_hi = total_lo
     if use_p:
         upper = tl.sum(_weights(counts, j, 1, BINS, scale, floor_w), 1)
@@ -1261,7 +1263,7 @@ def _gather_window(
 def _weights(counts, j, KIND: tl.constexpr, BINS: tl.constexpr, scale, floor_w):
     """Per bin: the count (KIND 0), or bounds of its mass relative to the span's top,
     from above (1) or below (2, the last bin bounded by the span's floor)."""
-    c = counts.to(tl.float32)
+    c = counts.to(tl.float64)
     if KIND == 1:
         c = c * tl.exp(-j / scale)
     if KIND == 2:
@@ -1760,19 +1762,6 @@ def _row_params(k_ptr, p_ptr, row, vocab, has_k, has_p):
     if has_p:
         p = tl.load(p_ptr + row).to(tl.float32)
     return k, p
-
-
-@triton.jit
-def _row_stats(stats_ptr, row, splits, MAX_SPLITS: tl.constexpr):
-    """The row's max and sum of exp(logit - max), from the per-split partials."""
-    split = tl.arange(0, MAX_SPLITS)
-    program = row * MAX_SPLITS + split
-    split_max = tl.load(stats_ptr + 2 * program, mask=split < splits, other=LOWEST).to(
-        tl.float32
-    )
-    split_sum = tl.load(stats_ptr + 2 * program + 1, mask=split < splits, other=0.0)
-    row_max = tl.max(split_max)
-    return row_max, tl.sum(split_sum * tl.exp(split_max - row_max).to(tl.float64))
 
 
 @triton.jit
