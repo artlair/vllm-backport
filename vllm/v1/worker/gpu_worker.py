@@ -1069,6 +1069,7 @@ class Worker(WorkerBase):
             return nullcontext()
 
         # A scheduled step may start or stop the profiler and synchronize CUDA.
+        # During profiling, prioritize matching broadcasts over deferring them.
         if self.profiler.is_active:
             self._flush_pp_receives()
         self.profiler.step()
@@ -1234,6 +1235,10 @@ class Worker(WorkerBase):
                 )
             }
 
+        # Advance profiling before a blocking receive of activation metadata.
+        # Otherwise a peer waiting in profiler synchronization can be waiting
+        # for a broadcast this rank has yet to post.
+        profile_context = self.annotate_profile(scheduler_output)
         if forward_pass and not get_pp_group().is_first_rank:
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(
@@ -1261,7 +1266,7 @@ class Worker(WorkerBase):
                 comm_postprocess=comm_postprocess,
             )
 
-        with self.annotate_profile(scheduler_output):
+        with profile_context:
             if not self.use_v2_model_runner:
                 self.model_runner._pp_step_id = self._pp_step_id
             output = self.model_runner.execute_model(

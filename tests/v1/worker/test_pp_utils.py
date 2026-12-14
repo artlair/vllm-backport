@@ -1257,8 +1257,10 @@ def _nccl_relay_rank(rank: int, depth: int, port: int):
 
 
 @requires_cuda
-@pytest.mark.distributed(num_gpus=2)
-@pytest.mark.parametrize("depth", [2, 4, 6])
+@pytest.mark.parametrize(
+    "depth",
+    [pytest.param(d, marks=pytest.mark.distributed(num_gpus=d)) for d in (2, 4, 6)],
+)
 def test_deferred_receive_drains_before_nccl_idle(depth):
     """Wrap the PP queue, go idle and verify the last in-flight drafts."""
     from vllm.utils.network_utils import get_open_port
@@ -1281,10 +1283,17 @@ def test_worker_flushes_before_profiler_and_checkpoint(monkeypatch):
     monkeypatch.setattr(
         gpu_worker, "checkpoint_prepare_distributed_state", events.prepare
     )
+    worker.rank = 0
+    monkeypatch.setattr(
+        "vllm.distributed.utils.get_worker_rank_suffix", lambda **kw: "0"
+    )
+    worker.profile(is_start=True)
     worker.annotate_profile(None)
     worker.profile(is_start=False)
     worker.checkpoint_prepare()
     assert [call[0] for call in events.mock_calls] == [
+        "handler.flush_receives",
+        "profiler.start",
         "handler.flush_receives",
         "profiler.step",
         "handler.flush_receives",
@@ -1292,3 +1301,60 @@ def test_worker_flushes_before_profiler_and_checkpoint(monkeypatch):
         "handler.flush_receives",
         "prepare",
     ]
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_pp_profile_transition_before_activation_receive(pp_worker, active):
+    worker, group = pp_worker
+    del worker.annotate_profile
+    worker.use_v2_model_runner = True
+    worker.vllm_config.parallel_config.pipeline_parallel_size = 6
+    group.is_last_rank = False
+    events = Mock()
+    worker.model_runner.pp_handler = events.handler
+    worker.profiler = events.profiler
+    worker.profiler.is_active = active
+    worker.profiler.is_running = False
+    group.irecv_tensor_dict = events.receive
+    events.receive.return_value = ({"__pp_step_id__": 1}, [], [])
+    worker.execute_model(SimpleNamespace(total_num_scheduled_tokens=4))
+    expected = ["handler.flush_receives"] if active else []
+    assert [call[0] for call in events.mock_calls] == expected + [
+        "profiler.step",
+        "receive",
+    ]
+
+
+def test_pp_flush_before_sleep_wake_and_shutdown(monkeypatch):
+    worker = object.__new__(gpu_worker.Worker)
+    events = Mock()
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "synchronize", events.sync)
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda: (0, 0))
+    worker.synchronize_device()  # No runner yet.
+    worker.model_runner = SimpleNamespace(pp_handler=events.handler)
+    worker._sleep_mode_backend = events.backend
+    worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_nccl_comm_suspend=False)
+    )
+    worker._sleep_saved_buffers = {}
+    worker._sleep_saved_draft_buffers = {}
+    worker.sleep()
+    worker.wake_up()
+    assert [call[0] for call in events.mock_calls] == [
+        "sync",
+        "handler.flush_receives",
+        "sync",
+        "backend.suspend",
+        "sync",
+        "backend.resume",
+        "handler.flush_receives",
+        "sync",
+    ]
+    events.reset_mock()
+    monkeypatch.setattr(
+        gpu_worker.gc, "unfreeze", Mock(side_effect=RuntimeError("stop here"))
+    )
+    with pytest.raises(RuntimeError, match="stop here"):
+        worker.shutdown()
+    events.handler.flush_receives.assert_called_once_with()
