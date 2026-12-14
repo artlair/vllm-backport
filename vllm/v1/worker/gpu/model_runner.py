@@ -81,6 +81,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
     RoutedExpertsTensors,
 )
+from vllm.v1.sample.ops.topk_topp_sampler import warmup_top_k_top_p
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.worker.block_table import get_block_table_width
@@ -955,6 +956,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
         num_reqs = hidden_states.shape[0]
         logits = self.model.compute_logits(hidden_states)
+        # Profile the native filter even if the dummy batch takes FlashInfer.
+        # Verification can expand every request into a target plus K drafts.
+        config = self.vllm_config.scheduler_config
+        rows = min(
+            config.max_num_batched_tokens,
+            config.max_num_seqs * (1 + self.num_speculative_steps),
+        )
+        warmup_top_k_top_p(logits.device, rows, logits.shape[-1])
         dummy_input_batch = InputBatch.make_dummy(
             num_reqs, num_reqs, self.input_buffers
         )

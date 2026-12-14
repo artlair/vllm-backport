@@ -13,7 +13,7 @@ from vllm.platforms import CpuArchEnum, current_platform
 from vllm.triton_utils import HAS_TRITON
 
 if HAS_TRITON:
-    from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+    from vllm.v1.sample.ops import topk_topp_triton
 
 logger = init_logger(__name__)
 
@@ -346,14 +346,26 @@ def compiled_random_sample(logits: torch.Tensor) -> torch.Tensor:
     return probs.div(q).argmax(dim=-1).view(-1)
 
 
+def warmup_top_k_top_p(device: torch.device, rows: int, vocab: int) -> None:
+    """Reserve verification workspace and compile the native seeded sampler."""
+    if not HAS_TRITON or not topk_topp_triton.is_supported(vocab):
+        return
+    topk_topp_triton.reserve_workspace(device, rows, vocab)
+    topk_topp_triton.apply_top_k_top_p_triton(
+        torch.zeros((1, vocab), dtype=torch.float32, device=device),
+        torch.ones(1, dtype=torch.int32, device=device),
+        torch.full((1,), 0.9, dtype=torch.float32, device=device),
+    )
+
+
 def apply_top_k_top_p(
     logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
 ) -> torch.Tensor:
     if p is None and k is None:
         return logits
 
-    if HAS_TRITON:
-        return apply_top_k_top_p_triton(logits, k, p)
+    if HAS_TRITON and topk_topp_triton.is_supported(logits.shape[-1]):
+        return topk_topp_triton.apply_top_k_top_p_triton(logits, k, p)
 
     is_cpu = current_platform.is_cpu()
     return apply_top_k_top_p_pytorch(logits, k, p, allow_cpu_sync=is_cpu)
