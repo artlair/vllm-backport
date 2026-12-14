@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import regex as re
@@ -62,8 +63,8 @@ DSML_TOOL_START_VARIANTS: tuple[str, ...] = (
 
 
 def _param_patterns(
-    param_start: str, param_close: str
-) -> tuple[re.Pattern, re.Pattern]:
+    param_start_re: str, param_close_re: str
+) -> tuple[re.Pattern[str], re.Pattern[str]]:
     """Complete and trailing-partial parameter regexes for one DSML dialect.
 
     The `string` attribute is optional: the model sometimes omits it, and
@@ -72,49 +73,94 @@ def _param_patterns(
     text; `_match_open_param` holds back an unfinished next parameter tag
     so a streamed string value never includes it.
     """
-    start, close = re.escape(param_start), re.escape(param_close)
-    head = rf'{start}\s+name="([^"]+)"(?:\s+string="([^"]*)")?\s*>'
+    head = rf'{param_start_re}\s+name="([^"]+)"(?:\s+string="([^"]*)")?\s*>'
     return (
-        re.compile(rf"{head}(.*?)(?:{close}|(?={start}\s+name=))", re.DOTALL),
+        re.compile(
+            rf"{head}(.*?)(?:{param_close_re}|(?={param_start_re}\s+name=))",
+            re.DOTALL,
+        ),
         re.compile(rf"{head}(.*)\Z", re.DOTALL),
     )
 
 
-_PARAM_RE, _PARTIAL_PARAM_RE = _param_patterns(DSML_PARAM_START, DSML_PARAM_CLOSE)
+@dataclass(frozen=True, slots=True)
+class _DsmlParamDialect:
+    """Parameter regexes and tag prefixes for one DSML dialect."""
+
+    param_re: re.Pattern[str]
+    partial_param_re: re.Pattern[str]
+    param_start: str
+    param_close: str
+
+    @classmethod
+    def from_tags(cls, param_start: str, param_close: str) -> _DsmlParamDialect:
+        param_re, partial_param_re = _param_patterns(
+            re.escape(param_start), re.escape(param_close)
+        )
+        return cls(
+            param_re=param_re,
+            partial_param_re=partial_param_re,
+            param_start=param_start,
+            param_close=param_close,
+        )
+
+    @classmethod
+    def from_patterns(
+        cls,
+        param_start_re: str,
+        param_close_re: str,
+        *,
+        param_start: str,
+        param_close: str,
+    ) -> _DsmlParamDialect:
+        param_re, partial_param_re = _param_patterns(param_start_re, param_close_re)
+        return cls(
+            param_re=param_re,
+            partial_param_re=partial_param_re,
+            param_start=param_start,
+            param_close=param_close,
+        )
+
+
+_V4_PARAM_DIALECT = _DsmlParamDialect.from_tags(DSML_PARAM_START, DSML_PARAM_CLOSE)
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenParam:
+    """Trailing open DSML parameter captured during streaming."""
+
+    name: str
+    is_str: str | None
+    value: str
+    held_back: bool
 
 
 def _match_open_param(
-    raw_args: str, pos: int, partial_param_re: re.Pattern, param_start: str
-) -> tuple[str, str | None, str, bool] | None:
-    """Return (name, is_str, value, held_back) for the trailing open param.
-
-    An unfinished next parameter tag (`param_start` with no `>` after it)
-    is cut from the value; `held_back` reports whether that happened.
-    """
-    pm = partial_param_re.search(raw_args, pos)
+    raw_args: str, pos: int, dialect: _DsmlParamDialect
+) -> _OpenParam | None:
+    """Return the trailing open param, cutting any unfinished next parameter tag."""
+    pm = dialect.partial_param_re.search(raw_args, pos)
     if pm is None:
         return None
     value = pm.group(3)
-    cut = value.find(param_start, value.rfind(">") + 1)
+    cut = value.find(dialect.param_start, value.rfind(">") + 1)
     if cut >= 0:
-        return pm.group(1), pm.group(2), value[:cut], True
-    return pm.group(1), pm.group(2), value, False
+        return _OpenParam(pm.group(1), pm.group(2), value[:cut], held_back=True)
+    return _OpenParam(pm.group(1), pm.group(2), value, held_back=False)
 
 
 def _dsml_arg_converter(
     raw_args: str,
     partial: bool,
     *,
-    param_re: re.Pattern = _PARAM_RE,
-    partial_param_re: re.Pattern = _PARTIAL_PARAM_RE,
-    param_start: str = DSML_PARAM_START,
+    dialect: _DsmlParamDialect = _V4_PARAM_DIALECT,
 ) -> str:
     params: dict[str, object] = {}
 
     last_end = 0
     # A missing ``string`` attribute is treated like ``string="false"``: try
     # JSON, fall back to the literal text.
-    for m in param_re.finditer(raw_args):
+    for m in dialect.param_re.finditer(raw_args):
         name, is_str, value = m.group(1), m.group(2), m.group(3)
         if is_str == "true":
             params[name] = value
@@ -126,16 +172,13 @@ def _dsml_arg_converter(
         last_end = m.end()
 
     if partial:
-        open_param = _match_open_param(
-            raw_args, last_end, partial_param_re, param_start
-        )
-        if open_param:
-            name, is_str, value, _ = open_param
-            if is_str == "true":
-                params[name] = value
+        open_param = _match_open_param(raw_args, last_end, dialect)
+        if open_param is not None:
+            if open_param.is_str == "true":
+                params[open_param.name] = open_param.value
             else:
                 with contextlib.suppress(json.JSONDecodeError, ValueError):
-                    params[name] = json.loads(value)
+                    params[open_param.name] = json.loads(open_param.value)
 
     return json.dumps(params, ensure_ascii=False)
 
@@ -148,13 +191,30 @@ def _cannot_start_json(value: str) -> bool:
     return bool(stripped) and stripped[0] not in _JSON_VALUE_START
 
 
+@dataclass(slots=True)
+class _DsmlValueExtender:
+    """Incremental extender for a trailing open DSML parameter value."""
+
+    param_start: str
+    param_close: str
+    keep: int
+    tail: str
+    streams: bool
+
+    def __call__(self, delta: str) -> str | None:
+        text = self.tail + delta
+        if self.param_start in text or self.param_close in text:
+            return None
+        self.tail = text[-self.keep :] if self.keep else ""
+        if not self.streams:
+            return ""
+        return json.dumps(delta, ensure_ascii=False)[1:-1]
+
+
 def _dsml_arg_value_extender(
     raw_args: str,
     *,
-    param_re: re.Pattern = _PARAM_RE,
-    partial_param_re: re.Pattern = _PARTIAL_PARAM_RE,
-    param_start: str = DSML_PARAM_START,
-    param_close: str = DSML_PARAM_CLOSE,
+    dialect: _DsmlParamDialect = _V4_PARAM_DIALECT,
 ) -> ArgValueExtender | None:
     # ``arg_structural_chars`` skips every delta without ``>``, so a long
     # string value would wait for its closing tag. Extend the open trailing
@@ -165,33 +225,26 @@ def _dsml_arg_value_extender(
     # deltas.
     names = set()
     last_end = 0
-    for m in param_re.finditer(raw_args):
+    for m in dialect.param_re.finditer(raw_args):
         names.add(m.group(1))
         last_end = m.end()
-    open_param = _match_open_param(raw_args, last_end, partial_param_re, param_start)
+    open_param = _match_open_param(raw_args, last_end, dialect)
     if open_param is None:
         return None
-    name, is_str, value, held_back = open_param
-    if name in names or held_back:
+    if open_param.name in names or open_param.held_back:
         return None
-    streams = is_str == "true"
-    if not streams and not _cannot_start_json(value):
+    streams = open_param.is_str == "true"
+    if not streams and not _cannot_start_json(open_param.value):
         return None
 
-    keep = max(len(param_start), len(param_close)) - 1
-    tail = raw_args[-keep:]
-
-    def extend(delta: str) -> str | None:
-        nonlocal tail
-        text = tail + delta
-        if param_start in text or param_close in text:
-            return None
-        tail = text[-keep:]
-        if not streams:
-            return ""
-        return json.dumps(delta, ensure_ascii=False)[1:-1]
-
-    return extend
+    keep = max(len(dialect.param_start), len(dialect.param_close)) - 1
+    return _DsmlValueExtender(
+        param_start=dialect.param_start,
+        param_close=dialect.param_close,
+        keep=keep,
+        tail=raw_args[-keep:] if keep else "",
+        streams=streams,
+    )
 
 
 def _unwrap_wrapper_args(

@@ -78,8 +78,8 @@ class ToolCallSlot:
         self._streamed_joined: str | None = ""
         self.extend_open_value: ArgValueExtender | None = None
         self.open_value_streams: bool = False
-        self._name_window = ""
-        self._name_parts_seen = 0
+        self._name_window: str = ""
+        self._name_parts_seen: int = 0
         self._json_name: str | None = None
 
     @property
@@ -1082,12 +1082,10 @@ class ParserEngine(Parser):
 
     # ── Arg conversion helpers ─────────────────────────────────────────
 
-    def _hold_open_value(self, slot) -> None:
-        # Nothing has streamed yet, so the open value is the first one.
-        # Hold it with the extender until its tag closes.
-        if self._arg_value_extender is not None and not slot.streamed_json:
+    def _arm_value_extender(self, slot: ToolCallSlot, *, streams: bool) -> None:
+        if self._arg_value_extender is not None:
             slot.extend_open_value = self._arg_value_extender(slot.args)
-            slot.open_value_streams = False
+            slot.open_value_streams = streams
 
     def _compute_arg_delta(self, idx: int, raw_delta: str) -> str | None:
         converter = self._arg_converter
@@ -1117,7 +1115,9 @@ class ParserEngine(Parser):
             return None
 
         if not current_json:
-            self._hold_open_value(slot)
+            if not slot.streamed_json:
+                # Nothing has streamed yet; hold the open first value until close.
+                self._arm_value_extender(slot, streams=False)
             return None
 
         if slot.name:
@@ -1127,21 +1127,18 @@ class ParserEngine(Parser):
         safe_json, value_streams = self._safe_arg_prefix(current_json, slot.string_keys)
 
         if not safe_json:
-            self._hold_open_value(slot)
+            if not prev:
+                self._arm_value_extender(slot, streams=False)
             return None
         if prev and not safe_json.startswith(prev):
-            if self._arg_value_extender is not None:
-                # A repeated key replaced a streamed value. Deltas that only
-                # extend the new value skip the conversion until it closes.
-                slot.extend_open_value = self._arg_value_extender(slot.args)
-                slot.open_value_streams = False
+            # A repeated key replaced a streamed value. Deltas that only
+            # extend the new value skip the conversion until it closes.
+            self._arm_value_extender(slot, streams=False)
             return None
 
         slot.streamed_json = safe_json
-        if self._arg_value_extender is not None:
-            # Deltas that only extend the open value skip the conversion above.
-            slot.extend_open_value = self._arg_value_extender(slot.args)
-            slot.open_value_streams = value_streams
+        # Deltas that only extend the open value skip the conversion above.
+        self._arm_value_extender(slot, streams=value_streams)
         return safe_json[len(prev) :] or None
 
     def _flush_arg_converter(self, idx: int) -> str | None:
