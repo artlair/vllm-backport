@@ -344,33 +344,46 @@ direct_register_custom_op(
 )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["numel"])
 def _hc_expand_kernel(
-    x,
-    out,
+    x_ptr,
+    out_ptr,
     numel,
-    H: tl.constexpr,
-    N: tl.constexpr,
-    STRIDE_M: tl.constexpr,
-    STRIDE_H: tl.constexpr,
+    hidden_size: tl.constexpr,
+    hc_mult: tl.constexpr,
+    x_stride_t: tl.constexpr,
+    x_stride_h: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = index < numel
-    row = index // H
-    col = index % H
-    value = tl.load(x + row * STRIDE_M + col * STRIDE_H, mask=mask, other=0)
-    for stream in tl.static_range(N):
-        tl.store(out + (row * N + stream) * H + col, value, mask=mask)
+    row = index // hidden_size
+    col = index % hidden_size
+    value = tl.load(x_ptr + row * x_stride_t + col * x_stride_h, mask=mask, other=0)
+    for stream in tl.static_range(hc_mult):
+        tl.store(
+            out_ptr + (row * hc_mult + stream) * hidden_size + col,
+            value,
+            mask=mask,
+        )
 
 
 def hc_expand(x: torch.Tensor, hc_mult: int) -> torch.Tensor:
     """``x.unsqueeze(1).expand(-1, hc_mult, -1).contiguous()``, reading
     ``x`` once instead of once per copy."""
-    m, h = x.shape
-    out = x.new_empty(m, hc_mult, h)
+    num_tokens, hidden_size = x.shape
+    out = x.new_empty(num_tokens, hc_mult, hidden_size)
     if out.numel():
-        _hc_expand_kernel[(triton.cdiv(m * h, 1024),)](
-            x, out, m * h, h, hc_mult, *x.stride(), BLOCK=1024, num_warps=4
+        numel = num_tokens * hidden_size
+        block_size = 1024
+        _hc_expand_kernel[(triton.cdiv(numel, block_size),)](
+            x,
+            out,
+            numel,
+            hidden_size,
+            hc_mult,
+            *x.stride(),
+            BLOCK=block_size,
+            num_warps=4,
         )
     return out

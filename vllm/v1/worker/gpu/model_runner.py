@@ -1183,7 +1183,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 f"adjacent stages (previous stage: {previous}, this stage: {own})"
             )
 
-    def update_pp_decode_requests(self, has_forward: bool = True):
+    def update_pp_decode_requests(self, has_forward: bool = True) -> None:
         # For non-last PP ranks, update decode requests with sampler output from
         # the prior step in which they were scheduled (pp_size steps ago).
         if self.pp_handler is None:
@@ -1822,7 +1822,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if not dummy_run:
             # Update the request states.
             self.update_pp_decode_requests(
-                scheduler_output.total_num_scheduled_tokens > 0
+                has_forward=scheduler_output.total_num_scheduled_tokens > 0
             )
             self.finish_requests(scheduler_output)
             self.free_states(scheduler_output)

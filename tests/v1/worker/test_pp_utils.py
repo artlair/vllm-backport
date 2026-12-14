@@ -1113,10 +1113,30 @@ def test_defer_sampled_receive_until_before_consume(monkeypatch, depth, idle):
 @requires_cuda
 def test_deferred_receive_matches_broadcast_after_free(monkeypatch):
     handler = make_handler(monkeypatch, is_last_rank=False, num_speculative_steps=4)
-    handler._broadcast_ready = True
     calls = record_broadcasts(monkeypatch)
+    handler.get_prev_sampled_outputs()
     handler.receive(make_input_batch(2))
-    handler.req_idx_gen_np[:2] += 1
+    assert len(calls) == 3  # communicator startup
+
+    handler.get_prev_sampled_outputs()
+    handler.receive(make_input_batch(2))
+    assert len(calls) == 3  # deferred
+    handler.on_req_idx_freed(0)
+    handler.on_req_idx_freed(1)
+
     handler.get_prev_sampled_outputs(has_forward=False)
-    assert len(calls) == 3
+    assert len(calls) == 6
     assert handler.get_prev_sampled_outputs() is None
+
+
+@requires_cuda
+def test_adaptive_confidences_posts_immediately_without_deferring(monkeypatch):
+    handler = make_adaptive_handler(
+        monkeypatch, is_last_rank=False, num_speculative_steps=4, world_size=4
+    )
+    calls = record_broadcasts(monkeypatch)
+    for step in range(2):
+        handler.get_prev_sampled_outputs()
+        handler.receive(make_input_batch(2))
+        assert len(calls) == 4 * (step + 1)
+        assert isinstance(handler.queue[-1], pp_utils.PendingRecv)

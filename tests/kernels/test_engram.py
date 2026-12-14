@@ -657,7 +657,7 @@ def test_engram_lookup_reuses_jit_across_token_shapes():
 
     cache_sizes = []
     for background in (False, True):
-        grid = layer._num_sms // 2 if background else layer._num_sms
+        grid = max(1, layer._num_sms // 2) if background else layer._num_sms
         # The fewest tokens whose rows fill the grid with 128-row tiles.
         large = -(-128 * grid // 24)
         for num_tokens in (1, 7, large - 1, large, 2 * large):

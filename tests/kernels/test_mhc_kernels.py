@@ -1067,6 +1067,16 @@ def test_deepseek_v4_mhc_broadcast_refit_refreshes_in_place(monkeypatch):
     assert torch.equal(layer.hc_attn_fn_broadcast, expected)
 
 
+def _assert_hc_expand_matches(
+    x: torch.Tensor, hc_mult: int, actual: torch.Tensor
+) -> None:
+    expected = x.unsqueeze(1).expand(-1, hc_mult, -1).contiguous()
+    assert actual.shape == expected.shape and actual.dtype == x.dtype
+    assert actual.is_contiguous()
+    if actual.numel():
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
 @pytest.mark.parametrize(
     "num_tokens,hidden_size,hc_mult",
@@ -1085,17 +1095,10 @@ def test_hc_expand_preserves_bits_in_eager_and_graph(
         x[0, 0] = float("nan")
         x[0, -1] = -0.0
 
-    def check(actual):
-        expected = x.unsqueeze(1).expand(-1, hc_mult, -1).contiguous()
-        assert actual.shape == expected.shape and actual.dtype == x.dtype
-        assert actual.is_contiguous()
-        if actual.numel():
-            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
-
-    check(hc_expand(x, hc_mult))
+    _assert_hc_expand_matches(x, hc_mult, hc_expand(x, hc_mult))
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = hc_expand(x, hc_mult)
     x.copy_(torch.randn_like(x))
     graph.replay()
-    check(captured)
+    _assert_hc_expand_matches(x, hc_mult, captured)
