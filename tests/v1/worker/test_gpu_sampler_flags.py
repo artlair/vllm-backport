@@ -92,3 +92,21 @@ def test_logits_processing_cache_only_checks_active_requests():
 
     assert not np.any(sampler.needs_logits_processing[sampling_only])
     assert np.any(sampler.needs_logits_processing[with_processing])
+
+
+@pytest.mark.parametrize("mode", ["processed_logits", "processed_logprobs"])
+def test_batch_invariant_unprocessed_row_uses_dense_fp32(mode, monkeypatch):
+    import vllm.envs as envs
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    sampler = _make_sampler()
+    sampler.logprobs_mode = mode
+    sampler.add_request(0, 1, SamplingParams())
+    logits = torch.randn((1, VOCAB_SIZE + 8), dtype=torch.bfloat16, device=DEVICE)
+    row = logits[:, :VOCAB_SIZE]
+    zero = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+    result = sampler.apply_sampling_params(
+        row, zero, zero, np.array([0], dtype=np.int32), zero, zero, zero
+    )
+    torch.testing.assert_close(result, row.float())
+    assert result.stride() == (VOCAB_SIZE, 1)
