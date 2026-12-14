@@ -50,6 +50,7 @@ def make_mla_metadata(*, use_dense_mha: bool = True, num_decode_tokens: int = 0)
     [
         "short",
         "threshold_mismatch",
+        "empty_compressed",
         "force_mqa",
         "mla_decode",
         "capture",
@@ -84,8 +85,13 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
     )
     if indexer_metadata.num_decodes:
         indexer_metadata.decode = object()
+    elif batch_kind != "empty_compressed":
+        # A real scoring chunk must reach the workspace allocation sentinel.
+        indexer_metadata.prefill.chunks.append(
+            SimpleNamespace(max_local_total_seq_lens=5, token_start=0, token_end=5)
+        )
     mla_metadata = make_mla_metadata(
-        use_dense_mha=batch_kind != "force_mqa",
+        use_dense_mha=batch_kind not in ("force_mqa", "empty_compressed"),
         num_decode_tokens=mla_num_decode_tokens,
     )
 
@@ -165,6 +171,9 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
     if should_skip:
         assert run_indexer() is topk_indices
         assert torch.all(topk_indices == 17)
+    elif batch_kind == "empty_compressed":
+        assert run_indexer() is topk_indices
+        assert torch.all(topk_indices == -1)
     else:
         with pytest.raises(ScoringReached):
             run_indexer()

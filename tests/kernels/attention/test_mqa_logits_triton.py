@@ -270,9 +270,12 @@ def test_fp8_mqa_logits_triton_clean_logits_false_overwrites_masked():
     out_clean = fp8_mqa_logits_triton(
         q_fp8, (k_fp8, k_scales), weights, ks, ke, clean_logits=True
     )
+    scratch = torch.full((M * N + 16,), 12345.0, device=device)
     out_dirty = fp8_mqa_logits_triton(
-        q_fp8, (k_fp8, k_scales), weights, ks, ke, clean_logits=False
+        q_fp8, (k_fp8, k_scales), weights, ks, ke, clean_logits=False, out=scratch
     )
+    assert out_dirty.data_ptr() == scratch.data_ptr()
+    assert torch.all(scratch[M * N :] == 12345.0)
 
     # Every position the clean run wrote `-inf` to (i.e. outside `[ks, ke)`)
     # must also be `-inf` in the dirty run — otherwise the early-exit left
