@@ -1141,6 +1141,19 @@ class TestTritonTopkTopp:
         apply_top_k_top_p_triton(logits, k, None)
         _assert_exact_filter(source, logits, k, None)
 
+    @pytest.mark.parametrize("vocab", [65537, 129280])
+    def test_uniform_top_p_keeps_exact_prefix(self, vocab):
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        source = torch.zeros(4, vocab)
+        source[1].fill_(1e9)
+        # The FP32 sum can round to vocab even though the highest index wins.
+        source[2, -1] = 1e-8
+        source[3, 0] = -float("inf")
+        p = torch.tensor([0.95, 0.5, 0.0001, 0.99])
+        actual = apply_top_k_top_p_triton(source.clone(), None, p)
+        _assert_exact_filter(source, actual, None, p)
+
     def test_single_token_vocab(self):
         """The kernel does not compile for a vocab of 1: PyTorch takes it."""
         source = torch.randn(4, 1, generator=self.generator)

@@ -220,6 +220,8 @@ def kernel_args(
         fchunk=split_chunk(vocab, fill_splits),
         fsplits=fill_splits,
         HIST_ITEMS=HIST_ITEMS,
+        DIRECT_HIST=current_platform.is_cuda()
+        and torch.cuda.get_device_capability(logits.device) == (8, 6),
         # At least 1024 supergroups (vocab up to 256k): common vocabs share a variant.
         SUPERGROUPS_P2=max(1024, triton.next_power_of_2(supergroups)),
         BINS=BINS,
@@ -408,6 +410,7 @@ def _filter_kernel(
     MAX_SPLITS: tl.constexpr,
     fsplits,
     HIST_ITEMS: tl.constexpr,
+    DIRECT_HIST: tl.constexpr,
     SUPERGROUPS_P2: tl.constexpr,
     BLOCK: tl.constexpr,
     BINS: tl.constexpr,
@@ -446,6 +449,7 @@ def _filter_kernel(
             splits,
             MAX_SPLITS,
             SUPERGROUPS_P2,
+            DIRECT_HIST,
             BINS,
             BIN_SCALE,
             KEPT,
@@ -481,6 +485,7 @@ def _filter_kernel(
                     item % hsplits * hchunk,
                     vocab,
                     hchunk,
+                    DIRECT_HIST,
                     BINS,
                     BIN_SCALE,
                     BLOCK,
@@ -616,6 +621,7 @@ def _select_row(
     splits,
     MAX_SPLITS: tl.constexpr,
     SUPERGROUPS_P2: tl.constexpr,
+    DIRECT_HIST: tl.constexpr,
     BINS: tl.constexpr,
     BIN_SCALE: tl.constexpr,
     KEPT: tl.constexpr,
@@ -644,9 +650,14 @@ def _select_row(
             vocab,
             groups,
         )
+        if DIRECT_HIST and no_k and row_sum == vocab:
+            # A flat row would otherwise go through every histogram round
+            # and the slow radix fallback. Verify it before breaking ties by ID.
+            resolved = _cut_uniform(args[0], vocab, row_max, p, 4096)
+            kept = SELF_C
         # Top-p only rows try one tier: each tier's code is fetched cold, and a second
         # one costs about as much as the fallback saves.
-        if k <= 32:
+        if (not resolved) & (k <= 32):
             resolved, kept = _tier(*args, 32, SUPERGROUPS_P2)
         if (not resolved) & (k <= 64):
             resolved, kept = _tier(*args, 64, SUPERGROUPS_P2)
@@ -669,6 +680,23 @@ def _select_row(
             slot = tl.atomic_add(sync_ptr + 2, 1, sem="relaxed", scope="gpu")
             tl.store(queue_ptr + slot, row)
     tl.store(state_ptr + row, tl.where(noop, NOOP_C, tl.where(resolved, kept, HIST_C)))
+
+
+@triton.jit(noinline=True)
+def _cut_uniform(row_ptr, vocab, row_max, p, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    different = tl.zeros([BLOCK], tl.int1)
+    for start in range(0, vocab, BLOCK):
+        idx = start + offs
+        x = tl.load(row_ptr + idx, mask=idx < vocab, other=row_max)
+        different |= x != row_max
+    uniform = tl.max(different.to(tl.int32), 0) == 0
+    if uniform:
+        count = tl.maximum(1, tl.ceil(p.to(tl.float64) * vocab).to(tl.int32))
+        for start in range(count, vocab, BLOCK):
+            idx = start + offs
+            tl.store(row_ptr + idx, -float("inf"), mask=idx < vocab)
+    return uniform
 
 
 @triton.jit
@@ -821,6 +849,7 @@ def _histogram(
     lo,
     vocab,
     chunk,
+    DIRECT_HIST: tl.constexpr,
     BINS: tl.constexpr,
     BIN_SCALE: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -841,7 +870,19 @@ def _histogram(
                 row_ptr + idx + BLOCK, mask=idx + BLOCK < hi, other=-float("inf")
             )
             # Finite as the gather bins them (NaN below the floor, as -inf).
-            counts += tl.histogram(_bin(x, top, scale, BINS), BINS, mask=x >= LOWEST)
+            b = _bin(x, top, scale, BINS)
+            if DIRECT_HIST:
+                # Triton's 8192-bin histogram is costly on SM86. Accumulate
+                # the same integer counts directly in the row's histogram.
+                tl.atomic_add(
+                    hist_row + b,
+                    1,
+                    mask=(x >= LOWEST) & (b >= 0) & (b < BINS),
+                    sem="relaxed",
+                    scope="gpu",
+                )
+            else:
+                counts += tl.histogram(b, BINS, mask=x >= LOWEST)
         if use_k:
             _track_tail(row_ptr, tail_row, top, scale, lo, hi, BINS, BLOCK)
     else:
@@ -855,7 +896,11 @@ def _histogram(
                 row_ptr + idx + BLOCK, mask=idx + BLOCK < hi, other=-float("inf")
             )
             b = _span_bin(x, top, floor, scale, BINS)
-            counts += tl.histogram(b, BINS, mask=(idx < hi) & (b >= 0) & (b < BINS))
+            inside = (idx < hi) & (b >= 0) & (b < BINS)
+            if DIRECT_HIST:
+                tl.atomic_add(hist_row + b, 1, mask=inside, sem="relaxed", scope="gpu")
+            else:
+                counts += tl.histogram(b, BINS, mask=inside)
             up = (idx < hi) & (b < 0)
             n_above += up.to(tl.int32)
             m_above += tl.where(up, tl.exp(x - row_max), 0.0)
@@ -866,13 +911,14 @@ def _histogram(
         tl.atomic_add(above_row + 1, m, sem="relaxed", scope="gpu")
         m = tl.sum(m_below).to(tl.float64)
         tl.atomic_add(above_row + 2, m, sem="relaxed", scope="gpu")
-    tl.atomic_add(
-        hist_row + tl.arange(0, BINS),
-        counts,
-        mask=counts > 0,
-        sem="relaxed",
-        scope="gpu",
-    )
+    if not DIRECT_HIST:
+        tl.atomic_add(
+            hist_row + tl.arange(0, BINS),
+            counts,
+            mask=counts > 0,
+            sem="relaxed",
+            scope="gpu",
+        )
 
 
 @triton.jit
