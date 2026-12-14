@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import bisect
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -647,13 +648,15 @@ def test_engram_head_shards_reconstruct_checkpoint(
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
-def test_engram_lookup_reuses_jit_across_token_shapes():
+def test_engram_lookup_reuses_jit_across_token_shapes(monkeypatch):
     """Runtime token counts and launch grids share one JIT variant per tile
     size, on either side of the 128-row tile threshold on any SM count."""
     layer = _make_embedding(cpu_offload=False)
     kernel = engram_ops._engram_lookup_kernel
     kernel_cache = kernel.device_caches[torch.accelerator.current_device_index()][0]
     kernel_cache.clear()
+    launch = Mock(wraps=kernel.run)
+    monkeypatch.setattr(kernel, "run", launch)
 
     cache_sizes = []
     for background in (False, True):
@@ -661,7 +664,10 @@ def test_engram_lookup_reuses_jit_across_token_shapes():
         # The fewest tokens whose rows fill the grid with 128-row tiles.
         large = -(-128 * grid // 24)
         for num_tokens in (1, 7, large - 1, large, 2 * large):
-            ids = torch.zeros(num_tokens, 24, dtype=torch.int32, device="cuda")
+            stride = 2 if background else 1
+            ids = torch.zeros(
+                num_tokens, 24 * stride, dtype=torch.int32, device="cuda"
+            )[:, ::stride]
             out = torch.empty(
                 num_tokens,
                 24,
@@ -670,6 +676,9 @@ def test_engram_lookup_reuses_jit_across_token_shapes():
                 device="cuda",
             )
             layer.lookup(ids, out, background=background)
+            args = launch.call_args.kwargs
+            expected = (128, 8) if num_tokens >= large else (16, 4)
+            assert (args["BLOCK_R"], args["num_warps"]) == expected
             cache_sizes.append(len(kernel_cache))
 
     # 16-row tiles, then 128-row tiles; the background grid adds neither.
