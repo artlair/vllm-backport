@@ -620,3 +620,39 @@ def test_reused_direct_parser_starts_new_reasoning_and_tool_indices(
     parser.set_prompt_token_ids(None)
     final = parser.parse_delta("12", [100, 101], req, finished=True)
     assert final.reasoning == "12" and not final.content
+
+
+def test_reused_delegating_parser_starts_tools_at_zero():
+    tokenizer, _ = tokenizer_for("Plan.</think>" + CALLS, False)
+    parser = parser_for(tokenizer, {"thinking": True})
+    req = _test_request(tools=DUMMY_TOOLS)
+    for _ in range(2):
+        delta = parser.parse_delta(
+            "Plan.</think>" + CALLS, [], req, [55, 50], finished=True
+        )
+        assert [tc.index for tc in delta.tool_calls] == [0, 1]
+        assert delta.reasoning == "Plan."
+
+
+@pytest.mark.parametrize("thinking", [True, False])
+def test_explicit_stream_state_survives_first_delta(thinking):
+    from vllm.parser.engine.parser_engine_config import ParserState
+
+    tokenizer, _ = tokenizer_for("12", False)
+    parser = DeepSeekV41Parser(tokenizer, chat_template_kwargs={"thinking": thinking})
+    parser.initialize_streaming(
+        ParserState.CONTENT if thinking else ParserState.REASONING
+    )
+    delta = parser.parse_delta("12", [100, 101], _test_request(), finished=True)
+    assert (delta.content if thinking else delta.reasoning) == "12"
+
+
+def test_reused_reasoning_adapter_invalidates_streaming_count_on_new_prompt():
+    tokenizer, _ = tokenizer_for("Plan.</think>12", False)
+    adapter = parser_for(tokenizer, {"thinking": True}).reasoning_parser
+    adapter.extract_reasoning_streaming("", "Plan.", "Plan.", [], [100], [100])
+    assert adapter.count_reasoning_tokens([100]) == 1
+    adapter.set_prompt_token_ids([55, 50, 51])
+    assert adapter.count_reasoning_tokens([100, 101]) == 0
+    adapter.set_prompt_token_ids([55, 50])
+    assert adapter.count_reasoning_tokens([100, 101]) == 2

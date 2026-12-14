@@ -276,6 +276,9 @@ class ParserEngine(Parser):
         return
 
     def finish_streaming(self) -> DeltaMessage | None:
+        # Both the reasoning and tool adapters finish their engines here.
+        self._streaming_initialized = False
+        self._prompt_streaming_prepared = False
         events = self._engine.finish()
         if events or self._deferred_content:
             return self._events_to_delta(events, finished=True)
@@ -558,7 +561,9 @@ class ParserEngine(Parser):
                 tool_call_id_type=self._stream_state.tool_call_id_type
             )
             self._suppress_tool_calls = False
-            self._reset()
+            # An explicit streaming phase survives unless the caller supplied
+            # a new prompt, which invalidates the old initialization above.
+            self.initialize_streaming()
             if prompt_token_ids is not None:
                 self.adjust_initial_state_from_prompt(prompt_token_ids)
             self._prompt_streaming_prepared = True

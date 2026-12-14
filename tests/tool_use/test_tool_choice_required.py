@@ -626,3 +626,46 @@ def test_required_batch_stream_agree_on_duplicate_call_fields(chunk):
         == [(c["name"], json.loads(c["arguments"])) for c in stream]
         == [("stub", {"name": "last", "parameters": 2})]
     )
+
+
+def test_reused_required_parser_announces_new_calls():
+    parser = _RequiredParser(MockTokenizer({}, []))
+    req = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=EXAMPLE_TOOLS,
+        tool_choice="required",
+    )
+    for call in TWO_CALLS:
+        delta = parser.parse_delta(
+            json.dumps([call]), [], req, prompt_token_ids=[], finished=True
+        )
+        assert delta.tool_calls[0].index == 0
+        assert delta.tool_calls[0].function.name == call["name"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r'[{"name":"\ud800","parameters":{}}]',
+        r'[{"name":"f","parameters":{"k":"\udc00"}}]',
+        r'[{"name":"f","parameters":{"\ud800":1}}]',
+    ],
+)
+def test_required_unpaired_surrogates_do_not_reach_response(text):
+    parser = _RequiredParser(MockTokenizer({}, []))
+    req = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=EXAMPLE_TOOLS,
+        tool_choice="required",
+    )
+    assert not parser.parse(text, req)[2]
+    assert not _stream_required_tool_calls(text, [text])
+
+
+def test_required_surrogate_pair_is_valid():
+    text = r'[{"name":"\ud83d\ude00","parameters":{"k":"\ud83d\ude00"}}]'
+    (call,) = _stream_required_tool_calls(text, list(text))
+    assert call["name"] == "😀"
+    assert json.loads(call["arguments"]) == {"k": "😀"}

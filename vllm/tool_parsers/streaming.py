@@ -168,6 +168,8 @@ class RequiredToolCallScanner:
     def _finish_string(self, end: int) -> None:
         assert self.string_start is not None
         value = json.loads(self.text[self.string_start : end])
+        # A decoded lone surrogate cannot be serialized in an API response.
+        value.encode("utf-8")
         self.string_start = None
         frame = self.stack[-1]
         if frame.expect in (_ScanExpect.KEY, _ScanExpect.KEY_OR_END):

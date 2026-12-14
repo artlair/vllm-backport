@@ -70,7 +70,11 @@ def _parse_required_calls(content: str) -> list[FunctionDefinition]:
     for call in calls:
         if isinstance(call, _CallObject):
             call.update(call.first_fields)
-    return TypeAdapter(list[FunctionDefinition]).validate_python(calls)
+    # Pydantic's JSON reader rejects unpaired surrogate escapes, including
+    # those in nested keys and values that a Python dict would preserve.
+    return TypeAdapter(list[FunctionDefinition]).validate_json(
+        json.dumps(calls, allow_nan=False)
+    )
 
 
 @dataclass
@@ -80,6 +84,7 @@ class StreamState:
     reasoning_ended: bool = False
     tool_call_text_started: bool = False
     prompt_reasoning_checked: bool = False
+    finished: bool = False
     previous_text: str = ""
     previous_token_ids: list[int] = field(default_factory=list)
     history_tool_call_cnt: int = 0
@@ -879,6 +884,13 @@ class DelegatingParser(Parser):
         *,
         finished: bool,
     ) -> DeltaMessage | None:
+        if self._stream_state.finished:
+            self._stream_state = StreamState(
+                tool_call_id_type=self._stream_state.tool_call_id_type,
+                engine_based=self._engine_based,
+            )
+            if prompt_token_ids is None:
+                self.set_prompt_token_ids(None)
         self._initialize_history_tool_call_cnt(request)
         state = self._stream_state
 
@@ -998,6 +1010,7 @@ class DelegatingParser(Parser):
         if finished:
             delta_message = self.finalize_generation(delta_message, request, state)
             delta_message = self._flush_engine_parsers(delta_message)
+            state.finished = True
 
         # Suppress reasoning deltas if not requested
         if delta_message and not request.include_reasoning:
