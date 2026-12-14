@@ -152,7 +152,8 @@ def gc_untrack(obj: _T) -> _T:
     Only for containers that can never be part of a reference cycle (e.g. a
     list of atomic values, or of objects that never refer back to it): a cycle
     through an untracked container is never collected. Dicts re-track
-    themselves when a tracked value is inserted, so this suits lists.
+    themselves if a tracked key or value is inserted, so dicts stay untracked
+    only while holding atomic keys and values (e.g. `bytes`, `int`).
     A no-op for objects the GC does not track (e.g. arrays, empty tuples).
     """
     if gc.is_tracked(obj):
@@ -160,7 +161,7 @@ def gc_untrack(obj: _T) -> _T:
     return obj
 
 
-def untracked_list() -> list:
+def untracked_list() -> list[Any]:
     """An empty list that the cyclic GC never traverses (see `gc_untrack`)."""
     return gc_untrack([])
 

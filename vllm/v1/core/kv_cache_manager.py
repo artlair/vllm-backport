@@ -756,6 +756,8 @@ class KVCacheManager:
                 if block.block_hash_num_tokens:
                     group_cached_tokens = block.block_hash_num_tokens
                     break
+            if group_cached_tokens == 0:
+                return 0
 
             cached_tokens = (
                 group_cached_tokens
