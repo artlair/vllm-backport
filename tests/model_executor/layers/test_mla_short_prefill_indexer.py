@@ -8,9 +8,15 @@ import torch
 
 import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
 from vllm.config import CUDAGraphMode
+from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.models.deepseek_v32 import attention as deepseek_v32_attention
 from vllm.models.deepseek_v32.attention import DeepseekV32Attention
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerPrefillChunkMetadata,
+    DeepseekV32IndexerPrefillMetadata,
+)
+from vllm.v1.worker import workspace
 
 INDEXER_LAYER = "model.layers.0.self_attn.indexer.k_cache"
 MLA_LAYER = "model.layers.0.self_attn.attn"
@@ -50,6 +56,7 @@ def make_mla_metadata(*, use_dense_mha: bool = True, num_decode_tokens: int = 0)
     [
         "short",
         "threshold_mismatch",
+        "empty_compressed",
         "force_mqa",
         "mla_decode",
         "capture",
@@ -84,8 +91,13 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
     )
     if indexer_metadata.num_decodes:
         indexer_metadata.decode = object()
+    elif batch_kind != "empty_compressed":
+        # A real scoring chunk must reach the workspace allocation sentinel.
+        indexer_metadata.prefill.chunks.append(
+            SimpleNamespace(max_local_total_seq_lens=5, token_start=0, token_end=5)
+        )
     mla_metadata = make_mla_metadata(
-        use_dense_mha=batch_kind != "force_mqa",
+        use_dense_mha=batch_kind not in ("force_mqa", "empty_compressed"),
         num_decode_tokens=mla_num_decode_tokens,
     )
 
@@ -165,6 +177,9 @@ def test_short_prefill_updates_k_cache_before_scoring_decision(
     if should_skip:
         assert run_indexer() is topk_indices
         assert torch.all(topk_indices == 17)
+    elif batch_kind == "empty_compressed":
+        assert run_indexer() is topk_indices
+        assert torch.all(topk_indices == -1)
     else:
         with pytest.raises(ScoringReached):
             run_indexer()
@@ -400,3 +415,114 @@ def test_candidate_kernels_preserve_packed_bounds_and_padding(
         keep = valid & (block >= 0) & ((cols - ks[:, None]) // block_size == block)
         reference = torch.where(keep, 3.0, -torch.inf)
         torch.testing.assert_close(logits, reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("max_keys", "token_count", "row_step", "expected"),
+    [
+        (256, 64, 32, 32 * 256),  # fits inside unused FP8 gather budget
+        (512, 64, 32, 32 * 512),  # exact fit within aligned budget
+        (513, 64, 32, 0),  # one key over aligned budget -> allocator fallback
+        (1024, 64, 64, 0),  # needs full gather budget -> allocator fallback
+        (2048, 16, 16, 0),  # max_keys exceeds total_seq_lens -> fallback
+    ],
+)
+def test_reusable_prefill_logits_elems_respects_spare_gather_budget(
+    max_keys: int,
+    token_count: int,
+    row_step: int,
+    expected: int,
+) -> None:
+    chunks = [
+        SimpleNamespace(
+            max_local_total_seq_lens=max_keys,
+            token_start=0,
+            token_end=token_count,
+        )
+    ]
+    got = sparse_indexer._reusable_prefill_logits_elems(
+        chunks,  # type: ignore[arg-type]
+        row_step=row_step,
+        total_seq_lens=1024,
+        max_keys=max_keys,
+        head_dim=128,
+        fp8_itemsize=1,
+    )
+    assert got == expected
+
+
+@pytest.mark.skipif(
+    not sparse_indexer.current_platform.is_cuda(), reason="CUDA required"
+)
+def test_locked_workspace_preserves_gather_across_query_chunks(monkeypatch):
+    device = torch.device("cuda")
+    monkeypatch.setattr(sparse_indexer, "is_deep_gemm_supported", lambda: False)
+    monkeypatch.setattr(sparse_indexer.envs, "VLLM_DSV4_LOGITS_ROW_CHUNK", 2)
+    manager = workspace.WorkspaceManager(device)
+    monkeypatch.setattr(workspace, "_manager", manager)
+    n, capacity, rows, k = 1024, 2048, 5, 512
+    (scratch,) = manager.get_simultaneous(((capacity * 132,), torch.uint8))
+    scratch.zero_()
+    manager.lock()
+
+    # Each 64-token page has 128 FP8 ones per token and increasing FP32
+    # scales, so each row should select its last k visible keys.
+    cache = torch.empty((n // 64, 64, 132), dtype=torch.uint8, device=device)
+    pages = cache.flatten(1)
+    pages[:, : 64 * 128].view(torch.float8_e4m3fn).fill_(1)
+    pages[:, 64 * 128 :].view(torch.float32).copy_(
+        torch.arange(1, n + 1, device=device).view(-1, 64)
+    )
+    table = torch.arange(n // 64, dtype=torch.int32, device=device)[None, :]
+    cu = torch.tensor([0, n], dtype=torch.int32, device=device)
+    starts = torch.zeros(rows, dtype=torch.int32, device=device)
+    ends = torch.arange(n - rows + 1, n + 1, dtype=torch.int32, device=device)
+    chunks = [
+        DeepseekV32IndexerPrefillChunkMetadata(
+            block_table=table,
+            cu_seqlen_ks=starts[a:b],
+            cu_seqlen_ke=ends[a:b],
+            cu_seq_lens=cu,
+            token_to_seq=starts[a:b],
+            total_seq_lens=n,
+            token_start=a,
+            token_end=b,
+            num_reqs=1,
+            skip_kv_gather=a > 0,
+            local_cu_seq_lens=cu,
+            local_total_seq_lens=n,
+            max_local_total_seq_lens=n,
+        )
+        for a, b in [(0, 3), (3, 5)]
+    ]
+    metadata = make_indexer_metadata(num_prefill_tokens=rows)
+    metadata.prefill = DeepseekV32IndexerPrefillMetadata(chunks)
+    q = torch.ones((rows, 32, 128), device=device).to(torch.float8_e4m3fn)
+    weights = torch.ones((rows, 32), device=device)
+    indices = torch.empty((rows, k), dtype=torch.int32, device=device)
+    with override_forward_context(ForwardContext({}, {INDEXER_LAYER: metadata}, {})):
+        sparse_indexer.sparse_attn_indexer(
+            q,
+            INDEXER_LAYER,
+            cache,
+            q,
+            None,
+            None,
+            weights,
+            128,
+            "ue8m0",
+            k,
+            128,
+            n,
+            capacity,
+            indices,
+            True,
+            False,
+            "",
+        )
+    expected = ends[:, None] - torch.arange(k, 0, -1, device=device)
+    assert torch.equal(indices.sort(dim=1).values, expected)
+    # The final two rows' scores occupy the same slab as the first chunk.
+    scores = scratch[n * 132 :][: 2 * n * 4].view(torch.float32).view(2, n)
+    assert scores[0, -1].isneginf()
+    assert scores[1, -1] == 32 * 128 * n

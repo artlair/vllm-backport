@@ -174,6 +174,7 @@ def _fp8_paged_mqa_logits_kernel(
     BLOCK_D: tl.constexpr,
     BLOCK_N: tl.constexpr,
     Q_IS_BF16: tl.constexpr,
+    PER_ROW_CONTEXT_LENS: tl.constexpr,
 ):
     token_id = tl.program_id(0)
     block_rk = tl.program_id(1)
@@ -181,11 +182,14 @@ def _fp8_paged_mqa_logits_kernel(
     batch_id = token_id // next_n
     next_n_id = token_id % next_n
 
-    context_len = tl.load(context_lens_ptr + batch_id)
+    if PER_ROW_CONTEXT_LENS:
+        context_len = tl.load(context_lens_ptr + token_id)
+        q_offset = context_len - 1
+    else:
+        context_len = tl.load(context_lens_ptr + batch_id)
+        q_offset = context_len - next_n + next_n_id
     if block_rk * block_size >= context_len:
         return
-
-    q_offset = context_len - next_n + next_n_id
 
     # int64: unified-KV-pool layer views carry a large block stride (~1e6
     # elements), so int32 `block_idx * stride` wraps once a batch touches
@@ -268,7 +272,8 @@ def fp8_paged_mqa_logits_triton(
         q:             [B, next_n, H, D] fp8_e4m3fn
         kv_cache:      [num_blocks, block_size, 1, D+4] uint8 (FP8 + fp32 scale)
         weights:       [B*next_n, H] float32
-        context_lens:  [B] int32
+        context_lens:  [B] or [B, 1] request ends, or [B, next_n] effective
+                       row ends after compression (int32).
         block_tables:  [B, max_blocks] int32
         max_model_len: output width. Caller passes the active batch max so
             the logits buffer and grid stay tight.
@@ -281,6 +286,8 @@ def fp8_paged_mqa_logits_triton(
     _, block_size, one, d_plus_4 = kv_cache.shape
     assert one == 1
     assert d_plus_4 == head_dim + 4
+    assert context_lens.shape in ((B,), (B, 1), (B, next_n))
+    context_lens = context_lens.contiguous()
 
     # Cache layout from `indexer_k_quant_and_cache`: per block, FP8 K bytes
     # (block_size * head_dim) followed by fp32 scales (block_size * 4). The
@@ -362,6 +369,7 @@ def fp8_paged_mqa_logits_triton(
         BLOCK_D=BLOCK_D,
         BLOCK_N=BLOCK_N,
         Q_IS_BF16=q_is_bf16,
+        PER_ROW_CONTEXT_LENS=next_n > 1 and context_lens.numel() == B * next_n,
     )
     return logits
 
@@ -520,6 +528,7 @@ def fp8_mqa_logits_triton(
     cu_seqlen_ks: torch.Tensor,
     cu_seqlen_ke: torch.Tensor,
     clean_logits: bool = True,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Triton implementation of DeepGEMM's fp8_mqa_logits.
 
@@ -531,6 +540,7 @@ def fp8_mqa_logits_triton(
         cu_seqlen_ke: [M] int32
         clean_logits: when False, skip the -inf pre-fill of the output
             (indexer top-k reads only `[ks, ke)` per row). Matches DeepGEMM.
+        out: Optional contiguous FP32 workspace with at least M * N elements.
     Returns:
         logits:       [M, N] float32
     """
@@ -541,6 +551,7 @@ def fp8_mqa_logits_triton(
         cu_seqlen_ks,
         cu_seqlen_ke,
         _select_prefill_kv_group(q.shape[0], kv[0].shape[0]),
+        out,
     )
 
 
@@ -551,6 +562,7 @@ def _fp8_mqa_logits_triton_impl(
     cu_seqlen_ks: torch.Tensor,
     cu_seqlen_ke: torch.Tensor,
     kv_group: int,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     k_fp8, k_scales = kv
     k_scales = k_scales.reshape(-1)
@@ -561,7 +573,17 @@ def _fp8_mqa_logits_triton_impl(
     # The grid covers every (m, n_block) and each tile stores its full row
     # span, so a -inf pre-fill would be entirely overwritten; `clean_logits`
     # is accepted for DeepGEMM signature parity only.
-    logits = torch.empty((M, N), dtype=torch.float32, device=q.device)
+    if out is None:
+        logits = torch.empty((M, N), dtype=torch.float32, device=q.device)
+    else:
+        assert out.dtype == torch.float32 and out.device == q.device, (
+            f"out must be float32 on {q.device}, got {out.dtype} on {out.device}"
+        )
+        assert out.is_contiguous() and out.numel() >= M * N, (
+            f"out must be contiguous with at least {M * N} elements, "
+            f"got contiguous={out.is_contiguous()}, numel={out.numel()}"
+        )
+        logits = out.view(-1)[: M * N].view(M, N)
 
     BLOCK_H = max(16, triton.next_power_of_2(num_heads))
     BLOCK_D = triton.next_power_of_2(head_dim)

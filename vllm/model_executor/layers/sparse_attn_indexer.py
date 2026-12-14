@@ -35,6 +35,7 @@ from vllm.utils.deep_gemm import (
     is_deep_gemm_supported,
 )
 from vllm.utils.import_utils import has_cutedsl
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -43,6 +44,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerPrefillChunkMetadata,
     indexer_decode_shard_rows,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
@@ -51,7 +53,7 @@ from vllm.v1.attention.ops.mqa_logits_triton import (
     fp8_paged_mqa_logits_triton,
 )
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
-from vllm.v1.worker.workspace import current_workspace_manager
+from vllm.v1.worker.workspace import WORKSPACE_VIEW_ALIGNMENT, current_workspace_manager
 
 logger = init_logger(__name__)
 
@@ -395,6 +397,37 @@ def _apply_prefill_candidates(
         )
 
 
+def _profile_logits_bytes(max_model_len: int, max_decode_rows: int) -> int:
+    """Peak logits buffer bytes to reserve during memory profiling."""
+    prefill = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+    if is_deep_gemm_supported():
+        return prefill
+    assert max_decode_rows > 0, "Triton indexer profiling requires a decode row bound"
+    return max(prefill, max_decode_rows * max_model_len * torch.float32.itemsize)
+
+
+def _reusable_prefill_logits_elems(
+    chunks: list[DeepseekV32IndexerPrefillChunkMetadata],
+    row_step: int,
+    total_seq_lens: int,
+    max_keys: int,
+    head_dim: int,
+    fp8_itemsize: int,
+) -> int:
+    """Return FP32 logits slab size if it fits inside unused FP8 gather space."""
+    peak = max(
+        min(row_step, chunk.token_end - chunk.token_start)
+        * chunk.max_local_total_seq_lens
+        for chunk in chunks
+    )
+    budget = round_up(
+        total_seq_lens * head_dim * fp8_itemsize, WORKSPACE_VIEW_ALIGNMENT
+    )
+    used = round_up(max_keys * head_dim * fp8_itemsize, WORKSPACE_VIEW_ALIGNMENT)
+    needed = round_up(peak * torch.float32.itemsize, WORKSPACE_VIEW_ALIGNMENT)
+    return peak if needed <= budget - used else 0
+
+
 @eager_break_during_capture
 def sparse_attn_indexer(
     hidden_states: torch.Tensor,
@@ -422,6 +455,7 @@ def sparse_attn_indexer(
     candidate_blocks: torch.Tensor | None = None,
     candidate_block_size: int = 0,
     candidate_write: bool = False,
+    max_decode_rows: int = 0,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
@@ -449,11 +483,10 @@ def sparse_attn_indexer(
             ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
         )
 
-        # Dummy allocation to simulate for peak logits tensor memory during inference.
-        # FP8 elements so elements == bytes
-        max_logits_elems = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
         _ = torch.empty(
-            max_logits_elems, dtype=torch.uint8, device=hidden_states.device
+            _profile_logits_bytes(max_model_len, max_decode_rows),
+            dtype=torch.uint8,
+            device=hidden_states.device,
         )
 
         return sparse_attn_indexer_fake(
@@ -478,12 +511,12 @@ def sparse_attn_indexer(
             candidate_blocks=candidate_blocks,
             candidate_block_size=candidate_block_size,
             candidate_write=candidate_write,
+            max_decode_rows=max_decode_rows,
         )
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
     assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
     slot_mapping = attn_metadata_narrowed.slot_mapping
     has_decode = attn_metadata_narrowed.num_decodes > 0
-    has_prefill = attn_metadata_narrowed.num_prefills > 0
     num_decode_tokens = attn_metadata_narrowed.num_decode_tokens
 
     # q_scale is required iff the FP4 cache path is enabled; the FP8 path
@@ -553,23 +586,36 @@ def sparse_attn_indexer(
         assert not use_fp4_cache, (
             "Triton sparse-MLA fallback does not support FP4 KV cache"
         )
-    if has_prefill:
-        prefill_metadata = attn_metadata_narrowed.prefill
-        assert prefill_metadata is not None
-
-        # Get the full shared workspace buffers once (will allocate on first use).
-        # Layout switches between FP8 (head_dim bytes + 4-byte fp32 scale) and
-        # MXFP4 (head_dim/2 bytes packed + head_dim/MXFP4_BLOCK_SIZE ue8m0
-        # scales) based on use_fp4_cache.
-        workspace_manager = current_workspace_manager()
+    prefill_metadata = attn_metadata_narrowed.prefill
+    if prefill_metadata is not None and prefill_metadata.chunks:
+        # Query subchunks share the gathered keys. Allocate once, sized to
+        # the largest local gather, so a skipped gather still sees its keys.
+        chunks = prefill_metadata.chunks
+        max_keys = max(chunk.max_local_total_seq_lens for chunk in chunks)
         values_spec, scales_spec = _gather_workspace_shapes(
-            total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
+            max_keys, head_dim, fp8_dtype, use_fp4_cache
         )
-        k_quant_full, k_scale_full = workspace_manager.get_simultaneous(
-            values_spec,
-            scales_spec,
+        row_step = envs.VLLM_DSV4_LOGITS_ROW_CHUNK
+        chunk_rows = row_step > 0 and dcp_world_size <= 1
+        logits_size = 0
+        if chunk_rows and not use_deep_gemm and current_platform.is_cuda():
+            # Fit the reusable FP32 slab inside the unused part of the
+            # profiled FP8 values allocation. Keep the allocator fallback
+            # when a large gather needs that space itself.
+            logits_size = _reusable_prefill_logits_elems(
+                chunks,
+                row_step,
+                total_seq_lens,
+                max_keys,
+                head_dim,
+                fp8_dtype.itemsize,
+            )
+        k_quant_full, k_scale_full, logits_buffer = (
+            current_workspace_manager().get_simultaneous(
+                values_spec, scales_spec, ((logits_size,), torch.float32)
+            )
         )
-        for chunk in prefill_metadata.chunks:
+        for chunk in chunks:
             cu_seqlen_ks = chunk.cu_seqlen_ks
             cu_seqlen_ke = chunk.cu_seqlen_ke
             assert chunk.local_cu_seq_lens is not None
@@ -628,7 +674,7 @@ def sparse_attn_indexer(
                         cu_seqlen_ke,
                         clean_logits=False,
                     )
-                elif envs.VLLM_DSV4_LOGITS_ROW_CHUNK > 0 and dcp_world_size <= 1:
+                elif chunk_rows:
                     # SM80/SM121 Triton fallback, row-chunked (from
                     # allover326's long-context fix in #50576): the monolithic
                     # [M, N] fp32 logits transient grows linearly with context
@@ -636,7 +682,6 @@ def sparse_attn_indexer(
                     # Rows are independent (per-row logits + per-row top-k),
                     # so process them in fixed-size row blocks and drop each
                     # block's logits immediately.
-                    row_step = envs.VLLM_DSV4_LOGITS_ROW_CHUNK
                     num_rows = q_slice_cast.shape[0]
                     for r0 in range(0, num_rows, row_step):
                         r1 = min(r0 + row_step, num_rows)
@@ -647,6 +692,7 @@ def sparse_attn_indexer(
                             cu_seqlen_ks[r0:r1],
                             cu_seqlen_ke[r0:r1],
                             clean_logits=False,
+                            out=logits_buffer if logits_size else None,
                         )
                         _apply_prefill_candidates(
                             logits,
@@ -712,6 +758,8 @@ def sparse_attn_indexer(
                 cp_kv_cache_interleave_size,
                 row_starts=chunk.cu_seqlen_ks,
             )
+
+            del logits
 
             if chunk.shard_row_counts is not None:
                 # TP query-sharding: this rank filled only its own rows of the
@@ -1001,6 +1049,7 @@ def sparse_attn_indexer_fake(
     candidate_blocks: torch.Tensor | None = None,
     candidate_block_size: int = 0,
     candidate_write: bool = False,
+    max_decode_rows: int = 0,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1067,6 +1116,12 @@ class SparseAttnIndexer(CustomOp):
         # during model construction) and pass them into the custom op, rather
         # than threading them through per-step metadata.
         vllm_config = get_current_vllm_config()
+        # The worker profiles after leaving the model construction context.
+        # Native decode can pad each request to a full speculative group.
+        scheduler = vllm_config.scheduler_config
+        self.max_decode_rows = min(
+            scheduler.max_num_seqs, scheduler.max_num_batched_tokens
+        ) * (1 + vllm_config.num_speculative_tokens)
         parallel_config = vllm_config.parallel_config
         self._parallel_config = parallel_config
         self.dcp_world_size = parallel_config.decode_context_parallel_size
@@ -1207,6 +1262,7 @@ class SparseAttnIndexer(CustomOp):
             candidate_blocks=self.candidate_blocks,
             candidate_block_size=self.candidate_block_size,
             candidate_write=self.candidate_write,
+            max_decode_rows=self.max_decode_rows,
         )
 
     def forward_xpu(

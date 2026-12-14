@@ -24,6 +24,7 @@ from vllm.models.deepseek_v4_1.sparse_mla import (
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import _ON_GFX950
 from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
 )
@@ -97,7 +98,18 @@ def apply_pre_quantized_block_scaled_mm(
 _SPARSE_PREFILL_TOPK_ALIGNMENT = 128
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "combined_indices_stride",
+        "topk_indices_ptr",
+        "topk_indices_stride",
+        "query_start_loc_ptr",
+        "seq_lens_ptr",
+        "gather_lens_ptr",
+        "M",
+        "N",
+    ]
+)
 def _combine_topk_swa_indices_kernel(
     combined_indices_ptr,
     combined_indices_stride,
@@ -112,7 +124,7 @@ def _combine_topk_swa_indices_kernel(
     TOP_K: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     WINDOW_SIZE: tl.constexpr,
-    TOPK_WIDTH: tl.constexpr,
+    PADDED_WINDOW: tl.constexpr,
     PADDED_TOP_K: tl.constexpr,
 ):
     batch_idx = tl.program_id(0)
@@ -131,26 +143,31 @@ def _combine_topk_swa_indices_kernel(
     for token_idx in range(query_start + worker_id, query_end, num_workers):
         token_idx_in_query = token_idx - query_start
         pos = start_pos + token_idx_in_query
-        topk_len = tl.minimum((pos + 1) // COMPRESS_RATIO, TOP_K)
-        swa_len = tl.minimum(pos + 1, WINDOW_SIZE)
+        visible = tl.maximum(pos + 1, 0)
+        swa_len = tl.minimum(visible, WINDOW_SIZE)
 
-        topk_offset = tl.arange(0, PADDED_TOP_K)
-        topk_mask = topk_offset < topk_len
-        safe_topk_offset = tl.where(topk_offset < TOPK_WIDTH, topk_offset, 0)
-        topk_indices = tl.load(
-            topk_indices_ptr + token_idx * topk_indices_stride + safe_topk_offset,
-            mask=topk_mask,
-            other=-1,
-        )
-        valid_topk = (topk_indices >= 0) & (topk_indices < N)
-        topk_indices = tl.where(valid_topk, topk_indices + M * batch_idx, -1)
-        tl.store(
-            combined_indices_ptr + token_idx * combined_indices_stride + topk_offset,
-            topk_indices,
-            mask=topk_mask,
-        )
+        if COMPRESS_RATIO > 0 and TOP_K > 0:
+            topk_len = tl.minimum(visible // COMPRESS_RATIO, TOP_K)
+            topk_offset = tl.arange(0, PADDED_TOP_K)
+            topk_mask = topk_offset < topk_len
+            topk_indices = tl.load(
+                topk_indices_ptr + token_idx * topk_indices_stride + topk_offset,
+                mask=topk_mask,
+                other=-1,
+            )
+            valid_topk = (topk_indices >= 0) & (topk_indices < N)
+            topk_indices = tl.where(valid_topk, topk_indices + M * batch_idx, -1)
+            tl.store(
+                combined_indices_ptr
+                + token_idx * combined_indices_stride
+                + topk_offset,
+                topk_indices,
+                mask=topk_mask,
+            )
+        else:
+            topk_len = 0
 
-        swa_offset = tl.arange(0, WINDOW_SIZE)
+        swa_offset = tl.arange(0, PADDED_WINDOW)
         tl.store(
             combined_indices_ptr
             + token_idx * combined_indices_stride
@@ -163,43 +180,21 @@ def _combine_topk_swa_indices_kernel(
         tl.store(combined_lens_ptr + token_idx, topk_len + swa_len)
 
 
-def combine_topk_swa_indices(
+def _combine_topk_swa_indices_torch(
+    combined_indices: torch.Tensor,
+    combined_lens: torch.Tensor,
     topk_indices: torch.Tensor,
     query_start_loc: torch.Tensor,
     seq_lens: torch.Tensor,
     gather_lens: torch.Tensor,
     window_size: int,
     compress_ratio: int,
-    topk: int,
+    logical_topk_width: int,
     M: int,
     N: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Combine compressed-attention and sliding-window indices with Torch.
-
-    The Triton implementation inherited from DeepSeek V4 launches a
-    two-dimensional grid with 128 workers per request.  On gfx950 it can issue
-    an out-of-bounds access for V4.1's mixed prefill metadata (including the
-    synthetic mixed-token warmup).  This path is prefill-only and the tensors
-    are small, so use ordinary Torch indexing until a gfx950-safe fused kernel
-    is available.
-    """
-    topk_indices = topk_indices.reshape(topk_indices.shape[0], -1).contiguous()
-    num_tokens = topk_indices.shape[0]
-    combined_topk = (
-        (topk + window_size + _SPARSE_PREFILL_TOPK_ALIGNMENT - 1)
-        // _SPARSE_PREFILL_TOPK_ALIGNMENT
-        * _SPARSE_PREFILL_TOPK_ALIGNMENT
-    )
-    combined_indices = torch.full(
-        (num_tokens, combined_topk),
-        fill_value=-1,
-        dtype=torch.int32,
-        device=topk_indices.device,
-    )
-    combined_lens = torch.empty(
-        num_tokens, dtype=torch.int32, device=topk_indices.device
-    )
-
+    """Torch fallback used on gfx950 where the 2D Triton grid can OOB."""
+    num_tokens, combined_topk = combined_indices.shape
     # query_start_loc may have a non-zero base for a narrowed mixed batch.
     query_lens = query_start_loc[1:] - query_start_loc[:-1]
     req_ids = torch.repeat_interleave(
@@ -211,20 +206,22 @@ def combine_topk_swa_indices(
     )
     positions = seq_lens[req_ids] - query_lens[req_ids] + token_offsets
 
-    logical_topk_width = min(topk, topk_indices.shape[1])
-    topk_lens = torch.minimum(
-        (positions + 1) // compress_ratio,
-        torch.full_like(positions, logical_topk_width),
-    ).clamp_min(0)
-    topk_offsets = torch.arange(logical_topk_width, device=seq_lens.device)
-    topk_mask = topk_offsets[None, :] < topk_lens[:, None]
-    topk_values = topk_indices[:, :logical_topk_width].to(torch.int32)
-    topk_valid = topk_mask & (topk_values >= 0) & (topk_values < N)
-    combined_indices[:, :logical_topk_width] = torch.where(
-        topk_valid,
-        topk_values + (M * req_ids).to(torch.int32)[:, None],
-        -1,
-    )
+    if logical_topk_width > 0:
+        topk_lens = torch.minimum(
+            (positions + 1) // compress_ratio,
+            torch.full_like(positions, logical_topk_width),
+        ).clamp_min(0)
+        topk_offsets = torch.arange(logical_topk_width, device=seq_lens.device)
+        topk_mask = topk_offsets[None, :] < topk_lens[:, None]
+        topk_values = topk_indices[:, :logical_topk_width].to(torch.int32)
+        topk_valid = topk_mask & (topk_values >= 0) & (topk_values < N)
+        combined_indices[:, :logical_topk_width] = torch.where(
+            topk_valid,
+            topk_values + (M * req_ids).to(torch.int32)[:, None],
+            -1,
+        )
+    else:
+        topk_lens = torch.zeros_like(positions)
 
     swa_lens = torch.minimum(
         positions + 1, torch.full_like(positions, window_size)
@@ -249,6 +246,73 @@ def combine_topk_swa_indices(
     combined_indices.view(-1).index_copy_(0, flat_dst, swa_values[swa_mask])
     combined_lens.copy_((topk_lens + swa_lens).to(torch.int32))
     return combined_indices, combined_lens
+
+
+def combine_topk_swa_indices(
+    topk_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    gather_lens: torch.Tensor,
+    window_size: int,
+    compress_ratio: int,
+    topk: int,
+    M: int,
+    N: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Combine compressed-attention and sliding-window indices.
+
+    The Triton implementation inherited from DeepSeek V4 launches a
+    two-dimensional grid with 128 workers per request.  On gfx950 it can issue
+    an out-of-bounds access for V4.1's mixed prefill metadata (including the
+    synthetic mixed-token warmup). Keep the Torch fallback there.
+    """
+    topk_indices = topk_indices.flatten(1).contiguous()
+    num_tokens = topk_indices.shape[0]
+    combined_topk = round_up(topk + window_size, _SPARSE_PREFILL_TOPK_ALIGNMENT)
+    combined_indices = torch.full(
+        (num_tokens, combined_topk),
+        fill_value=-1,
+        dtype=torch.int32,
+        device=topk_indices.device,
+    )
+    combined_lens = torch.empty(
+        num_tokens, dtype=torch.int32, device=topk_indices.device
+    )
+
+    logical_topk_width = min(topk, topk_indices.shape[1]) if compress_ratio else 0
+    if current_platform.is_cuda():
+        _combine_topk_swa_indices_kernel[(seq_lens.shape[0], 128)](
+            combined_indices,
+            combined_indices.stride(0),
+            combined_lens,
+            topk_indices,
+            topk_indices.stride(0),
+            query_start_loc,
+            seq_lens,
+            gather_lens,
+            M,
+            N,
+            TOP_K=logical_topk_width,
+            COMPRESS_RATIO=compress_ratio,
+            WINDOW_SIZE=window_size,
+            PADDED_WINDOW=triton.next_power_of_2(window_size),
+            PADDED_TOP_K=triton.next_power_of_2(max(1, logical_topk_width)),
+        )
+        return combined_indices, combined_lens
+
+    return _combine_topk_swa_indices_torch(
+        combined_indices,
+        combined_lens,
+        topk_indices,
+        query_start_loc,
+        seq_lens,
+        gather_lens,
+        window_size,
+        compress_ratio,
+        logical_topk_width,
+        M,
+        N,
+    )
 
 
 @triton.jit
@@ -291,32 +355,35 @@ def _pack_global_topk_ragged_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
-    block_idx = tl.program_id(1)
-    offset = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-
     out_start = tl.load(topk_indptr_ptr + token_idx)
     out_end = tl.load(topk_indptr_ptr + token_idx + 1)
     out_len = out_end - out_start
-    if block_idx * BLOCK_SIZE >= out_len:
+    if out_len == 0:
         return
 
     req_idx = tl.load(token_to_req_indices_ptr + token_idx)
-    mask = (offset < out_len) & (offset < topk)
-    local_idx = tl.load(
-        topk_indices_ptr + token_idx * topk_indices_stride + offset,
-        mask=mask,
-        other=-1,
-    )
-    valid = mask & (local_idx >= 0)
-    block_indices = local_idx // block_size
-    block_numbers = tl.load(
-        block_table_ptr + req_idx * block_table_stride + block_indices,
-        mask=valid,
-        other=0,
-    )
-    block_offsets = local_idx % block_size
-    slot_ids = tl.where(valid, block_numbers * block_size + block_offsets, -1)
-    tl.store(global_topk_ragged_ptr + out_start + offset, slot_ids, mask=mask)
+    written = 0
+    for start in range(0, topk, BLOCK_SIZE):
+        offset = start + tl.arange(0, BLOCK_SIZE)
+        mask = offset < topk
+        local_idx = tl.load(
+            topk_indices_ptr + token_idx * topk_indices_stride + offset,
+            mask=mask,
+            other=-1,
+        )
+        valid = mask & (local_idx >= 0)
+        block_numbers = tl.load(
+            block_table_ptr + req_idx * block_table_stride + local_idx // block_size,
+            mask=valid,
+            other=0,
+        )
+        slot_ids = block_numbers * block_size + local_idx % block_size
+        valid_i32 = valid.to(tl.int32)
+        rank = tl.cumsum(valid_i32, axis=0) - 1
+        tl.store(
+            global_topk_ragged_ptr + out_start + written + rank, slot_ids, mask=valid
+        )
+        written += tl.sum(valid_i32, axis=0)
 
 
 def compute_global_topk_ragged_indices_and_indptr(
@@ -347,8 +414,8 @@ def compute_global_topk_ragged_indices_and_indptr(
         device=topk_indices.device,
     )
     if global_topk_ragged.numel() > 0:
-        block = 128
-        _pack_global_topk_ragged_kernel[(num_tokens, triton.cdiv(topk, block))](
+        block = min(triton.next_power_of_2(topk), 1024)
+        _pack_global_topk_ragged_kernel[(num_tokens,)](
             global_topk_ragged,
             topk_indptr,
             topk_indices,
@@ -802,7 +869,6 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     ) -> None:
         swa_only = attn_metadata is None
 
-        num_prefills = swa_metadata.num_prefills
         num_prefill_tokens = swa_metadata.num_prefill_tokens
         num_decodes = swa_metadata.num_decodes
         num_decode_tokens = swa_metadata.num_decode_tokens
@@ -823,45 +889,49 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         assert self.topk_indices_buffer is not None
         topk_indices = self.topk_indices_buffer[num_decode_tokens:]
         topk_indices = topk_indices[:num_prefill_tokens]
-        if not swa_only:
-            top_k = topk_indices.shape[-1]
-            N = (self.max_model_len + self.compress_ratio - 1) // self.compress_ratio
-        else:
-            top_k = 0
-            N = 0
-
-        M = N + self.window_size + self.max_num_batched_tokens
-        num_chunks = (num_prefills + self.PREFILL_CHUNK_SIZE - 1) // (
-            self.PREFILL_CHUNK_SIZE
+        top_k = 0 if swa_only else topk_indices.shape[-1]
+        chunk_plan = swa_metadata.get_prefill_chunk_plan(
+            compress_ratio=self.compress_ratio,
+            prefill_chunk_size=self.PREFILL_CHUNK_SIZE,
+            has_compressed=not swa_only,
         )
-
+        assert chunk_plan
+        swa_block_table = swa_metadata.block_table[num_decodes:]
+        compressed_block_table = (
+            attn_metadata.block_table[num_decodes:]
+            if attn_metadata is not None
+            else None
+        )
         workspace_manager = current_workspace_manager()
-        kv = workspace_manager.get_simultaneous(
-            ((self.PREFILL_CHUNK_SIZE, M, q.shape[-1]), torch.bfloat16),
-        )[0]
-        for chunk_idx in range(num_chunks):
-            chunk_start = chunk_idx * self.PREFILL_CHUNK_SIZE
-            chunk_end = min(chunk_start + self.PREFILL_CHUNK_SIZE, num_prefills)
+        for chunk in chunk_plan:
+            chunk_start, chunk_end, N, M = chunk
             chunk_size = chunk_end - chunk_start
-            if not swa_only:
+            shape = (chunk_size, M, q.shape[-1])
+            if swa_only:
+                (kv,) = workspace_manager.get_simultaneous((shape, torch.bfloat16))
+            else:
                 assert attn_metadata is not None
                 assert compressed_k_cache is not None
-                block_table = attn_metadata.block_table[num_decodes:]
-                # compressed_k_cache is OCP on every platform (Triton encoder).
-                dequantize_and_gather_k_cache(
-                    kv[:chunk_size],
-                    compressed_k_cache,
-                    seq_lens=seq_lens[chunk_start:chunk_end] // self.compress_ratio,
-                    gather_lens=None,
-                    block_table=block_table[chunk_start:chunk_end],
-                    block_size=attn_metadata.block_size // self.compress_ratio,
-                    offset=0,
-                    use_fnuz=False,
-                )
+                assert compressed_block_table is not None
+                # Consumers share compressed columns. Every layer replaces
+                # its own SWA columns and any overlapping scratch forces a miss.
+                key = (attn_metadata.gather_epoch, self.compressed_cache_prefix, chunk)
+                kv, intact = workspace_manager.get_retained(key, shape, torch.bfloat16)
+                if N > 0 and (self.is_kv_source or not intact):
+                    # compressed_k_cache is OCP on every platform (Triton encoder).
+                    dequantize_and_gather_k_cache(
+                        kv,
+                        compressed_k_cache,
+                        seq_lens=seq_lens[chunk_start:chunk_end] // self.compress_ratio,
+                        gather_lens=None,
+                        block_table=compressed_block_table[chunk_start:chunk_end],
+                        block_size=attn_metadata.block_size // self.compress_ratio,
+                        offset=0,
+                        use_fnuz=False,
+                    )
 
-            swa_block_table = swa_metadata.block_table[num_decodes:]
             dequantize_and_gather_k_cache(
-                kv[:chunk_size],
+                kv,
                 swa_k_cache,
                 seq_lens=seq_lens[chunk_start:chunk_end],
                 gather_lens=gather_lens[chunk_start:chunk_end],
