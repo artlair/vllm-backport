@@ -1936,12 +1936,6 @@ class Scheduler(SchedulerInterface):
             if not num_new_tokens:
                 return [], 0, encoder_compute_budget, []
 
-        initial_encoder_budget = encoder_compute_budget
-        prior_pins = (
-            self.encoder_cache_manager.get_cached_input_ids(request).copy()
-            if whole_mm and shift_computed_tokens
-            else None
-        )
         encoder_inputs_to_schedule: list[int] = []
         mm_features = request.mm_features
         assert mm_features is not None
@@ -1966,7 +1960,34 @@ class Scheduler(SchedulerInterface):
         if self.is_encoder_decoder:
             lo = 0
 
+        # Pin hits within each indivisible span before an earlier miss can
+        # evict them. Do not pin later spans that can wait for another step.
+        spans = (
+            self._whole_mm_spans(request, num_computed_tokens)
+            if whole_mm and shift_computed_tokens
+            else None
+        )
+        span_hi = lo
         for i in range(lo, hi):
+            if spans is not None and i == span_hi:
+                span_start, span_end = next(spans)
+                _, span_hi = get_mm_features_in_window(
+                    mm_features, span_start, span_end
+                )
+                span_budget = encoder_compute_budget
+                local_count = len(encoder_inputs_to_schedule)
+                external_count = len(external_load_encoder_input)
+                manager = self.encoder_cache_manager
+                prior_pins = manager.get_cached_input_ids(request).copy()
+                for j in range(i, span_hi):
+                    pos = mm_features[j].mm_position
+                    if num_computed_tokens > pos.offset:
+                        first, last = pos.get_embeds_indices_in_range(
+                            num_computed_tokens - pos.offset, pos.length
+                        )
+                        if first == last:
+                            continue
+                    manager.check_and_update_cache(request, j)
             mm_feature = mm_features[i]
             start_pos = mm_feature.mm_position.offset
             num_encoder_tokens = mm_feature.mm_position.length
@@ -2005,9 +2026,10 @@ class Scheduler(SchedulerInterface):
                     # current step.
                     continue
 
-                if self.encoder_cache_manager.check_and_update_cache(request, i):
-                    # The encoder input is already computed and cached from a
-                    # previous step.
+                if spans is not None:
+                    if i in manager.get_cached_input_ids(request):
+                        continue
+                elif self.encoder_cache_manager.check_and_update_cache(request, i):
                     continue
 
             external_hit = (
@@ -2023,24 +2045,17 @@ class Scheduler(SchedulerInterface):
                 request, i, allocation_budget, num_embeds_to_schedule
             ):
                 # The encoder cache is full or the encoder budget is exhausted.
-                if prior_pins is not None:
-                    before = max(
-                        0, start_pos - num_computed_tokens - shift_computed_tokens
+                if spans is not None:
+                    # Roll back just this group. Keeping the safe prefix can
+                    # advance far enough to release a preceding image pin.
+                    for pinned in manager.get_cached_input_ids(request) - prior_pins:
+                        manager.free_encoder_input(request, pinned)
+                    return (
+                        encoder_inputs_to_schedule[:local_count],
+                        span_start - num_computed_tokens,
+                        span_budget,
+                        external_load_encoder_input[:external_count],
                     )
-                    if (
-                        self._mm_chunk_boundary(
-                            request, num_computed_tokens, before, extend=False
-                        )
-                        < before
-                    ):
-                        # An adjacent image would be split by this rollback.
-                        # A running request may still need its earlier pins.
-                        manager = self.encoder_cache_manager
-                        for pinned in (
-                            manager.get_cached_input_ids(request) - prior_pins
-                        ):
-                            manager.free_encoder_input(request, pinned)
-                        return [], 0, initial_encoder_budget, []
                 # NOTE(woosuk): We assume that the encoder input tokens should
                 # be processed altogether, as the encoder usually uses
                 # bidirectional attention.

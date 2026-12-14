@@ -7227,3 +7227,68 @@ def test_mm_prefill_cached_embedding_tail_needs_no_encoder_space():
     request.num_computed_tokens = 560
     scheduler.add_request(request)
     assert scheduler.schedule().scheduled_encoder_inputs == {request.request_id: [1]}
+
+
+@pytest.mark.parametrize("computed,threshold", [(0, 576), (544, 0)])
+def test_mm_prefill_rollback_keeps_safe_text_before_adjacent_images(
+    computed, threshold
+):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1200,
+        max_model_len=2048,
+        long_prefill_token_threshold=threshold,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    (request,) = create_requests(
+        1,
+        1740,
+        mm_positions=[[PlaceholderRange(offset=i, length=576) for i in (0, 578, 1154)]],
+    )
+    request.num_computed_tokens = computed
+    scheduler.add_request(request)
+    if not computed:
+        assert scheduler.schedule().num_scheduled_tokens == {request.request_id: 576}
+    prefix = scheduler.schedule()
+    assert request.num_computed_tokens == 577
+    assert prefix.scheduled_encoder_inputs.get(request.request_id, []) == (
+        [0] if computed else []
+    )
+    assert scheduler.schedule().scheduled_encoder_inputs == {request.request_id: [1, 2]}
+
+
+def test_mm_prefill_pins_later_hit_before_planning_earlier_miss():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        max_model_len=2048,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    scheduler.max_num_encoder_input_tokens = 576
+    (request,) = create_requests(
+        1,
+        610,
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=300),
+                PlaceholderRange(offset=300, length=300),
+            ]
+        ],
+    )
+    (stale,) = create_requests(
+        1,
+        300,
+        req_ids=["old"],
+        mm_hashes_list=[["stale"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=300)]],
+    )
+    cache = scheduler.encoder_cache_manager
+    for req, index in [(request, 1), (stale, 0)]:
+        cache.allocate(req, index)
+        cache.free(req)
+    scheduler.add_request(request)
+    step = scheduler.schedule()
+    assert step.scheduled_encoder_inputs == {request.request_id: [0]}
+    assert step.free_encoder_mm_hashes == ["stale"]
