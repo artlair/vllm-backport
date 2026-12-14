@@ -16,7 +16,7 @@ from vllm.v1.worker.gpu.buffer_utils import async_copy_to_gpu
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class DeferredRecv:
     """Metadata retained until the sampling broadcast is due."""
 
@@ -233,10 +233,10 @@ class PPHandler:
         # pushed by step T's `receive` is consumed pp_size steps later. Pre-seeded
         # with pp_size None placeholders so the first pp_size consumes are no-ops.
         # None means no postprocess is pending for that step (broadcast skipped).
-        self._broadcast_ready = False
         self.queue: deque[PendingRecv | DeferredRecv | None] = (
             deque() if self.is_last_rank else deque([None] * get_pp_group().world_size)
         )
+        self._broadcast_ready = False
 
         # Per req-index generation counter, incremented every time a request
         # index is freed in RequestStats. Used for invalidating freed req data
@@ -402,18 +402,18 @@ class PPHandler:
             need_sampled_mask,
             gen_at_receive_np,
         )
-        # Join the communicator on the first broadcast. Keep blocking CPU
-        # transports and the fork's adaptive confidence ring on their original
-        # schedule. The transport and adaptive mode are fixed at startup.
+        # Join the communicator on the first broadcast. Blocking CPU transports
+        # and adaptive confidence ring staging post immediately rather than
+        # deferring; both modes are fixed at startup.
         if (
-            not self._broadcast_ready
-            or self.device.type != "cuda"
-            or self.adaptive_confidences
+            self._broadcast_ready
+            and self.device.type == "cuda"
+            and not self.adaptive_confidences
         ):
+            self.queue[-1] = recv
+        else:
             self.queue[-1] = self._post_recv(recv)
             self._broadcast_ready = True
-        else:
-            self.queue[-1] = recv
         self._post_due_recv()
         return bool(need_sampled_mask.all())
 
