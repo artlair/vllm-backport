@@ -16,7 +16,7 @@ from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_pre_delayed_tilelang,
 )
 from vllm.model_executor.kernels.mhc.torch import mhc_pre_delayed_torch
-from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
+from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton, hc_expand
 from vllm.model_executor.layers.mhc import (
     HAS_AITER_MHC,
     HAS_AITER_MHC_FUSED,
@@ -1065,3 +1065,37 @@ def test_deepseek_v4_mhc_broadcast_refit_refreshes_in_place(monkeypatch):
     assert layer.hc_attn_fn_broadcast is buffer
     expected = layer.hc_attn_fn.detach().view(-1, 2, 8).sum(dim=1)
     assert torch.equal(layer.hc_attn_fn_broadcast, expected)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "num_tokens,hidden_size,hc_mult",
+    [(0, 17, 4), (1, 513, 1), (7, 17, 8), (33, 5137, 4), (8192, 5120, 4)],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("strided", [False, True])
+def test_hc_expand_preserves_bits_in_eager_and_graph(
+    num_tokens, hidden_size, hc_mult, dtype, strided
+):
+    """Expansion preserves every input bit, including NaNs and signed zero."""
+    set_random_seed(42)
+    storage = torch.randn(num_tokens, 2 * hidden_size + 1, dtype=dtype, device=DEVICE)
+    x = storage[:, 1::2] if strided else storage[:, :hidden_size].contiguous()
+    if num_tokens:
+        x[0, 0] = float("nan")
+        x[0, -1] = -0.0
+
+    def check(actual):
+        expected = x.unsqueeze(1).expand(-1, hc_mult, -1).contiguous()
+        assert actual.shape == expected.shape and actual.dtype == x.dtype
+        assert actual.is_contiguous()
+        if actual.numel():
+            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+    check(hc_expand(x, hc_mult))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = hc_expand(x, hc_mult)
+    x.copy_(torch.randn_like(x))
+    graph.replay()
+    check(captured)
