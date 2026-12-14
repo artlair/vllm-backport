@@ -68,7 +68,7 @@ class ParserEngineReasoningAdapter(ReasoningParser):
     def find_reasoning_end_offset(self, token_ids: Sequence[int]) -> int | None:
         return self._parser_engine.find_reasoning_end_offset(token_ids)
 
-    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int]) -> None:
+    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int] | None) -> None:
         self._parser_engine.set_prompt_token_ids(prompt_token_ids)
         if self._counting_parser_engine is not None:
             self._counting_parser_engine.set_prompt_token_ids(prompt_token_ids)

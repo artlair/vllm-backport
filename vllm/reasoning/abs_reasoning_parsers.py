@@ -186,7 +186,7 @@ class ReasoningParser:
         """Adjust request parameters; override in subclasses as needed."""
         return request
 
-    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int]) -> None:
+    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int] | None) -> None:
         """Provide the rendered prompt before the output is parsed.
 
         Parsers that can tell whether the prompt already closes reasoning

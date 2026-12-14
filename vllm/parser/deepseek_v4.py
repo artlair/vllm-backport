@@ -135,6 +135,17 @@ class _OpenParam:
     held_back: bool
 
 
+def _pending_tag(text: str, dialect: _DsmlParamDialect) -> str:
+    """Keep a partial delimiter flushed by the lexer across a token-id match."""
+    start = text.rfind("<", text.rfind(">") + 1)
+    if start >= 0:
+        fragment = text[start:]
+        for tag in (dialect.param_start, dialect.param_close):
+            if tag.startswith(fragment) or fragment.startswith(tag):
+                return fragment
+    return ""
+
+
 def _match_open_param(
     raw_args: str, pos: int, dialect: _DsmlParamDialect
 ) -> _OpenParam | None:
@@ -143,9 +154,11 @@ def _match_open_param(
     if pm is None:
         return None
     value = pm.group(3)
-    cut = value.find(dialect.param_start, value.rfind(">") + 1)
-    if cut >= 0:
-        return _OpenParam(pm.group(1), pm.group(2), value[:cut], held_back=True)
+    pending = _pending_tag(value, dialect)
+    if pending:
+        return _OpenParam(
+            pm.group(1), pm.group(2), value[: -len(pending)], held_back=True
+        )
     return _OpenParam(pm.group(1), pm.group(2), value, held_back=False)
 
 
@@ -195,20 +208,19 @@ def _cannot_start_json(value: str) -> bool:
 class _DsmlValueExtender:
     """Incremental extender for a trailing open DSML parameter value."""
 
-    param_start: str
-    param_close: str
-    keep: int
-    tail: str
+    dialect: _DsmlParamDialect
     streams: bool
+    tail: str = ""
 
     def __call__(self, delta: str) -> str | None:
         text = self.tail + delta
-        if self.param_start in text or self.param_close in text:
+        if self.dialect.param_start in text or self.dialect.param_close in text:
             return None
-        self.tail = text[-self.keep :] if self.keep else ""
+        self.tail = _pending_tag(text, self.dialect)
         if not self.streams:
             return ""
-        return json.dumps(delta, ensure_ascii=False)[1:-1]
+        confirmed = text[: -len(self.tail)] if self.tail else text
+        return json.dumps(confirmed, ensure_ascii=False)[1:-1]
 
 
 def _dsml_arg_value_extender(
@@ -237,14 +249,7 @@ def _dsml_arg_value_extender(
     if not streams and not _cannot_start_json(open_param.value):
         return None
 
-    keep = max(len(dialect.param_start), len(dialect.param_close)) - 1
-    return _DsmlValueExtender(
-        param_start=dialect.param_start,
-        param_close=dialect.param_close,
-        keep=keep,
-        tail=raw_args[-keep:] if keep else "",
-        streams=streams,
-    )
+    return _DsmlValueExtender(dialect=dialect, streams=streams)
 
 
 def _unwrap_wrapper_args(
@@ -419,7 +424,10 @@ class DeepSeekV4Parser(ParserEngine):
         # A parser default that disagrees with the template leaves the state
         # machine in CONTENT while the model is inside an open <think> block,
         # so reasoning streams out as content.
-        if "thinking" in chat_kwargs or "enable_thinking" in chat_kwargs:
+        if (
+            chat_kwargs.get("thinking") is not None
+            or chat_kwargs.get("enable_thinking") is not None
+        ):
             thinking = bool(
                 chat_kwargs.get("thinking") or chat_kwargs.get("enable_thinking")
             )

@@ -220,6 +220,8 @@ class SimpleContext(ConversationContext):
             self._accumulated_logprobs.extend(delta_output.logprobs)
 
         if len(self.input_messages) == 0:
+            if self.response_parser is not None:
+                self.response_parser.set_prompt_token_ids(output.prompt_token_ids)
             output_prompt = output.prompt or ""
             output_prompt_token_ids = output.prompt_token_ids or []
             self.input_messages.append(
@@ -312,7 +314,13 @@ class ParsableContext(ConversationContext):
         self.enable_auto_tools = enable_auto_tools
 
         self.response_parser = response_parser or (
-            parser_cls(tokenizer, request.tools) if parser_cls is not None else None
+            parser_cls(
+                tokenizer,
+                request.tools,
+                chat_template_kwargs=request.chat_template_kwargs,
+            )
+            if parser_cls is not None
+            else None
         )
         self.parser_cls = parser_cls
         self.request = request
@@ -345,6 +353,7 @@ class ParsableContext(ConversationContext):
         self.finish_reason = completion.finish_reason
 
         if self.response_parser is not None:
+            self.response_parser.set_prompt_token_ids(output.prompt_token_ids)
             reasoning, content, tool_calls = self.response_parser.parse(
                 completion.text,
                 self.request,

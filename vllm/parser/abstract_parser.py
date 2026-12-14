@@ -191,7 +191,7 @@ class Parser:
         state.history_tool_call_cnt = count_history_tool_calls(request)
         state.history_tool_call_cnt_initialized = True
 
-    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int]) -> None:
+    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int] | None) -> None:
         if self._reasoning_parser is not None:
             self._reasoning_parser.set_prompt_token_ids(prompt_token_ids)
 
@@ -948,12 +948,10 @@ class DelegatingParser(Parser):
                 elif not delta_message.reasoning:
                     delta_message.reasoning = reasoning_from_this_batch
 
-            if (
-                delta_message
-                and delta_message.tool_calls
-                and delta_message.tool_calls[0].id is not None
-            ):
-                state.history_tool_call_cnt += 1
+            if delta_message and delta_message.tool_calls:
+                state.history_tool_call_cnt += sum(
+                    call.id is not None for call in delta_message.tool_calls
+                )
 
         # No phase active: pass through as content.
         # Skip when reasoning just ended in this delta — the engine already

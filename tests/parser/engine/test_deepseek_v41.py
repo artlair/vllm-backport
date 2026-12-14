@@ -12,7 +12,7 @@ from tests.parser.engine.replay_harness import (
     collect_output,
     replay_streaming,
 )
-from vllm.parser.deepseek_v41 import deepseek_v41_config
+from vllm.parser.deepseek_v41 import DeepSeekV41Parser, deepseek_v41_config
 from vllm.parser.parser_manager import ParserManager
 
 CALLS = (
@@ -499,3 +499,98 @@ def test_long_string_argument_streams_before_close():
     ]
     assert len(arg_chunks) > len(body) // 64
     assert json.loads("".join(arg_chunks)) == {"text": body}
+
+
+@pytest.mark.parametrize("pre_set", [True, False])
+def test_direct_delta_respects_closed_prompt_and_reuse(pre_set):
+    tokenizer, _ = tokenizer_for("12", False)
+    parser = DeepSeekV41Parser(tokenizer, chat_template_kwargs={"thinking": None})
+    ids = [55, 50, 51]
+    if pre_set:
+        parser.set_prompt_token_ids(ids)
+    delta = parser.parse_delta(
+        "12", [100, 101], _test_request(), None if pre_set else ids, finished=True
+    )
+    assert delta.content == "12" and not delta.reasoning
+    parser.set_prompt_token_ids(None)
+    reasoning, content, _ = parser.parse("12", _test_request())
+    assert reasoning == "12" and not content
+
+
+@pytest.mark.parametrize("split", ["</｜DSML", "</｜DSML｜ par", "<"])
+def test_delimiter_split_by_dropped_special_token(split):
+    text = CALLS.replace("杭州", "hello")
+    if split == "<":
+        text = text.replace("</｜DSML｜ parameter>\n", "", 1)
+    boundary = text.index(split, text.index("hello")) + len(split)
+    _, tokens = tokenizer_for(text, False)
+    tokens.insert(boundary, (99, "<｜pad｜>"))
+    tokenizer = MockTokenizer({"<think>": 50, "</think>": 51, "<｜pad｜>": 99}, tokens)
+    output = collect_output(
+        replay_streaming(
+            parser_for(tokenizer, {"thinking": False}),
+            tokens,
+            chunk_size=1,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+        )
+    )
+    assert json.loads(output.tool_calls[0]["arguments"]) == {
+        "city": "hello",
+        "count": 42,
+    }
+
+
+@pytest.mark.parametrize("context_kind", ["simple", "parsable"])
+@pytest.mark.parametrize("thinking", [False, True])
+def test_responses_context_honors_prompt(context_kind, thinking):
+    from vllm.entrypoints.openai.responses.context import ParsableContext, SimpleContext
+    from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+    from vllm.outputs import CompletionOutput, RequestOutput
+
+    tokenizer, tokens = tokenizer_for("12", False)
+    controls = {"thinking": thinking}
+    request = ResponsesRequest(
+        model="test", input="test", chat_template_kwargs=controls
+    )
+    cls = type(parser_for(tokenizer, controls))
+    output = RequestOutput(
+        request_id="test",
+        prompt=None,
+        prompt_token_ids=[55, 50, 51] if thinking else [55],
+        prompt_logprobs=None,
+        outputs=[
+            CompletionOutput(
+                index=0,
+                text="12",
+                token_ids=[tid for tid, _ in tokens],
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason="stop",
+            )
+        ],
+        finished=True,
+    )
+    if context_kind == "simple":
+        simple = SimpleContext(
+            parser_cls=cls,
+            tokenizer=tokenizer,
+            request=request,
+            chat_template_kwargs=controls,
+        )
+        simple.append_output(output)
+        reasoning, content, _ = simple.response_parser.parse("12", request)
+        assert content == "12" and not reasoning
+    else:
+        context = ParsableContext(
+            tokenizer=tokenizer,
+            parser_cls=cls,
+            request=request,
+            response_messages=[],
+            available_tools=None,
+            chat_template=None,
+            chat_template_content_format="auto",
+        )
+        context.append_output(output)
+        assert [m.type for m in context.response_messages] == ["message"]
+        assert context.response_messages[0].content[0].text == "12"

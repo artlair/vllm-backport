@@ -94,17 +94,14 @@ class ParserEngineConfig:
 
     arg_structural_chars: frozenset[str] | None = None
 
-    # Called with the raw argument text after each streaming conversion whose
-    # prefix-safe JSON extends the JSON streamed so far; returns an extender
-    # when the text ends in an open value that is the last value in the
-    # converted JSON, else None. While live, the extender receives every delta
-    # in place of ``arg_converter`` until it returns None, meaning the delta
-    # closed the value. Returned text is streamed as is, so it must match what
-    # ``arg_converter`` would serialise for those raw characters. Deltas are
-    # lexer output: a terminal is never split across deltas, but the lexer
-    # flushes a held partial terminal as text at the end of the stream or
-    # before a terminal matched by token ID, so a truncated value may end in
-    # a terminal prefix. Requires ``arg_converter`` and ``stream_arg_deltas``.
+    # After conversion, an extender can consume further deltas of an open
+    # value without re-parsing all arguments. For a streamable trailing string
+    # it must return exactly the escaped JSON fragment to append. In hold mode
+    # its output is ignored, e.g. for a dropped non-JSON value or an empty
+    # or divergent safe prefix. Returning None requests reconversion even
+    # before a closing tag. The lexer can flush a partial delimiter as text
+    # before a token-id terminal, so extenders must hold ambiguous suffixes.
+    # Requires arg_converter and stream_arg_deltas.
     arg_value_extender: Callable[[str], ArgValueExtender | None] | None = None
 
     # Special tokens exempt from auto-drop but not state-machine terminals.

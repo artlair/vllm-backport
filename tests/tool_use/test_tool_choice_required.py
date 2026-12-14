@@ -2,15 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 import regex as re
 from openai.types.responses import FunctionTool, WebSearchTool
 from pydantic import TypeAdapter
 
+from tests.parser.engine.replay_harness import MockTokenizer
 from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
+from vllm.parser.abstract_parser import DelegatingParser
+from vllm.tool_parsers.abstract_tool_parser import ToolParser
 from vllm.tool_parsers.streaming import (
     RequiredToolCallScanner,
     extract_required_tool_call_streaming,
@@ -470,3 +475,63 @@ class TestNonFunctionToolsSkipped:
         any_of = schema["items"]["anyOf"]
         assert len(any_of) == 1
         assert any_of[0]["properties"]["name"]["enum"] == ["get_weather"]
+
+
+class _RequiredParser(DelegatingParser):
+    tool_parser_cls = ToolParser
+
+
+@pytest.mark.parametrize("cross_boundary", [False, True])
+def test_required_tool_ids_across_deltas(cross_boundary):
+    model = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type="kimi_k2"), hf_overrides=None
+    )
+    parser = _RequiredParser(MockTokenizer({}, []), model_config=model)
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=EXAMPLE_TOOLS,
+        tool_choice="required",
+    )
+    text = json.dumps(TWO_CALLS + TWO_CALLS[:1])
+    cuts = [text.rindex("}, {") + 1]
+    if cross_boundary:
+        cuts.insert(0, text.index("Dallas") + 2)
+    ids: list[str] = []
+    for part in _split_at(text, cuts):
+        delta = parser.parse_delta(
+            part, [], request, prompt_token_ids=[], finished=False
+        )
+        if delta:
+            ids.extend(tc.id for tc in delta.tool_calls if tc.id is not None)
+    assert ids == [
+        "functions.get_current_weather:0",
+        "functions.get_forecast:1",
+        "functions.get_current_weather:2",
+    ]
+
+
+@pytest.mark.parametrize("chunk", [1, 1024])
+def test_required_tool_first_fields_are_stable(chunk):
+    text = (
+        r'[{"na\u006de":"stub","para\u006deters":{"x":[null,true,1]},'
+        '"name":"other","parameters":{}}]'
+    )
+    calls = _stream_required_tool_calls(text, _fixed_len_deltas(text, chunk))
+    assert [(c["name"], c["arguments"]) for c in calls] == [
+        ("stub", '{"x":[null,true,1]}')
+    ]
+
+
+@pytest.mark.parametrize("chunk", [1, 1024])
+@pytest.mark.parametrize(
+    "text",
+    [
+        'junk [{"name":"stub","parameters":{}}]',
+        '[{"name":"stub","parameters":{bad}}]',
+        r'[{"na\xme":"stub","parameters":{}}]',
+        '[{"name":"stub" "parameters":{}}]',
+    ],
+)
+def test_required_tool_invalid_prefix_is_not_announced(text, chunk):
+    assert _stream_required_tool_calls(text, _fixed_len_deltas(text, chunk)) == []

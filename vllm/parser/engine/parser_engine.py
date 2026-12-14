@@ -255,14 +255,15 @@ class ParserEngine(Parser):
             self._streaming_initialized = True
             self._reset(initial_state=initial_state)
 
-    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int]) -> None:
+    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int] | None) -> None:
         """Start parsing in content when the prompt already closes reasoning,
         as with continue_final_message or a template that switches thinking
         off. Only configs with turn boundaries can tell a closed block in
         this turn from one in an earlier turn, so others are left as is.
         """
         self._prompt_closes_reasoning = (
-            self.parser_engine_config.initial_state is ParserState.REASONING
+            prompt_token_ids is not None
+            and self.parser_engine_config.initial_state is ParserState.REASONING
             and bool(self._turn_boundary_token_ids)
             and self.is_reasoning_end(prompt_token_ids)
         )
@@ -548,11 +549,13 @@ class ParserEngine(Parser):
         finished: bool,
     ) -> DeltaMessage | None:
         self._initialize_history_tool_call_cnt(request)
-        if not self._prompt_streaming_prepared and prompt_token_ids is not None:
-            # NOTE: call the hook BEFORE setting the flag, because the hook
-            # may invoke ``_reset`` (e.g. via ``initialize_streaming``) which
-            # clears ``_prompt_streaming_prepared``.
-            self.adjust_initial_state_from_prompt(prompt_token_ids)
+        if not self._prompt_streaming_prepared:
+            if prompt_token_ids is not None:
+                self.set_prompt_token_ids(prompt_token_ids)
+                self.adjust_initial_state_from_prompt(prompt_token_ids)
+            if self._prompt_closes_reasoning:
+                self._reset()
+            # Both hooks can reset the live streaming state.
             self._prompt_streaming_prepared = True
         self._check_skip_tool_parsing(request)
         events = self._feed(delta_text, delta_token_ids)
