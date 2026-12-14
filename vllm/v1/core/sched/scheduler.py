@@ -592,6 +592,63 @@ class Scheduler(SchedulerInterface):
                 end = request.num_tokens
             yield start, end
 
+    def _whole_mm_spans_fit(
+        self, request: Request, computed: int, target_capacity: int
+    ) -> bool:
+        """Check empty-step limits, independent of competing requests.
+
+        A partial KV hit shortens the target span, but a remaining image
+        still needs its entire encoder output. Lookahead can keep an earlier
+        image pinned at the last legal boundary before the next span.
+        """
+        cache = self.encoder_cache_manager
+        lookahead = self.num_prefill_lookahead
+        pins = cache.get_cached_input_ids(request)
+        features = request.mm_features
+        for start, end in self._whole_mm_spans(request, computed):
+            if end - start > target_capacity:
+                return False
+            # Include previous images that cannot be released by 'start'.
+            # A completed KV prefix without a live pin costs no encoder space.
+            lo, hi = get_mm_features_in_window(
+                features, start=max(0, start - lookahead), end=end
+            )
+            resident: dict[str, int] = {}
+            compute = 0
+            for i in range(lo, hi):
+                feature = features[i]
+                key = feature.identifier
+                if key in resident:
+                    continue
+                pos = feature.mm_position
+                item_end = pos.offset + pos.length
+                if i not in pins and computed > pos.offset:
+                    if item_end <= computed:
+                        continue
+                    # A prefix may leave just the image's closing text tokens.
+                    first, last = pos.get_embeds_indices_in_range(
+                        computed - pos.offset, pos.length
+                    )
+                    if first == last:
+                        continue
+                embeds = request.get_num_encoder_embeds(i)
+                resident[key] = embeds
+                if (
+                    item_end > start
+                    and key not in cache.cached
+                    and (
+                        self.ec_connector is None
+                        or not self.ec_connector.has_cache_item(key)
+                    )
+                ):
+                    compute += embeds
+            if (
+                sum(resident.values()) > cache.cache_size
+                or compute > self.max_num_encoder_input_tokens
+            ):
+                return False
+        return True
+
     def _mm_chunk_boundary(
         self, request: Request, computed: int, count: int, *, extend: bool
     ) -> int:
@@ -1147,17 +1204,13 @@ class Scheduler(SchedulerInterface):
                             self.max_num_scheduled_tokens,
                             self.scheduler_config.max_num_batched_tokens - draft_slots,
                         )
-                        if any(
-                            end - start > capacity
-                            for start, end in self._whole_mm_spans(
-                                request, num_computed_tokens
-                            )
+                        if not self._whole_mm_spans_fit(
+                            request, num_computed_tokens, capacity
                         ):
                             logger.error(
-                                "Request %s has a multimodal span exceeding the "
-                                "per-step prefill capacity of %d tokens.",
+                                "Request %s has an indivisible multimodal span "
+                                "exceeding target or encoder capacity.",
                                 request_id,
-                                capacity,
                             )
                             self.admission_error_reqs.add(request_id)
                             step_skipped_waiting.prepend_request(
@@ -1264,6 +1317,13 @@ class Scheduler(SchedulerInterface):
                         # later item or drafter lookahead blocked this step.
                         if request.has_encoder_inputs and not self.is_encoder_decoder:
                             self.encoder_cache_manager.free(request)
+                        if whole_mm:
+                            # Preserve the request for the next step but let
+                            # smaller requests use this step's remaining rows.
+                            step_skipped_waiting.prepend_request(
+                                request_queue.pop_request()
+                            )
+                            continue
                         break
 
                 # During async KV load, no forward pass is run yet.
@@ -1929,6 +1989,14 @@ class Scheduler(SchedulerInterface):
                 # already calculated encoder inputs and can skip here.
                 continue
 
+            if whole_mm and num_computed_tokens > start_pos:
+                # Match the admission check for a partially cached image.
+                first, last = mm_feature.mm_position.get_embeds_indices_in_range(
+                    num_computed_tokens - start_pos, num_encoder_tokens
+                )
+                if first == last:
+                    continue
+
             if not self.is_encoder_decoder:
                 # We are not using the encoder cache for encoder-decoder models,
                 # yet.
@@ -1942,8 +2010,17 @@ class Scheduler(SchedulerInterface):
                     # previous step.
                     continue
 
+            external_hit = (
+                whole_mm
+                and self.ec_connector is not None
+                and self.ec_connector.has_cache_item(item_identifier)
+            )
+            # External embeddings occupy cache space but need no local compute.
+            allocation_budget = (
+                num_encoder_embeds if external_hit else encoder_compute_budget
+            )
             if not self.encoder_cache_manager.can_allocate(
-                request, i, encoder_compute_budget, num_embeds_to_schedule
+                request, i, allocation_budget, num_embeds_to_schedule
             ):
                 # The encoder cache is full or the encoder budget is exhausted.
                 if prior_pins is not None:
@@ -1995,8 +2072,10 @@ class Scheduler(SchedulerInterface):
             if curr_embeds_end - curr_embeds_start == 0:
                 continue
 
-            if self.ec_connector is not None and self.ec_connector.has_cache_item(
-                item_identifier
+            if external_hit or (
+                not whole_mm
+                and self.ec_connector is not None
+                and self.ec_connector.has_cache_item(item_identifier)
             ):
                 mm_hashes_to_schedule.add(item_identifier)
                 external_load_encoder_input.append(i)

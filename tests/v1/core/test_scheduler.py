@@ -6986,16 +6986,26 @@ def test_mm_prefill_cached_prefix_reduces_required_capacity():
     assert scheduler.schedule().num_scheduled_tokens == {request.request_id: 448}
 
 
-def test_mm_prefill_adjacent_images_share_lookahead_boundary():
+def test_mm_prefill_adjacent_images_wait_for_competing_encoder_and_allow_text():
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
-        max_num_batched_tokens=600,
+        max_num_batched_tokens=1024,
         max_model_len=2048,
         long_prefill_token_threshold=128,
         disable_chunked_mm_input=True,
     )
     scheduler.num_prefill_lookahead = 1
-    (request,) = create_requests(
+    # Only 17 target tokens remain, but this request needs 576 encoder slots.
+    (busy,) = create_requests(
+        1,
+        577,
+        req_ids=["busy"],
+        max_tokens=1,
+        mm_hashes_list=[["busy-image"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=576)]],
+    )
+    busy.num_computed_tokens = 560
+    (images,) = create_requests(
         1,
         610,
         mm_positions=[
@@ -7005,13 +7015,111 @@ def test_mm_prefill_adjacent_images_share_lookahead_boundary():
             ]
         ],
     )
-    scheduler.add_request(request)
-    scheduler.max_num_encoder_input_tokens = 500
-    assert not scheduler.schedule().num_scheduled_tokens
-    scheduler.max_num_encoder_input_tokens = 600
+    (text,) = create_requests(1, 10, req_ids=["text"], max_tokens=1)
+    for req in (busy, images, text):
+        scheduler.add_request(req)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"busy": 17, "text": 10}
+    scheduler.update_from_output(first, make_output(scheduler))
+    assert images.status == RequestStatus.WAITING
     step = scheduler.schedule()
-    assert step.num_scheduled_tokens == {request.request_id: 600}
-    assert step.scheduled_encoder_inputs == {request.request_id: [0, 1]}
+    assert step.num_scheduled_tokens == {images.request_id: 600}
+    assert step.scheduled_encoder_inputs == {images.request_id: [0, 1]}
+
+
+@pytest.mark.parametrize(
+    "gap,prefix,same_image,accepted",
+    [
+        (0, 560, False, False),  # 592 target tokens but 1152 encoder slots
+        (0, 560, True, True),  # repeated image takes only 576 slots
+        (1, 0, False, False),  # lookahead still pins the preceding image
+        (1, 576, False, True),  # prefix consumed it without pinning
+        (2, 0, False, True),  # room to release the first pin
+    ],
+)
+def test_mm_prefill_cache_capacity_and_lookahead(gap, prefix, same_image, accepted):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        max_model_len=2048,
+        long_prefill_token_threshold=256,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    (images,) = create_requests(
+        1,
+        1160,
+        mm_hashes_list=[["one", "one" if same_image else "two"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=576),
+                PlaceholderRange(offset=576 + gap, length=576),
+            ]
+        ],
+    )
+    images.num_computed_tokens = prefix
+    (text,) = create_requests(1, 10, req_ids=["text"])
+    scheduler.add_request(images)
+    scheduler.add_request(text)
+    step = scheduler.schedule()
+    if accepted:
+        assert step.scheduled_encoder_inputs[images.request_id] == (
+            [1] if prefix == 576 else [0]
+        )
+        if gap == 2:
+            # Progress through the separator, then reuse the encoder cache.
+            assert scheduler.schedule().num_scheduled_tokens[images.request_id] == 1
+            assert scheduler.schedule().scheduled_encoder_inputs[images.request_id] == [
+                1
+            ]
+    else:
+        assert step.num_scheduled_tokens == {"text": 10}
+        outputs = scheduler.update_from_output(step, make_output(scheduler))
+        assert any(
+            out.request_id == images.request_id
+            and out.finish_reason == FinishReason.ERROR
+            for out in outputs[0].outputs
+        )
+
+
+@pytest.mark.parametrize("cached", [None, "local", "external"])
+def test_mm_prefill_only_counts_uncached_encoder_compute(cached):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        max_model_len=2048,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    scheduler.max_num_encoder_input_tokens = 576
+    (images,) = create_requests(
+        1,
+        610,
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=300),
+                PlaceholderRange(offset=300, length=300),
+            ]
+        ],
+    )
+    if cached == "local":
+        cache = scheduler.encoder_cache_manager
+        cache.allocate(images, 0)
+        cache.free(images)
+    elif cached == "external":
+        scheduler.ec_connector = Mock()
+        scheduler.ec_connector.has_cache_item.side_effect = {
+            images.mm_features[1].identifier
+        }.__contains__
+    scheduler.add_request(images)
+    step = scheduler.schedule()
+    if cached:
+        local_input = 1 if cached == "local" else 0
+        assert step.scheduled_encoder_inputs == {images.request_id: [local_input]}
+    else:
+        assert not step.num_scheduled_tokens
+        outputs = scheduler.update_from_output(step, make_output(scheduler))
+        assert outputs[0].outputs[0].finish_reason == FinishReason.ERROR
 
 
 def test_sync_v2_pp_keeps_stepping_before_first_sample(monkeypatch):
@@ -7094,3 +7202,28 @@ def test_mm_prefill_failed_admission_is_final_before_output():
     assert not scheduler.schedule().num_scheduled_tokens
     result = scheduler.update_from_output(failed_step, make_output(scheduler))
     assert [out.finish_reason for out in result[0].outputs] == [FinishReason.ERROR]
+
+
+def test_mm_prefill_cached_embedding_tail_needs_no_encoder_space():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        max_model_len=2048,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    (request,) = create_requests(
+        1,
+        1160,
+        mm_positions=[
+            [
+                PlaceholderRange(
+                    offset=0, length=576, is_embed=torch.arange(576) < 560
+                ),
+                PlaceholderRange(offset=576, length=576),
+            ]
+        ],
+    )
+    request.num_computed_tokens = 560
+    scheduler.add_request(request)
+    assert scheduler.schedule().scheduled_encoder_inputs == {request.request_id: [1]}
