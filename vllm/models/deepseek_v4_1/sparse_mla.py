@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek-V4.1 FlashMLA sparse backend, metadata, and metadata builders."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 import torch
@@ -139,6 +139,9 @@ class DeepseekV4FlashMLAMetadata(AttentionMetadata):
     req_id_per_token: torch.Tensor
     block_size: int
     topk_tokens: int
+    # A relay shadow inserts KV without attending. Its first local consumer
+    # must miss even when the previous step used the same source and shape.
+    gather_epoch: object = field(default_factory=object, compare=False, repr=False)
 
 
 class DeepseekV4SparseMLAMetadataBuilder(

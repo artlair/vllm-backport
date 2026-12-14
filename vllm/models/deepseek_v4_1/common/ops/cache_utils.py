@@ -226,7 +226,15 @@ def quantize_and_insert_k_cache(
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "out_stride0",
+        "seq_lens_ptr",
+        "block_table_ptr",
+        "offset",
+        "gather_lens_ptr",
+    ]
+)
 def _dequantize_and_gather_k_kernel(
     out_ptr,
     out_stride0,
@@ -262,6 +270,7 @@ def _dequantize_and_gather_k_kernel(
         gather_len = seq_len
     start_pos = seq_len - gather_len
 
+    out_row_ptr = out_ptr + batch_idx.to(tl.int64) * out_stride0
     for i in range(worker_id, gather_len, num_workers):
         # Calculate the actual token index in the sequence
         pos = start_pos + i
@@ -293,7 +302,7 @@ def _dequantize_and_gather_k_kernel(
         token_bf16_ptr = token_data_ptr + fp8_dim
 
         # Output pointer for this token (flattened)
-        output_row_ptr = out_ptr + batch_idx * out_stride0 + (offset + i) * out_stride1
+        output_row_ptr = out_row_ptr + (offset + i) * out_stride1
 
         # ========== Dequantize FP8 portion using UE8M0 ==========
         # The quantization blocks tile fp8_dim exactly, so the whole fp8

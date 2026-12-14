@@ -3,7 +3,7 @@
 
 import inspect
 import os
-from collections.abc import Iterator
+from collections.abc import Hashable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from itertools import accumulate
@@ -26,6 +26,7 @@ def _compute_bytes(shape: tuple[int, ...], dtype: torch.dtype) -> int:
 # Constants
 _MB = 1024**2
 _GiB = 1024**3
+_VIEW_ALIGNMENT = 256
 
 # Global workspace manager instance
 _manager: "WorkspaceManager | None" = None
@@ -66,6 +67,13 @@ class WorkspaceManager:
         self._current_workspaces: list[torch.Tensor | None] = [None] * (
             self._num_ubatches * self._num_lanes
         )
+        # One retained tail per (ubatch, lane), invalidated on overlap or growth.
+        self._retained: list[tuple[Hashable, int, int] | None] = [
+            None for _ in self._current_workspaces
+        ]
+        # A captured scratch write can replay between two eager prefill layers
+        # without calling get_simultaneous again.
+        self._captured_bytes = [0] * len(self._current_workspaces)
         self._locked: bool = False
 
     @staticmethod
@@ -125,13 +133,23 @@ class WorkspaceManager:
             List of tensor views into the workspace buffer, one per shape/dtype pair.
         """
         actual_bytes = [_compute_bytes(s, d) for s, d in shapes_and_dtypes]
-        aligned_bytes = [round_up(actual, 256) for actual in actual_bytes]
+        aligned_bytes = [round_up(actual, _VIEW_ALIGNMENT) for actual in actual_bytes]
         total_bytes = sum(aligned_bytes)
 
         # Calculate cumulative offsets using itertools.accumulate
         offsets = list(accumulate([0] + aligned_bytes[:-1]))
 
-        current_workspace = self._ensure_workspace_size(total_bytes)
+        slot = self._get_workspace_id()
+        current_workspace = self._ensure_workspace_size(total_bytes, slot)
+        if (
+            total_bytes > self._captured_bytes[slot]
+            and self._device.type == "cuda"
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            self._captured_bytes[slot] = total_bytes
+        retained = self._retained[slot]
+        if retained is not None and total_bytes > retained[1]:
+            self._retained[slot] = None
 
         return [
             current_workspace[offsets[i] : offsets[i] + actual_bytes[i]]
@@ -140,15 +158,29 @@ class WorkspaceManager:
             for i in range(len(shapes_and_dtypes))
         ]
 
-    def _ensure_workspace_size(self, required_bytes: int) -> torch.Tensor:
-        """Ensure workspace is allocated and large enough, return current workspace.
+    def get_retained(
+        self, key: Hashable, shape: tuple[int, ...], dtype: torch.dtype
+    ) -> tuple[torch.Tensor, bool]:
+        """Return aligned tail scratch and whether the last contents are intact.
 
-        Args:
-            required_bytes: The number of bytes required.
-
-        Returns:
-            The current workspace tensor.
+        The caller identifies the data with a key and must finish writing before
+        the next workspace request. Smaller scratch requests use the front of
+        the same allocation and can leave this span untouched.
         """
+        size = _compute_bytes(shape, dtype)
+        aligned_size = round_up(size, _VIEW_ALIGNMENT)
+        slot = self._get_workspace_id()
+        workspace = self._ensure_workspace_size(aligned_size, slot)
+        start = workspace.numel() - aligned_size
+        record = (key, start, size)
+        if self._device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            # A graph holding the tail can overwrite any retained span.
+            self._captured_bytes[slot] = workspace.numel()
+        intact = start >= self._captured_bytes[slot] and self._retained[slot] == record
+        self._retained[slot] = record
+        return workspace[start : start + size].view(dtype).reshape(shape), intact
+
+    def _get_workspace_id(self) -> int:
         ubatch_id = dbo_current_ubatch_id()
         lane = _workspace_lane.get()
         if lane >= self._num_lanes:
@@ -156,7 +188,11 @@ class WorkspaceManager:
                 f"Workspace lane {lane} is not configured; manager has "
                 f"{self._num_lanes} lane(s)."
             )
-        workspace_id = ubatch_id * self._num_lanes + lane
+        return ubatch_id * self._num_lanes + lane
+
+    def _ensure_workspace_size(
+        self, required_bytes: int, workspace_id: int
+    ) -> torch.Tensor:
         current_workspace = self._current_workspaces[workspace_id]
         current_size = self._workspace_size_bytes(current_workspace)
 
@@ -197,6 +233,8 @@ class WorkspaceManager:
             # Resizing all ubatches here would orphan the other ubatch's
             # old tensor when it still holds views into it (DBO leak).
             self._current_workspaces[workspace_id] = None
+            self._retained[workspace_id] = None
+            self._captured_bytes[workspace_id] = 0
             del current_workspace
             # Release the freed segment back to CUDA so the caching
             # allocator can reuse the GPU memory for the larger
@@ -210,6 +248,7 @@ class WorkspaceManager:
             current_workspace = self._current_workspaces[workspace_id]
 
             if envs.VLLM_DEBUG_WORKSPACE:
+                ubatch_id, lane = divmod(workspace_id, self._num_lanes)
                 logger.info(
                     "[WORKSPACE DEBUG] Resized workspace from '%s': %.2f MB -> "
                     "%.2f MB (ubatch %d, lane %d)",
