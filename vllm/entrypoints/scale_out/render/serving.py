@@ -174,7 +174,9 @@ class ServingRender(BaseServing):
         render_chat_request so the rendered tokens match the server exactly.
         """
         chat_req = AnthropicServingMessages.to_chat_completion_request(
-            request, merge_inline_system=self._merge_inline_system
+            request,
+            merge_inline_system=self._merge_inline_system,
+            inline_tool_images=self.model_config.tokenizer_mode == "deepseek_v41",
         )
         return await self.render_chat_request(chat_req)
 

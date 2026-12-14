@@ -397,9 +397,15 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                 add_generation_prompt=kwargs.get("add_generation_prompt", True),
                 continue_final_message=kwargs.get("continue_final_message", False),
             )
-            tokenize = kwargs.get("tokenize", True)
-            if not tokenize and nonce not in prompt:
-                return prompt
+            sentinel_re = None
+            if nonce in prompt:
+                sentinel_re = re.compile(
+                    f"{_ESCAPE_OPEN}{nonce}:(.*?){_ESCAPE_CLOSE}", re.DOTALL
+                )
+            if not kwargs.get("tokenize", True):
+                if sentinel_re is None:
+                    return prompt
+                return sentinel_re.sub(_unwrap_sentinel_match, prompt)
             max_length = kwargs.get("max_length")
             truncation = kwargs.get("truncation", max_length is not None)
             if isinstance(truncation, str):
@@ -414,20 +420,16 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
             if truncation and max_length is not None:
                 if type(max_length) is not int or max_length < 0:
                     raise ValueError("max_length must be a nonnegative integer")
-                if max_length == 0 and tokenize:
+                if max_length == 0:
                     return []
-            if nonce not in prompt:
+                # HF uses an unbounded sentinel above the backend integer range.
+                if max_length >= 2**63:
+                    max_length = None
+            if sentinel_re is None:
                 tokenizer_kwargs = {}
-                if truncation and max_length is not None and max_length < 2**63:
+                if truncation and max_length is not None:
                     tokenizer_kwargs = {"truncation": True, "max_length": max_length}
                 return self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
-
-            sentinel_re = re.compile(
-                f"{_ESCAPE_OPEN}{nonce}:(.*?){_ESCAPE_CLOSE}", re.DOTALL
-            )
-            # Tokenizing this text again would make the escaped tokens special.
-            if not kwargs.get("tokenize", True):
-                return sentinel_re.sub(_unwrap_sentinel_match, prompt)
 
             assert added_tokens_re is not None
             return _tokenize_with_escaped_sentinels(

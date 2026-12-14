@@ -984,3 +984,69 @@ def test_anthropic_parallel_tool_images_stay_attached(render_with_media):
     assert text.index("result red") < text.index("result blue")
     images = prompt["multi_modal_data"]["image"]
     assert [im.getpixel((0, 0)) for im in images] == [(255, 0, 0), (0, 0, 255)]
+
+
+@pytest.mark.parametrize("content", ["plain", "a <think> b"])
+def test_text_only_render_ignores_token_truncation(content):
+    messages = [{"role": "user", "content": content}]
+    expected = render(messages)
+    for kwargs in (
+        {"truncation": "bogus"},
+        {"max_length": -1},
+        {"truncation": True, "max_length": 1},
+    ):
+        assert render(messages, **kwargs) == expected
+    assert _TOK.apply_chat_template(
+        messages, truncation=True, max_length=2**63
+    ) == _tokenize(messages)
+
+
+@pytest.mark.parametrize("flag", ["enable_thinking", "thinking"])
+def test_anthropic_null_flags_respect_disabled_thinking(flag):
+    request = AnthropicMessagesRequest(
+        model="test",
+        max_tokens=128,
+        messages=[_USER],
+        thinking={"type": "disabled"},
+        chat_template_kwargs={flag: None},
+    )
+    chat = AnthropicServingMessages.to_chat_completion_request(request)
+    assert render(chat.messages, **chat.chat_template_kwargs).endswith("</think>")
+
+
+def test_scale_out_interleaved_tool_media(render_with_media):
+    from unittest.mock import AsyncMock
+
+    from vllm.entrypoints.scale_out.render.serving import ServingRender
+
+    result = _anthropic_image_result("red")
+    result["content"].extend(_anthropic_image_result("blue")["content"])
+    request = AnthropicMessagesRequest(
+        model="test",
+        max_tokens=128,
+        messages=[
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "red", "name": "chart", "input": {}}
+                ],
+            },
+            {"role": "user", "content": [result]},
+        ],
+    )
+    server = SimpleNamespace(
+        model_config=SimpleNamespace(tokenizer_mode="deepseek_v41"),
+        _merge_inline_system=False,
+        render_chat_request=AsyncMock(),
+    )
+    asyncio.run(ServingRender.render_messages_request(server, request))
+    chat = server.render_chat_request.await_args.args[0]
+    prompt, text = render_with_media(chat.messages)
+    assert (
+        f"result red\n\nred\n\n{IMAGE_PLACEHOLDER}"
+        f"\n\nresult blue\n\nblue\n\n{IMAGE_PLACEHOLDER}" in text
+    )
+    assert [im.getpixel((0, 0)) for im in prompt["multi_modal_data"]["image"]] == [
+        (255, 0, 0),
+        (0, 0, 255),
+    ]

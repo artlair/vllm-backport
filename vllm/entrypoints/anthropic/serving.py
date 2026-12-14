@@ -431,47 +431,38 @@ class AnthropicServingMessages(OpenAIServingChat):
         inline_tool_images: bool = False,
     ) -> None:
         """Convert user tool_result with text and image support"""
-        tool_text = ""
-        tool_image_urls: list[str] = []
-        tool_reference: list[dict[str, Any]] = []
-
-        if isinstance(block.content, str):
-            tool_text = block.content
-        elif isinstance(block.content, list):
-            text_parts: list[str] = []
+        parts: list[dict[str, Any]] = []
+        if isinstance(block.content, list):
             for item in block.content:
                 if not isinstance(item, dict):
                     continue
                 item_type = item.get("type")
                 if item_type == "text":
-                    text_parts.append(item.get("text", ""))
+                    parts.append({"type": "text", "text": item.get("text") or ""})
                 elif item_type == "image":
-                    source = item.get("source", {})
-                    url = cls._convert_image_source_to_url(source)
+                    url = cls._convert_image_source_to_url(item.get("source", {}))
                     if url:
-                        tool_image_urls.append(url)
+                        parts.append({"type": "image_url", "image_url": {"url": url}})
                 elif item_type == "tool_reference":
-                    ref_name = item.get("tool_name") or item.get("name")
-                    if ref_name:
-                        tool_reference.append(
-                            {"type": "tool_reference", "name": ref_name}
-                        )
-            tool_text = "\n".join(text_parts)
+                    name = item.get("tool_name") or item.get("name")
+                    if name:
+                        parts.append({"type": "tool_reference", "name": name})
 
-        tool_content: str | list[dict[str, Any]] = tool_text or ""
-        if tool_reference or (inline_tool_images and tool_image_urls):
-            # One tool message per tool_result. Chat templates that expand
-            # tool references check the first content part.
-            tool_content = tool_reference
-            if tool_text:
-                tool_content.append({"type": "text", "text": tool_text})
-            if inline_tool_images:
-                # V4.1 orders parallel results by call id. Keep the media
-                # attached so its placeholders follow the same permutation.
-                tool_content.extend(
-                    {"type": "image_url", "image_url": {"url": url}}
-                    for url in tool_image_urls
-                )
+        images: list[dict[str, Any]] = []
+        tool_content: str | list[dict[str, Any]]
+        if isinstance(block.content, str):
+            tool_content = block.content
+        elif inline_tool_images:
+            # V4.1 reorders results by call id. Keep references, captions and
+            # images in their original order within the corresponding result.
+            tool_content = parts or ""
+        else:
+            images = [part for part in parts if part["type"] == "image_url"]
+            refs = [part for part in parts if part["type"] == "tool_reference"]
+            text = "\n".join(part["text"] for part in parts if part["type"] == "text")
+            if refs and text:
+                refs.append({"type": "text", "text": text})
+            tool_content = refs or text
         openai_messages.append(
             {
                 "role": "tool",
@@ -480,16 +471,8 @@ class AnthropicServingMessages(OpenAIServingChat):
             }
         )
 
-        if tool_image_urls and not inline_tool_images:
-            openai_messages.append(
-                {
-                    "role": "user",
-                    "content": [  # type: ignore[dict-item]
-                        {"type": "image_url", "image_url": {"url": img}}
-                        for img in tool_image_urls
-                    ],
-                }
-            )
+        if images:
+            openai_messages.append({"role": "user", "content": images})
 
     @classmethod
     def _resolve_chat_template_kwargs(
@@ -506,7 +489,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         Explicit client-provided template kwargs win.
         """
         kwargs = dict(anthropic_request.chat_template_kwargs or {})
-        if "thinking" not in kwargs and "enable_thinking" not in kwargs:
+        if kwargs.get("thinking") is None and kwargs.get("enable_thinking") is None:
             kwargs["thinking"] = (
                 anthropic_request.thinking is not None
                 and anthropic_request.thinking.type != "disabled"
