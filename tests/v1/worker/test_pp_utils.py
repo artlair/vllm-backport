@@ -1086,8 +1086,7 @@ def test_pp_adaptive_flag_broadcast_uses_the_last_local_rank(monkeypatch):
 
 @requires_cuda
 @pytest.mark.parametrize("depth", [2, 6])
-@pytest.mark.parametrize("idle", [False, True])
-def test_defer_sampled_receive_until_before_consume(monkeypatch, depth, idle):
+def test_defer_sampled_receive_until_before_consume(monkeypatch, depth):
     handler = make_handler(
         monkeypatch, is_last_rank=False, num_speculative_steps=4, world_size=depth
     )
@@ -1101,9 +1100,8 @@ def test_defer_sampled_receive_until_before_consume(monkeypatch, depth, idle):
     assert isinstance(handler.queue[-1], pp_utils.DeferredRecv)
     for _ in range(depth - 1):
         assert len(calls) == 3
-        handler.get_prev_sampled_outputs(has_forward=not idle)
-        if not idle:
-            handler.receive(make_input_batch(needs_sample=False))
+        handler.get_prev_sampled_outputs()
+        handler.receive(make_input_batch(needs_sample=False))
     assert [tuple(t.shape) for t in calls[3:]] == [(3, 5), (2, 4), (3, 4)]
     outputs = handler.get_prev_sampled_outputs()
     assert outputs is not None
@@ -1124,7 +1122,8 @@ def test_deferred_receive_matches_broadcast_after_free(monkeypatch):
     handler.on_req_idx_freed(0)
     handler.on_req_idx_freed(1)
 
-    handler.get_prev_sampled_outputs(has_forward=False)
+    handler.get_prev_sampled_outputs()
+    handler.flush_receives()
     assert len(calls) == 6
     assert handler.get_prev_sampled_outputs() is None
 
@@ -1140,3 +1139,45 @@ def test_adaptive_confidences_posts_immediately_without_deferring(monkeypatch):
         handler.receive(make_input_batch(2))
         assert len(calls) == 4 * (step + 1)
         assert isinstance(handler.queue[-1], pp_utils.PendingRecv)
+
+
+@requires_cuda
+@pytest.mark.parametrize("depth", [2, 6])
+@pytest.mark.parametrize("pause", [False, True])
+def test_pp_flush_before_idle_and_resume(monkeypatch, depth, pause):
+    handler = make_handler(
+        monkeypatch, is_last_rank=False, num_speculative_steps=4, world_size=depth
+    )
+    calls = record_broadcasts(monkeypatch, fill_value=7)
+    batches = [1, 3, 5, 2, 6, 4, 7, 2, 1, 5, 4, 2, 6, 3]
+    for i, size in enumerate(batches):
+        prev = handler.get_prev_sampled_outputs()
+        if i >= depth:
+            assert prev["sampled_tokens"].shape == (batches[i - depth], 5)
+        handler.receive(make_input_batch(size))
+
+    assert len(calls) == 3 * (len(batches) - depth + 1)
+    runner = Mock(pp_handler=handler)
+    runner.req_states.draft_tokens = None
+    runner.update_pp_decode_requests = (
+        model_runner.GPUModelRunner.update_pp_decode_requests.__get__(runner)
+    )
+    if pause:
+        worker = object.__new__(gpu_worker.Worker)
+        worker.model_runner = runner
+        worker.synchronize_device()
+    else:
+        model_runner.GPUModelRunner.execute_model(
+            runner, SimpleNamespace(total_num_scheduled_tokens=0)
+        )
+    assert len(calls) == 3 * len(batches)
+    for i, size in enumerate(batches):
+        tokens, counts, drafts = calls[3 * i : 3 * i + 3]
+        assert tokens.shape == (size, 5) and tokens.dtype == torch.int64
+        assert counts.shape == (2, (size + 3) // 4 * 4) and counts.dtype == torch.int32
+        assert drafts.shape == (size, 4) and drafts.dtype == torch.int64
+    # A pause consumes no slot. A zero-token scheduler step consumes one.
+    remaining = depth if pause else depth - 1
+    for size in batches[-remaining:]:
+        assert handler.get_prev_sampled_outputs()["sampled_tokens"].shape == (size, 5)
+    assert len(calls) == 3 * len(batches)

@@ -461,8 +461,8 @@ def _drive(pp_utils, adaptive_module, rank: int, pp_size: int, case: str) -> Non
     relay = SimpleNamespace(deferred_confidences=False)
     real_get = handler.get_prev_sampled_outputs
 
-    def get_prev_sampled_outputs(draft_tokens, *, has_forward=True):
-        outputs = real_get(draft_tokens, has_forward=has_forward)
+    def get_prev_sampled_outputs(draft_tokens):
+        outputs = real_get(draft_tokens)
         relay.deferred_confidences = (
             outputs is not None and outputs.get("confidences") is not None
         )

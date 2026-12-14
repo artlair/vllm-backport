@@ -308,10 +308,7 @@ class PPHandler:
         )
 
     def get_prev_sampled_outputs(
-        self,
-        draft_tokens_to_update: torch.Tensor | None = None,
-        *,
-        has_forward: bool = True,
+        self, draft_tokens_to_update: torch.Tensor | None = None
     ) -> dict[str, torch.Tensor] | None:
         """Consume the entry from pp_size steps ago and wait for its recv event,
         then filter out entries whose request was freed since `receive`.
@@ -322,8 +319,6 @@ class PPHandler:
         # Reserve this step's slot; `receive` overwrites it if applicable.
         self.queue.append(None)
         assert not isinstance(slot, DeferredRecv), "posted by the previous step"
-        if not has_forward:
-            self._post_due_recv()
         if slot is None:
             return None
 
@@ -424,6 +419,12 @@ class PPHandler:
         slot = self.queue[0]
         if isinstance(slot, DeferredRecv):
             self.queue[0] = self._post_recv(slot)
+
+    def flush_receives(self) -> None:
+        """Match every broadcast before idle, without advancing the PP queue."""
+        for i, slot in enumerate(self.queue):
+            if isinstance(slot, DeferredRecv):
+                self.queue[i] = self._post_recv(slot)
 
     def _post_recv(self, recv: DeferredRecv) -> PendingRecv:
         num_reqs = recv.num_reqs

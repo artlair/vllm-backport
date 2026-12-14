@@ -1183,14 +1183,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 f"adjacent stages (previous stage: {previous}, this stage: {own})"
             )
 
-    def update_pp_decode_requests(self, has_forward: bool = True) -> None:
+    def update_pp_decode_requests(self):
         # For non-last PP ranks, update decode requests with sampler output from
         # the prior step in which they were scheduled (pp_size steps ago).
         if self.pp_handler is None:
             return
-        outputs = self.pp_handler.get_prev_sampled_outputs(
-            self.req_states.draft_tokens, has_forward=has_forward
-        )
+        outputs = self.pp_handler.get_prev_sampled_outputs(self.req_states.draft_tokens)
         confidences = None
         if outputs is not None:
             confidences = outputs.pop("confidences")
@@ -1821,16 +1819,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> ModelRunnerOutput | IntermediateTensors | None:
         if not dummy_run:
             # Update the request states.
-            self.update_pp_decode_requests(
-                has_forward=scheduler_output.total_num_scheduled_tokens > 0
-            )
+            self.update_pp_decode_requests()
             self.finish_requests(scheduler_output)
             self.free_states(scheduler_output)
             self.add_requests(scheduler_output)
             self.update_requests(scheduler_output)
             self.block_tables.apply_staged_writes()
             if scheduler_output.total_num_scheduled_tokens == 0:
-                # No need to run the model.
+                # EOS or abort can leave this as the last scheduler step.
+                if self.pp_handler is not None:
+                    self.pp_handler.flush_receives()
                 empty_output = self.kv_connector.no_forward(scheduler_output)
                 return self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
@@ -2439,6 +2437,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def shutdown(self) -> None:
         """Release GPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
+        if self.pp_handler is not None:
+            self.pp_handler.flush_receives()
         torch.accelerator.synchronize()
         self.cudagraph_manager = None
         if hasattr(self, "kv_caches"):

@@ -241,8 +241,15 @@ class Worker(WorkerBase):
             )
         return self._sleep_mode_backend
 
+    def synchronize_device(self) -> None:
+        # A keep-mode pause can skip the scheduler's zero-token cleanup step.
+        handler = getattr(self.model_runner, "pp_handler", None)
+        if handler is not None:
+            handler.flush_receives()
+        super().synchronize_device()
+
     def sleep(self, level: int = 1) -> None:
-        torch.accelerator.synchronize()
+        self.synchronize_device()
         free_bytes_before_sleep = torch.accelerator.get_memory_info()[0]
 
         # Save the buffers before level 2 sleep
