@@ -3,6 +3,7 @@
 """Compare the with and without prefix caching."""
 
 import copy
+import gc
 from collections.abc import Callable
 from dataclasses import replace
 from math import lcm
@@ -29,6 +30,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
+from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -42,6 +44,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
@@ -1644,7 +1647,7 @@ def test_cache_blocks(hash_fn):
     req = make_request("0", list(range(14)), block_size, hash_fn)
 
     # Test that blocks are cached correctly for 2 full blocks from the start.
-    blocks = [KVCacheBlock(block_id=i) for i in range(2)]
+    blocks = block_pool.get_new_blocks(2)
 
     block_pool.cache_full_blocks(
         request=req,
@@ -1660,7 +1663,7 @@ def test_cache_blocks(hash_fn):
 
     # Test that blocks that don't start from the beginning are cached
     # correctly.
-    blocks += [KVCacheBlock(block_id=2)]
+    blocks += block_pool.get_new_blocks(1)
     block_pool.cache_full_blocks(
         request=req,
         blocks=blocks,
@@ -1690,7 +1693,7 @@ def test_cache_blocks_multi_group():
     req = make_request("0", list(range(14)), block_size, sha256)
 
     # Cache the blocks for group 0.
-    blocks = [KVCacheBlock(block_id=i) for i in range(2)]
+    blocks = block_pool.get_new_blocks(2)
     block_pool.cache_full_blocks(
         request=req,
         blocks=blocks,
@@ -1704,7 +1707,7 @@ def test_cache_blocks_multi_group():
     assert all([block.block_hash is not None for block in blocks])
 
     # Cache the blocks for group 1.
-    blocks = [KVCacheBlock(block_id=i) for i in range(3)]
+    blocks = block_pool.get_new_blocks(3)
     block_pool.cache_full_blocks(
         request=req,
         blocks=blocks,
@@ -2025,6 +2028,132 @@ def test_prefill_not_enough_free_blocks_with_computed_blocks():
     assert {block.ref_cnt for block in block_part1[3:]} == {0}
 
 
+class _SharedPrompt(list[int]):
+    def copy(self):
+        return self
+
+
+@pytest.mark.parametrize("prompt_type", [list, _SharedPrompt])
+def test_request_owned_lists_stay_untracked_as_prefix_grows(prompt_type):
+    prompt = prompt_type(range(15))
+    request = make_request("0", prompt, 16, sha256)
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(16, 4),
+        max_model_len=64,
+        enable_caching=True,
+        hash_block_size=16,
+    )
+
+    request.append_output_token_ids(15)
+    assert manager.allocate_slots(request, 16) is not None
+    assert list(request.all_token_ids) == list(range(16))
+    assert len(request.block_hashes) == 1
+    assert prompt == list(range(15))
+    assert gc.is_tracked(prompt)
+    assert not gc.is_tracked(request._all_token_ids)
+    assert not gc.is_tracked(request._output_token_ids)
+    assert not gc.is_tracked(request.block_hashes)
+    assert not gc.is_tracked(manager.get_blocks(request.request_id).blocks[0])
+
+
+def test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group():
+    block_size = 16
+    config = make_kv_cache_config_hybrid_model(
+        block_size, num_blocks=50, sliding_window_blocks=2
+    )
+    # DeepSeek V4.1's compressor ring is scratch space, never a cached prefix.
+    config.kv_cache_groups.append(
+        KVCacheGroupSpec(
+            ["compressor"],
+            CircularBufferSpec(
+                block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+            ),
+        )
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    token_ids = list(range(4 * block_size + 1))
+    request = make_request("0", token_ids, block_size, sha256)
+    assert (
+        manager.allocate_slots(request, len(token_ids), delay_cache_blocks=True)
+        is not None
+    )
+    assert manager.estimate_cached_tokens(request) == 0
+
+    # The block table has an unhashed tail.
+    manager.cache_blocks(request, 2 * block_size)
+    assert manager.estimate_cached_tokens(request) == 2 * block_size
+
+    manager.cache_blocks(request, 4 * block_size)
+    assert manager.estimate_cached_tokens(request) == 4 * block_size
+
+    # The shortest cached prefix among participating groups limits the estimate.
+    full_attention_blocks = manager.get_blocks(request.request_id).blocks[0]
+    manager.block_pool.evict_blocks({full_attention_blocks[1].block_id})
+    assert manager.estimate_cached_tokens(request) == 4 * block_size
+    manager.block_pool.evict_blocks({full_attention_blocks[3].block_id})
+    assert manager.estimate_cached_tokens(request) == 3 * block_size
+
+    # Once any participating group has no cached blocks, the estimate drops to 0.
+    manager.block_pool.evict_blocks({blk.block_id for blk in full_attention_blocks[:3]})
+    assert manager.estimate_cached_tokens(request) == 0
+
+
+def test_estimate_cached_tokens_partial_tail_and_unknown_coverage():
+    config = make_kv_cache_config_hybrid_model(
+        16, num_blocks=12, sliding_window_blocks=2
+    )
+    manager = make_kv_cache_manager(config, max_model_len=64, hash_block_size=8)
+    request = make_request("0", list(range(32)), 8, sha256)
+    assert manager.allocate_slots(request, 32) is not None
+    tail = manager.get_blocks(request.request_id).blocks[0][-1]
+    manager.block_pool.evict_blocks({tail.block_id})
+    manager.block_pool.cache_partial_block(request, tail, 24, 0, 16)
+    assert manager.estimate_cached_tokens(request) == 24
+
+    # An entry with no known coverage cannot extend the estimate.
+    tail.block_hash_num_tokens = None
+    assert manager.estimate_cached_tokens(request) == 16
+
+
+def test_estimate_cached_tokens_scratch_only():
+    spec = CircularBufferSpec(
+        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["compressor"], spec)],
+    )
+    manager = make_kv_cache_manager(config, max_model_len=64, hash_block_size=16)
+    request = make_request("0", list(range(16)), 16, sha256)
+    assert manager.allocate_slots(request, 16) is not None
+    assert manager.estimate_cached_tokens(request) == 0
+
+
+@pytest.mark.parametrize("enable_caching", [True, False])
+def test_block_pool_metrics_on_reuse(enable_caching):
+    metrics = KVCacheMetricsCollector(sample_rate=1.0)
+    pool = BlockPool(3, enable_caching, hash_block_size=16, metrics_collector=metrics)
+    blocks = pool.get_new_blocks(2)
+    assert set(metrics.block_metrics) == {block.block_id for block in blocks}
+    assert not metrics.drain_events()
+    previous = metrics.block_metrics.copy()
+    if enable_caching:
+        # Reuse one hashed and one unhashed block. Both should emit metrics.
+        request = make_request("0", list(range(16)), 16, sha256)
+        pool.cache_full_blocks(request, blocks, 0, 1, 16, 0)
+    pool.free_blocks(blocks)
+    pool.get_new_blocks(2)
+    assert len(metrics.drain_events()) == (2 if enable_caching else 0)
+    for block_id, old_state in previous.items():
+        assert metrics.block_metrics[block_id] is not old_state
+
+
 def test_reset_prefix_cache():
     block_size = 16
     manager = make_kv_cache_manager(
@@ -2060,8 +2189,11 @@ def test_reset_prefix_cache():
     manager.free(req0)
     manager.free(req1)
 
+    cache = manager.block_pool.cached_block_hash_to_block
     assert manager.reset_prefix_cache()
-    assert not manager.block_pool.cached_block_hash_to_block
+    # Cleared in place, so the map stays out of the cyclic GC.
+    assert manager.block_pool.cached_block_hash_to_block is cache
+    assert not cache and not gc.is_tracked(cache._cache)
     assert all([blk.block_hash is None for blk in manager.block_pool.blocks])
 
 
@@ -2110,33 +2242,27 @@ def test_maybe_evict_cached_block():
         pool.cached_block_hash_to_block.insert(block_hash, block)
 
     block0, block1, block2, block3 = pool.blocks
-    assert pool.cached_block_hash_to_block._cache == {
-        block_hash0: {
-            block0.block_id: block0,
-            block3.block_id: block3,
-        },
-        block_hash1: block1,
-        block_hash2: block2,
-    }
+    cache = pool.cached_block_hash_to_block
+    # Only bytes and block ids, and explicitly untracked: never traversed by GC.
+    assert not gc.is_tracked(cache._cache)
+    assert cache._cache == {block_hash0: 0, block_hash1: 1, block_hash2: 2}
+    assert cache._dup_ids == {block_hash0: {0: None, 3: None}}
     # Evict block1
     pool._maybe_evict_cached_block(block1)
-    assert pool.cached_block_hash_to_block._cache == {
-        block_hash0: {block0.block_id: block0, block3.block_id: block3},
-        block_hash2: block2,
-    }
+    assert cache._cache == {block_hash0: 0, block_hash2: 2}
+    assert cache._dup_ids == {block_hash0: {0: None, 3: None}}
     # Evict block0: block_hash0 entry should NOT be removed, as block3
     # also use the same hash
     pool._maybe_evict_cached_block(block0)
-    assert pool.cached_block_hash_to_block._cache == {
-        block_hash0: {block3.block_id: block3},
-        block_hash2: block2,
-    }
+    assert cache._cache == {block_hash0: 3, block_hash2: 2}
+    assert cache.get_one_block(block_hash0) is block3
+    assert cache._dup_ids == {}
     # Evict block2
     pool._maybe_evict_cached_block(block2)
-    assert pool.cached_block_hash_to_block._cache == {block_hash0: {3: block3}}
+    assert cache._cache == {block_hash0: 3}
     # Evict block3
     pool._maybe_evict_cached_block(block3)
-    assert pool.cached_block_hash_to_block._cache == {}
+    assert cache._cache == {}
 
 
 @pytest.mark.parametrize("blocks_to_cache", [2, 3, 10])
@@ -3740,12 +3866,11 @@ def test_hybrid_mamba_retention_mtp_resend_of_aligned_prompt():
 
 
 def test_block_lookup_cache_single_block_per_key():
-    cache = BlockHashToBlockMap()
+    block0, block1 = blocks = [KVCacheBlock(0), KVCacheBlock(1)]
+    cache = BlockHashToBlockMap(blocks)
     key0 = BlockHashWithGroupId(b"hash0")
     key1 = BlockHashWithGroupId(b"hash1")
     key2 = BlockHashWithGroupId(b"hash2")
-    block0 = KVCacheBlock(0)
-    block1 = KVCacheBlock(1)
 
     assert cache.get_one_block(key0) is None
     assert cache.get_one_block(key1) is None
@@ -3783,13 +3908,11 @@ def test_block_lookup_cache_single_block_per_key():
 
 
 def test_block_lookup_cache_multi_blocks_per_key():
-    cache = BlockHashToBlockMap()
+    blocks = [KVCacheBlock(i) for i in range(12)]
+    cache = BlockHashToBlockMap(blocks)
     key0 = BlockHashWithGroupId(b"hash0")
     key1 = BlockHashWithGroupId(b"hash1")
-    block00 = KVCacheBlock(0)
-    block01 = KVCacheBlock(1)
-    block10 = KVCacheBlock(10)
-    block11 = KVCacheBlock(11)
+    block00, block01, block10, block11 = blocks[0], blocks[1], blocks[10], blocks[11]
 
     assert cache.get_one_block(key0) is None
     assert cache.get_one_block(key1) is None
@@ -3812,6 +3935,70 @@ def test_block_lookup_cache_multi_blocks_per_key():
     assert cache.pop(key1, 11) is block11
     assert cache.get_one_block(key1) is None
     assert cache.pop(key1, 12) is None
+
+
+def test_block_lookup_cache_duplicate_key_order_and_contain():
+    blocks = [KVCacheBlock(i) for i in range(4)]
+    cache = BlockHashToBlockMap(blocks)
+    key = BlockHashWithGroupId(b"dup-key")
+    other_key = BlockHashWithGroupId(b"other-key")
+    block0, block1, block2, block3 = blocks
+
+    cache.insert(key, block0)
+    assert cache.contain(key, 0)
+    assert not cache.contain(key, 1)
+    assert not cache.contain(other_key, 0)
+
+    # Re-inserting the sole block is a no-op.
+    cache.insert(key, block0)
+    assert cache.get_one_block(key) is block0
+    assert len(cache) == 1
+
+    cache.insert(key, block1)
+    cache.insert(key, block2)
+    # Re-inserting existing primary or secondary blocks keeps insertion order.
+    cache.insert(key, block0)
+    cache.insert(key, block1)
+    assert len(cache) == 1
+    assert cache.get_one_block(key) is block0
+    assert cache.contain(key, 0)
+    assert cache.contain(key, 1)
+    assert cache.contain(key, 2)
+    assert not cache.contain(key, 3)
+
+    # Popping an absent block_id on a duplicate key leaves all entries intact.
+    assert cache.pop(key, 3) is None
+    assert cache.get_one_block(key) is block0
+
+    # Popping a non-head duplicate keeps the head and remaining duplicates.
+    assert cache.pop(key, 1) is block1
+    assert not cache.contain(key, 1)
+    assert cache.contain(key, 0)
+    assert cache.contain(key, 2)
+    assert cache.get_one_block(key) is block0
+
+    # Popping the head promotes the next remaining block in insertion order.
+    assert cache.pop(key, 0) is block0
+    assert not cache.contain(key, 0)
+    assert cache.contain(key, 2)
+    assert cache.get_one_block(key) is block2
+
+    assert cache.pop(key, 2) is block2
+    assert not cache.contain(key, 2)
+    assert cache.get_one_block(key) is None
+    assert len(cache) == 0
+
+    # Clearing removes both single and duplicate entries while keeping _cache untracked.
+    cache.insert(key, block0)
+    cache.insert(key, block1)
+    cache.insert(other_key, block3)
+    cache.clear()
+    assert len(cache) == 0
+    assert cache.get_one_block(key) is None
+    assert cache.get_one_block(other_key) is None
+    assert not cache.contain(key, 0)
+    assert not cache.contain(key, 1)
+    assert not gc.is_tracked(cache._cache)
 
 
 def test_can_fit_full_sequence_swa_cap_admits_long_prompt():

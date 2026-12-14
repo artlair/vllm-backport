@@ -14,6 +14,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.utils import length_from_prompt_token_ids_or_embeds
+from vllm.utils.gc_utils import gc_untrack, untracked_list
 from vllm.v1.engine import (
     EngineCoreEvent,
     EngineCoreEventType,
@@ -34,7 +35,8 @@ class StreamingUpdate:
     """Lightweight data for streaming session continuation.
 
     Contains only the fields needed to update an existing streaming session
-    with new input data.
+    with new input data. Streaming token IDs must be atomic `int` values
+    with no back-references, just like the original prompt tokens.
     """
 
     mm_features: list[MultiModalFeatureSpec] | None
@@ -57,6 +59,14 @@ class StreamingUpdate:
 
 
 class Request:
+    """Engine request with token and block hash lists outside cyclic GC.
+
+    Prompt, streaming and output token IDs must be atomic `int` values.
+    Custom `block_hasher` callbacks must return atomic `bytes` hashes.
+    Subclasses with back-references to the request or its lists can create
+    cycles that the garbage collector cannot reclaim.
+    """
+
     def __init__(
         self,
         request_id: str,
@@ -141,11 +151,11 @@ class Request:
         self.num_prompt_tokens = length_from_prompt_token_ids_or_embeds(
             prompt_token_ids, prompt_embeds
         )
-        self._output_token_ids: list[int] = []
+        self._output_token_ids: list[int] = untracked_list()
         if self.prompt_token_ids is None:
             self._all_token_ids: list[int] = [0] * self.num_prompt_tokens
         elif self.prompt_is_token_ids is None:
-            self._all_token_ids = self.prompt_token_ids.copy()
+            self._all_token_ids = list.copy(self.prompt_token_ids)
         else:
             # Mixed-mode prompt: positions covered by prompt_embeds hold a sentinel
             # special token id that may lie outside the embedding. Zero them, matching
@@ -155,6 +165,10 @@ class Request:
                 t if is_tok else 0
                 for t, is_tok in zip(self.prompt_token_ids, self.prompt_is_token_ids)
             ]
+
+        # The request's own lists contain only token IDs or hashes. Leave
+        # the caller's prompt list under its original GC policy.
+        gc_untrack(self._all_token_ids)
 
         # Used in async scheduling.
         self.num_output_placeholders = 0
@@ -216,7 +230,7 @@ class Request:
         # add_request, then observed each verify step); stays None otherwise.
         self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
 
-        self.block_hashes: list[BlockHash] = []
+        self.block_hashes: list[BlockHash] = untracked_list()
         # Store the block hasher without binding self to avoid creating a
         # reference cycle (Request -> partial -> Request) that prevents
         # immediate garbage collection via reference counting.
