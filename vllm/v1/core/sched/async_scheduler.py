@@ -28,14 +28,20 @@ class AsyncScheduler(Scheduler):
             if request.is_prefill_chunk:
                 continue
 
-            scheduler_output.pending_structured_output_tokens |= (
-                request.use_structured_output and request.num_output_placeholders > 0
-            )
             # The request will generate num_sampled_tokens_per_step new tokens
             # plus num_spec_tokens in this scheduling step. Diffusion has no AR
             # bonus token (num_sampled_tokens_per_step == 0) — only the canvas
             # (spec) tokens.
             cur_num_spec_tokens = len(spec_decode_tokens.get(req_id, ()))
+            if (
+                scheduler_output.has_structured_output_requests
+                and request.use_structured_output
+            ):
+                scheduler_output.pending_structured_output_tokens |= (
+                    request.num_output_placeholders > 0
+                )
+                if self.use_v2_model_runner and cur_num_spec_tokens:
+                    scheduler_output.has_structured_output_spec_decode = True
             request.num_output_placeholders += (
                 self.num_sampled_tokens_per_step + cur_num_spec_tokens
             )

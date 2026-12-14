@@ -845,3 +845,21 @@ def test_kv_pressure_preempt_mid_handoff(kv_role: str):
     else:
         assert handoff.is_finished()
         assert handoff.num_output_tokens == 1
+
+
+@pytest.mark.parametrize("drain_prefill", [True, False])
+def test_pp_grammar_needs_drafts_even_after_prefill_drains(drain_prefill: bool):
+    scheduler = _create_async_pp_scheduler(num_spec=4, pp_size=6)
+    (request,) = create_requests(num_requests=1, num_tokens=8, max_tokens=16)
+    scheduler.add_request(request)
+    prefill = scheduler.schedule()
+    assert not prefill.has_structured_output_spec_decode
+    if drain_prefill:
+        scheduler.update_from_output(prefill, _make_model_runner_output(prefill))
+
+    request.structured_output_request = Mock()
+    for _ in range(5):
+        assert scheduler.schedule().total_num_scheduled_tokens == 0
+    decode = scheduler.schedule()
+    assert decode.pending_structured_output_tokens == (not drain_prefill)
+    assert decode.has_structured_output_spec_decode

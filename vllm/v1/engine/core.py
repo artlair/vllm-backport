@@ -684,6 +684,14 @@ class EngineCore:
                 future = cast(Future[ModelRunnerOutput], exec_future)
             else:
                 if not scheduler_output.pending_structured_output_tokens:
+                    # A PP gap can drain the previous output before this decode.
+                    # Its draft IDs still have to replace the scheduler placeholders.
+                    if scheduler_output.has_structured_output_spec_decode:
+                        draft_token_ids = self.model_executor.take_draft_token_ids()
+                        if draft_token_ids is not None:
+                            self.scheduler.update_draft_token_ids_in_output(
+                                draft_token_ids, scheduler_output
+                            )
                     # We aren't waiting for any tokens, get any grammar output
                     # and sample immediately.
                     grammar_output = self.scheduler.get_grammar_bitmask(
@@ -740,7 +748,9 @@ class EngineCore:
         if deferred_scheduler_output:
             # When draft tokens are used with structured output, validate them
             # before computing the grammar bitmask for the deferred request.
-            if self.check_for_draft_tokens:
+            if deferred_scheduler_output.has_structured_output_spec_decode or (
+                self.check_for_draft_tokens and not self.vllm_config.use_v2_model_runner
+            ):
                 draft_token_ids = self.model_executor.take_draft_token_ids()
                 if draft_token_ids is not None:
                     # Update the draft token ids in the scheduler output to
