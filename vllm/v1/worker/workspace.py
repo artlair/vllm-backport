@@ -6,6 +6,7 @@ import os
 from collections.abc import Hashable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from itertools import accumulate
 from math import prod
 
@@ -26,7 +27,16 @@ def _compute_bytes(shape: tuple[int, ...], dtype: torch.dtype) -> int:
 # Constants
 _MB = 1024**2
 _GiB = 1024**3
-_VIEW_ALIGNMENT = 256
+WORKSPACE_VIEW_ALIGNMENT = 256
+
+
+@dataclass(frozen=True)
+class _RetainedSpan:
+    key: Hashable
+    start: int
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+
 
 # Global workspace manager instance
 _manager: "WorkspaceManager | None" = None
@@ -68,13 +78,16 @@ class WorkspaceManager:
             self._num_ubatches * self._num_lanes
         )
         # One retained tail per (ubatch, lane), invalidated on overlap or growth.
-        self._retained: list[tuple[Hashable, int, int] | None] = [
+        self._retained: list[_RetainedSpan | None] = [
             None for _ in self._current_workspaces
         ]
         # A captured scratch write can replay between two eager prefill layers
         # without calling get_simultaneous again.
         self._captured_bytes = [0] * len(self._current_workspaces)
         self._locked: bool = False
+
+    def _is_capturing(self) -> bool:
+        return self._device.type == "cuda" and torch.cuda.is_current_stream_capturing()
 
     @staticmethod
     def _workspace_size_bytes(workspace: torch.Tensor | None) -> int:
@@ -133,7 +146,9 @@ class WorkspaceManager:
             List of tensor views into the workspace buffer, one per shape/dtype pair.
         """
         actual_bytes = [_compute_bytes(s, d) for s, d in shapes_and_dtypes]
-        aligned_bytes = [round_up(actual, _VIEW_ALIGNMENT) for actual in actual_bytes]
+        aligned_bytes = [
+            round_up(actual, WORKSPACE_VIEW_ALIGNMENT) for actual in actual_bytes
+        ]
         total_bytes = sum(aligned_bytes)
 
         # Calculate cumulative offsets using itertools.accumulate
@@ -141,14 +156,10 @@ class WorkspaceManager:
 
         slot = self._get_workspace_id()
         current_workspace = self._ensure_workspace_size(total_bytes, slot)
-        if (
-            total_bytes > self._captured_bytes[slot]
-            and self._device.type == "cuda"
-            and torch.cuda.is_current_stream_capturing()
-        ):
+        if total_bytes > self._captured_bytes[slot] and self._is_capturing():
             self._captured_bytes[slot] = total_bytes
         retained = self._retained[slot]
-        if retained is not None and total_bytes > retained[1]:
+        if retained is not None and total_bytes > retained.start:
             self._retained[slot] = None
 
         return [
@@ -168,16 +179,16 @@ class WorkspaceManager:
         the same allocation and can leave this span untouched.
         """
         size = _compute_bytes(shape, dtype)
-        aligned_size = round_up(size, _VIEW_ALIGNMENT)
+        aligned_size = round_up(size, WORKSPACE_VIEW_ALIGNMENT)
         slot = self._get_workspace_id()
         workspace = self._ensure_workspace_size(aligned_size, slot)
         start = workspace.numel() - aligned_size
-        record = (key, start, size)
-        if self._device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        span = _RetainedSpan(key=key, start=start, shape=shape, dtype=dtype)
+        if self._is_capturing():
             # A graph holding the tail can overwrite any retained span.
             self._captured_bytes[slot] = workspace.numel()
-        intact = start >= self._captured_bytes[slot] and self._retained[slot] == record
-        self._retained[slot] = record
+        intact = start >= self._captured_bytes[slot] and self._retained[slot] == span
+        self._retained[slot] = span
         return workspace[start : start + size].view(dtype).reshape(shape), intact
 
     def _get_workspace_id(self) -> int:

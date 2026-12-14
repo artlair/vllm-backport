@@ -24,6 +24,7 @@ from vllm.models.deepseek_v4_1.sparse_mla import (
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import _ON_GFX950
 from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
 )
@@ -143,26 +144,28 @@ def _combine_topk_swa_indices_kernel(
         token_idx_in_query = token_idx - query_start
         pos = start_pos + token_idx_in_query
         visible = tl.maximum(pos + 1, 0)
-        if COMPRESS_RATIO > 0:
-            topk_len = tl.minimum(visible // COMPRESS_RATIO, TOP_K)
-        else:
-            topk_len = 0
         swa_len = tl.minimum(visible, WINDOW_SIZE)
 
-        topk_offset = tl.arange(0, PADDED_TOP_K)
-        topk_mask = topk_offset < topk_len
-        topk_indices = tl.load(
-            topk_indices_ptr + token_idx * topk_indices_stride + topk_offset,
-            mask=topk_mask,
-            other=-1,
-        )
-        valid_topk = (topk_indices >= 0) & (topk_indices < N)
-        topk_indices = tl.where(valid_topk, topk_indices + M * batch_idx, -1)
-        tl.store(
-            combined_indices_ptr + token_idx * combined_indices_stride + topk_offset,
-            topk_indices,
-            mask=topk_mask,
-        )
+        if COMPRESS_RATIO > 0 and TOP_K > 0:
+            topk_len = tl.minimum(visible // COMPRESS_RATIO, TOP_K)
+            topk_offset = tl.arange(0, PADDED_TOP_K)
+            topk_mask = topk_offset < topk_len
+            topk_indices = tl.load(
+                topk_indices_ptr + token_idx * topk_indices_stride + topk_offset,
+                mask=topk_mask,
+                other=-1,
+            )
+            valid_topk = (topk_indices >= 0) & (topk_indices < N)
+            topk_indices = tl.where(valid_topk, topk_indices + M * batch_idx, -1)
+            tl.store(
+                combined_indices_ptr
+                + token_idx * combined_indices_stride
+                + topk_offset,
+                topk_indices,
+                mask=topk_mask,
+            )
+        else:
+            topk_len = 0
 
         swa_offset = tl.arange(0, PADDED_WINDOW)
         tl.store(
@@ -175,6 +178,74 @@ def _combine_topk_swa_indices_kernel(
         )
 
         tl.store(combined_lens_ptr + token_idx, topk_len + swa_len)
+
+
+def _combine_topk_swa_indices_torch(
+    combined_indices: torch.Tensor,
+    combined_lens: torch.Tensor,
+    topk_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    gather_lens: torch.Tensor,
+    window_size: int,
+    compress_ratio: int,
+    logical_topk_width: int,
+    M: int,
+    N: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Torch fallback used on gfx950 where the 2D Triton grid can OOB."""
+    num_tokens, combined_topk = combined_indices.shape
+    # query_start_loc may have a non-zero base for a narrowed mixed batch.
+    query_lens = query_start_loc[1:] - query_start_loc[:-1]
+    req_ids = torch.repeat_interleave(
+        torch.arange(seq_lens.shape[0], device=seq_lens.device), query_lens
+    )
+    query_starts = query_start_loc[:-1] - query_start_loc[0]
+    token_offsets = torch.arange(num_tokens, device=seq_lens.device) - (
+        torch.repeat_interleave(query_starts, query_lens)
+    )
+    positions = seq_lens[req_ids] - query_lens[req_ids] + token_offsets
+
+    if logical_topk_width > 0:
+        topk_lens = torch.minimum(
+            (positions + 1) // compress_ratio,
+            torch.full_like(positions, logical_topk_width),
+        ).clamp_min(0)
+        topk_offsets = torch.arange(logical_topk_width, device=seq_lens.device)
+        topk_mask = topk_offsets[None, :] < topk_lens[:, None]
+        topk_values = topk_indices[:, :logical_topk_width].to(torch.int32)
+        topk_valid = topk_mask & (topk_values >= 0) & (topk_values < N)
+        combined_indices[:, :logical_topk_width] = torch.where(
+            topk_valid,
+            topk_values + (M * req_ids).to(torch.int32)[:, None],
+            -1,
+        )
+    else:
+        topk_lens = torch.zeros_like(positions)
+
+    swa_lens = torch.minimum(
+        positions + 1, torch.full_like(positions, window_size)
+    ).clamp_min(0)
+    swa_offsets = torch.arange(window_size, device=seq_lens.device)
+    swa_mask = swa_offsets[None, :] < swa_lens[:, None]
+    swa_columns = topk_lens[:, None] + swa_offsets[None, :]
+    gather_starts = seq_lens - gather_lens
+    swa_values = (
+        M * req_ids[:, None]
+        + N
+        + swa_offsets[None, :]
+        + positions[:, None]
+        - swa_lens[:, None]
+        + 1
+        - gather_starts[req_ids, None]
+    ).to(torch.int32)
+    rows = torch.arange(num_tokens, device=seq_lens.device)[:, None].expand_as(
+        swa_columns
+    )
+    flat_dst = rows[swa_mask] * combined_topk + swa_columns[swa_mask]
+    combined_indices.view(-1).index_copy_(0, flat_dst, swa_values[swa_mask])
+    combined_lens.copy_((topk_lens + swa_lens).to(torch.int32))
+    return combined_indices, combined_lens
 
 
 def combine_topk_swa_indices(
@@ -197,11 +268,7 @@ def combine_topk_swa_indices(
     """
     topk_indices = topk_indices.flatten(1).contiguous()
     num_tokens = topk_indices.shape[0]
-    combined_topk = (
-        (topk + window_size + _SPARSE_PREFILL_TOPK_ALIGNMENT - 1)
-        // _SPARSE_PREFILL_TOPK_ALIGNMENT
-        * _SPARSE_PREFILL_TOPK_ALIGNMENT
-    )
+    combined_topk = round_up(topk + window_size, _SPARSE_PREFILL_TOPK_ALIGNMENT)
     combined_indices = torch.full(
         (num_tokens, combined_topk),
         fill_value=-1,
@@ -233,54 +300,19 @@ def combine_topk_swa_indices(
         )
         return combined_indices, combined_lens
 
-    # query_start_loc may have a non-zero base for a narrowed mixed batch.
-    query_lens = query_start_loc[1:] - query_start_loc[:-1]
-    req_ids = torch.repeat_interleave(
-        torch.arange(seq_lens.shape[0], device=seq_lens.device), query_lens
+    return _combine_topk_swa_indices_torch(
+        combined_indices,
+        combined_lens,
+        topk_indices,
+        query_start_loc,
+        seq_lens,
+        gather_lens,
+        window_size,
+        compress_ratio,
+        logical_topk_width,
+        M,
+        N,
     )
-    query_starts = query_start_loc[:-1] - query_start_loc[0]
-    token_offsets = torch.arange(num_tokens, device=seq_lens.device) - (
-        torch.repeat_interleave(query_starts, query_lens)
-    )
-    positions = seq_lens[req_ids] - query_lens[req_ids] + token_offsets
-
-    topk_lens = torch.minimum(
-        (positions + 1) // max(compress_ratio, 1),
-        torch.full_like(positions, logical_topk_width),
-    ).clamp_min(0)
-    topk_offsets = torch.arange(logical_topk_width, device=seq_lens.device)
-    topk_mask = topk_offsets[None, :] < topk_lens[:, None]
-    topk_values = topk_indices[:, :logical_topk_width].to(torch.int32)
-    topk_valid = topk_mask & (topk_values >= 0) & (topk_values < N)
-    combined_indices[:, :logical_topk_width] = torch.where(
-        topk_valid,
-        topk_values + (M * req_ids).to(torch.int32)[:, None],
-        -1,
-    )
-
-    swa_lens = torch.minimum(
-        positions + 1, torch.full_like(positions, window_size)
-    ).clamp_min(0)
-    swa_offsets = torch.arange(window_size, device=seq_lens.device)
-    swa_mask = swa_offsets[None, :] < swa_lens[:, None]
-    swa_columns = topk_lens[:, None] + swa_offsets[None, :]
-    gather_starts = seq_lens - gather_lens
-    swa_values = (
-        M * req_ids[:, None]
-        + N
-        + swa_offsets[None, :]
-        + positions[:, None]
-        - swa_lens[:, None]
-        + 1
-        - gather_starts[req_ids, None]
-    ).to(torch.int32)
-    rows = torch.arange(num_tokens, device=seq_lens.device)[:, None].expand_as(
-        swa_columns
-    )
-    flat_dst = rows[swa_mask] * combined_topk + swa_columns[swa_mask]
-    combined_indices.view(-1).index_copy_(0, flat_dst, swa_values[swa_mask])
-    combined_lens.copy_((topk_lens + swa_lens).to(torch.int32))
-    return combined_indices, combined_lens
 
 
 @triton.jit
@@ -333,23 +365,25 @@ def _pack_global_topk_ragged_kernel(
     written = 0
     for start in range(0, topk, BLOCK_SIZE):
         offset = start + tl.arange(0, BLOCK_SIZE)
+        mask = offset < topk
         local_idx = tl.load(
             topk_indices_ptr + token_idx * topk_indices_stride + offset,
-            mask=offset < topk,
+            mask=mask,
             other=-1,
         )
-        valid = (offset < topk) & (local_idx >= 0)
+        valid = mask & (local_idx >= 0)
         block_numbers = tl.load(
             block_table_ptr + req_idx * block_table_stride + local_idx // block_size,
             mask=valid,
             other=0,
         )
         slot_ids = block_numbers * block_size + local_idx % block_size
-        rank = tl.cumsum(valid.to(tl.int32), axis=0) - 1
+        valid_i32 = valid.to(tl.int32)
+        rank = tl.cumsum(valid_i32, axis=0) - 1
         tl.store(
             global_topk_ragged_ptr + out_start + written + rank, slot_ids, mask=valid
         )
-        written += tl.sum(valid.to(tl.int32), axis=0)
+        written += tl.sum(valid_i32, axis=0)
 
 
 def compute_global_topk_ragged_indices_and_indptr(
@@ -862,6 +896,12 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             has_compressed=not swa_only,
         )
         assert chunk_plan
+        swa_block_table = swa_metadata.block_table[num_decodes:]
+        compressed_block_table = (
+            attn_metadata.block_table[num_decodes:]
+            if attn_metadata is not None
+            else None
+        )
         workspace_manager = current_workspace_manager()
         for chunk in chunk_plan:
             chunk_start, chunk_end, N, M = chunk
@@ -872,27 +912,26 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             else:
                 assert attn_metadata is not None
                 assert compressed_k_cache is not None
+                assert compressed_block_table is not None
                 # Consumers share compressed columns. Every layer replaces
                 # its own SWA columns and any overlapping scratch forces a miss.
                 key = (attn_metadata.gather_epoch, self.compressed_cache_prefix, chunk)
                 kv, intact = workspace_manager.get_retained(key, shape, torch.bfloat16)
-                if self.is_kv_source or not intact:
-                    block_table = attn_metadata.block_table[num_decodes:]
+                if N > 0 and (self.is_kv_source or not intact):
                     # compressed_k_cache is OCP on every platform (Triton encoder).
                     dequantize_and_gather_k_cache(
-                        kv[:chunk_size],
+                        kv,
                         compressed_k_cache,
                         seq_lens=seq_lens[chunk_start:chunk_end] // self.compress_ratio,
                         gather_lens=None,
-                        block_table=block_table[chunk_start:chunk_end],
+                        block_table=compressed_block_table[chunk_start:chunk_end],
                         block_size=attn_metadata.block_size // self.compress_ratio,
                         offset=0,
                         use_fnuz=False,
                     )
 
-            swa_block_table = swa_metadata.block_table[num_decodes:]
             dequantize_and_gather_k_cache(
-                kv[:chunk_size],
+                kv,
                 swa_k_cache,
                 seq_lens=seq_lens[chunk_start:chunk_end],
                 gather_lens=gather_lens[chunk_start:chunk_end],

@@ -409,3 +409,37 @@ def test_candidate_kernels_preserve_packed_bounds_and_padding(
         keep = valid & (block >= 0) & ((cols - ks[:, None]) // block_size == block)
         reference = torch.where(keep, 3.0, -torch.inf)
         torch.testing.assert_close(logits, reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("max_keys", "token_count", "row_step", "expected"),
+    [
+        (256, 64, 32, 32 * 256),  # fits inside unused FP8 gather budget
+        (512, 64, 32, 32 * 512),  # exact fit within aligned budget
+        (513, 64, 32, 0),  # one key over aligned budget -> allocator fallback
+        (1024, 64, 64, 0),  # needs full gather budget -> allocator fallback
+        (2048, 16, 16, 0),  # max_keys exceeds total_seq_lens -> fallback
+    ],
+)
+def test_reusable_prefill_logits_elems_respects_spare_gather_budget(
+    max_keys: int,
+    token_count: int,
+    row_step: int,
+    expected: int,
+) -> None:
+    chunks = [
+        SimpleNamespace(
+            max_local_total_seq_lens=max_keys,
+            token_start=0,
+            token_end=token_count,
+        )
+    ]
+    got = sparse_indexer._reusable_prefill_logits_elems(
+        chunks,  # type: ignore[arg-type]
+        row_step=row_step,
+        total_seq_lens=1024,
+        max_keys=max_keys,
+        head_dim=128,
+        fp8_itemsize=1,
+    )
+    assert got == expected

@@ -568,8 +568,13 @@ def _fp8_mqa_logits_triton_impl(
     if out is None:
         logits = torch.empty((M, N), dtype=torch.float32, device=q.device)
     else:
-        assert out.dtype == torch.float32 and out.device == q.device
-        assert out.is_contiguous() and out.numel() >= M * N
+        assert out.dtype == torch.float32 and out.device == q.device, (
+            f"out must be float32 on {q.device}, got {out.dtype} on {out.device}"
+        )
+        assert out.is_contiguous() and out.numel() >= M * N, (
+            f"out must be contiguous with at least {M * N} elements, "
+            f"got contiguous={out.is_contiguous()}, numel={out.numel()}"
+        )
         logits = out.view(-1)[: M * N].view(M, N)
 
     BLOCK_H = max(16, triton.next_power_of_2(num_heads))
