@@ -18,6 +18,7 @@ These tests pin the two claims the Ampere builders now make:
 """
 
 import math
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -55,6 +56,7 @@ from vllm.models.deepseek_v4_1.common.ops.cache_utils import (
 from vllm.models.deepseek_v4_1.sparse_mla import DeepseekV4SparseMLAMetadataBuilder
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+from vllm.utils import torch_utils
 from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadataBuilder,
@@ -956,7 +958,7 @@ _REPLAY_BATCHES = {
 
 @GPU
 @pytest.mark.parametrize("bucket", sorted(_REPLAY_BATCHES))
-def test_captured_decode_replay_matches_per_request_reference(bucket):
+def test_captured_decode_replay_matches_per_request_reference(bucket, monkeypatch):
     """A FULL decode graph must follow the live split it is replayed with.
 
     Capture happens with a full bucket, where every row is live. Replay then
@@ -965,6 +967,8 @@ def test_captured_decode_replay_matches_per_request_reference(bucket):
     must match an independent per-token reference and the padded rows must stay
     finite garbage instead of leaking into the live rows.
     """
+    # Graph teardown restores stream zero via vLLM's patched set_stream.
+    monkeypatch.setattr(torch_utils, "_current_stream_tls", threading.local())
     config = _lane_config(adaptive=True)
     rig = _DecodeRig(config, max_num_reqs=16, bucket=bucket)
     capture_batch, *replay_batches = _REPLAY_BATCHES[bucket]

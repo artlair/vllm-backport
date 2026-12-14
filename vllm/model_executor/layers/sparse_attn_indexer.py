@@ -405,6 +405,7 @@ def _profile_logits_bytes(max_model_len: int, max_decode_rows: int) -> int:
     prefill = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
     if is_deep_gemm_supported():
         return prefill
+    assert max_decode_rows > 0, "Triton indexer profiling requires a decode row bound"
     return max(prefill, max_decode_rows * max_model_len * torch.float32.itemsize)
 
 

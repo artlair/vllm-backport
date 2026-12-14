@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
 from typing import cast
 
 import pytest
@@ -8,6 +9,7 @@ import torch
 
 import vllm.v1.worker.workspace as workspace
 from vllm.config import VllmConfig
+from vllm.utils import torch_utils
 from vllm.v1.worker.gpu_worker import _num_workspace_lanes
 
 
@@ -152,7 +154,9 @@ def test_retained_gather_survives_only_disjoint_scratch() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph required")
-def test_retained_gather_excludes_captured_scratch() -> None:
+def test_retained_gather_excludes_captured_scratch(monkeypatch) -> None:
+    # Isolate the stream-zero restoration performed by graph teardown.
+    monkeypatch.setattr(torch_utils, "_current_stream_tls", threading.local())
     manager = workspace.WorkspaceManager(torch.device("cuda"))
     manager.get_simultaneous(((1024,), torch.uint8))
     manager.lock()
@@ -179,7 +183,8 @@ def test_empty_views_on_fresh_workspace():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph required")
-def test_retained_view_written_during_capture_is_never_reused():
+def test_retained_view_written_during_capture_is_never_reused(monkeypatch):
+    monkeypatch.setattr(torch_utils, "_current_stream_tls", threading.local())
     manager = workspace.WorkspaceManager(torch.device("cuda"))
     manager.get_simultaneous(((1024,), torch.uint8))
     graph = torch.cuda.CUDAGraph()
