@@ -956,11 +956,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         logits = self.model.compute_logits(hidden_states)
         # Profile the native filter even if the dummy batch takes FlashInfer.
         # Verification can expand every request into a target plus K drafts.
-        config = self.vllm_config.scheduler_config
-        rows = min(
-            config.max_num_batched_tokens,
-            config.max_num_seqs * (1 + self.num_speculative_steps),
-        )
+        rows = min(self.max_num_tokens, self.max_num_reqs * self.decode_query_len)
         warmup_top_k_top_p(logits.device, rows, logits.shape[-1])
         dummy_input_batch = InputBatch.make_dummy(
             num_reqs, num_reqs, self.input_buffers

@@ -347,7 +347,7 @@ def compiled_random_sample(logits: torch.Tensor) -> torch.Tensor:
 
 
 def warmup_top_k_top_p(device: torch.device, rows: int, vocab: int) -> None:
-    """Reserve verification workspace and compile the native seeded sampler."""
+    """Reserve workspace and compile the Triton top-k/top-p filter."""
     if not HAS_TRITON or not topk_topp_triton.is_supported(vocab):
         return
     topk_topp_triton.reserve_workspace(device, rows, vocab)

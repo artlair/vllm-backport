@@ -1327,25 +1327,28 @@ def test_token_logprobs_large_batch_int64_row_offset():
     )
 
 
+def _identity_logits(hidden_states: torch.Tensor) -> torch.Tensor:
+    return hidden_states
+
+
 @pytest.mark.parametrize("split_topk", [False, True])
 @pytest.mark.parametrize("num_prompt_logprobs", [-1, 3])
 def test_chunked_prompt_logprobs_match_unchunked(
-    num_prompt_logprobs: int, split_topk: bool, monkeypatch
+    num_prompt_logprobs: int, split_topk: bool
 ):
     """Chunks, and top-k blocks within them, written into preallocated outputs
     must match one unchunked pass."""
     if not current_platform.is_cuda_alike():
         pytest.skip("the logprob kernels are Triton")
-    from vllm.v1.worker.gpu.sample import prompt_logprob
     from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
     from vllm.v1.worker.gpu.sample.prompt_logprob import (
         CHUNK_SIZE,
+        TOPK_MAX_ELEMENTS,
         compute_prompt_logprobs_with_chunking,
     )
 
-    if split_topk:
-        # Blocks of 100 rows at full vocab, straddling the chunk boundaries.
-        monkeypatch.setattr(prompt_logprob, "TOPK_MAX_ELEMENTS", 100 * 513)
+    # Blocks of 100 rows at full vocab, straddling the chunk boundaries.
+    topk_max_elements = 100 * 513 if split_topk else TOPK_MAX_ELEMENTS
     device = torch.device(current_platform.device_type)
     vocab_size = 512
     num_tokens = 2 * CHUNK_SIZE + 3
@@ -1358,8 +1361,9 @@ def test_chunked_prompt_logprobs_match_unchunked(
     token_ids, logprobs, ranks = compute_prompt_logprobs_with_chunking(
         prompt_token_ids,
         logits,
-        lambda hidden_states: hidden_states,
+        _identity_logits,
         num_prompt_logprobs,
+        topk_max_elements=topk_max_elements,
     )
 
     num_logprobs = vocab_size if num_prompt_logprobs == -1 else num_prompt_logprobs
@@ -1395,7 +1399,7 @@ def test_prompt_logprobs_out_of_vocab(
     token_ids, scores, ranks = compute_prompt_logprobs_with_chunking(
         prompt_token_ids,
         logits,
-        lambda hidden_states: hidden_states,
+        _identity_logits,
         num_prompt_logprobs,
         logprobs_mode,
     )

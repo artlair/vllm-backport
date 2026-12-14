@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
 
+import numpy as np
 import pytest
 import torch
 
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
+from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 
 
 def _input_batch(req_ids: list[str], structured: bool) -> InputBatch:
@@ -98,10 +100,6 @@ def test_draft_tokens_follow_request_lifecycle() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 def test_grammar_masks_follow_scheduled_positions_after_adaptive_trim():
-    import numpy as np
-
-    from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
-
     worker = StructuredOutputsWorker(vocab_size=33, mask_stride=3, num_bonus_tokens=1)
     batch = _input_batch(["a", "b"], structured=True)
     batch.num_draft_tokens_per_req = np.array([2, 1], dtype=np.int32)
