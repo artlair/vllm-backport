@@ -10,7 +10,7 @@ from functools import cached_property
 from typing import Any
 
 from openai.types.responses import ToolChoiceFunction
-from pydantic import TypeAdapter
+from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
 from vllm.entrypoints.chat_utils import (
     get_tool_call_id_type,
@@ -20,7 +20,6 @@ from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
     ExtractedToolCallInformation,
     FunctionCall,
-    FunctionDefinition,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
@@ -43,6 +42,16 @@ from vllm.tool_parsers.streaming import (
 logger = init_logger(__name__)
 
 
+class _DecodedToolCall(BaseModel):
+    """Generated arguments can be any JSON value, unlike a tool's schema."""
+
+    name: str = Field(min_length=1)
+    parameters: JsonValue = None
+
+
+_REQUIRED_CALLS = TypeAdapter(list[_DecodedToolCall])
+
+
 class _CallObject(dict[str, Any]):
     """Keep JSON's last value, retaining the first call fields for the outer object."""
 
@@ -59,7 +68,7 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON constant {value}")
 
 
-def _parse_required_calls(content: str) -> list[FunctionDefinition]:
+def _parse_required_calls(content: str) -> list[_DecodedToolCall]:
     calls = json.loads(
         content, object_pairs_hook=_CallObject, parse_constant=_reject_json_constant
     )
@@ -72,9 +81,7 @@ def _parse_required_calls(content: str) -> list[FunctionDefinition]:
             call.update(call.first_fields)
     # Pydantic's JSON reader rejects unpaired surrogate escapes, including
     # those in nested keys and values that a Python dict would preserve.
-    return TypeAdapter(list[FunctionDefinition]).validate_json(
-        json.dumps(calls, allow_nan=False)
-    )
+    return _REQUIRED_CALLS.validate_json(json.dumps(calls, allow_nan=False))
 
 
 @dataclass

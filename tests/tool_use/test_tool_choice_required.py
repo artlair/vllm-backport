@@ -604,6 +604,18 @@ def test_required_all_json_values_preserve_next_call(chunk, value):
     text = '[{"name":"a","parameters":' + value + '},{"name":"b","parameters":{}}]'
     calls = _stream_required_tool_calls(text, _fixed_len_deltas(text, chunk))
     assert [c["arguments"] for c in calls] == [value, "{}"]
+    parser = _RequiredParser(MockTokenizer({}, []))
+    req = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=EXAMPLE_TOOLS,
+        tool_choice="required",
+    )
+    _, _, batch = parser.parse(text, req)
+    assert [(c.name, json.loads(c.arguments)) for c in batch] == [
+        (c["name"], json.loads(c["arguments"])) for c in calls
+    ]
+    assert type(json.loads(batch[0].arguments)) is type(json.loads(value))
 
 
 @pytest.mark.parametrize("chunk", [1, 7, 1024])
