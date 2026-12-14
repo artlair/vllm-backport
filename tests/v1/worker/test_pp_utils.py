@@ -1082,3 +1082,41 @@ def test_pp_adaptive_flag_broadcast_uses_the_last_local_rank(monkeypatch):
     assert model_runner.broadcast_pp_adaptive_verification_flag(True) is False
     assert pp_group.src_global_rank == 22
     assert model_runner.broadcast_pp_adaptive_verification_flag(False) is False
+
+
+@requires_cuda
+@pytest.mark.parametrize("depth", [2, 6])
+@pytest.mark.parametrize("idle", [False, True])
+def test_defer_sampled_receive_until_before_consume(monkeypatch, depth, idle):
+    handler = make_handler(
+        monkeypatch, is_last_rank=False, num_speculative_steps=4, world_size=depth
+    )
+    calls = record_broadcasts(monkeypatch, fill_value=7)
+    handler.get_prev_sampled_outputs()
+    handler.receive(make_input_batch(2))
+    assert len(calls) == 3  # communicator startup
+
+    handler.get_prev_sampled_outputs()
+    handler.receive(make_input_batch(3))
+    assert isinstance(handler.queue[-1], pp_utils.DeferredRecv)
+    for _ in range(depth - 1):
+        assert len(calls) == 3
+        handler.get_prev_sampled_outputs(has_forward=not idle)
+        if not idle:
+            handler.receive(make_input_batch(needs_sample=False))
+    assert [tuple(t.shape) for t in calls[3:]] == [(3, 5), (2, 4), (3, 4)]
+    outputs = handler.get_prev_sampled_outputs()
+    assert outputs is not None
+    assert (outputs["broadcast_drafts"] == 7).all()
+
+
+@requires_cuda
+def test_deferred_receive_matches_broadcast_after_free(monkeypatch):
+    handler = make_handler(monkeypatch, is_last_rank=False, num_speculative_steps=4)
+    handler._broadcast_ready = True
+    calls = record_broadcasts(monkeypatch)
+    handler.receive(make_input_batch(2))
+    handler.req_idx_gen_np[:2] += 1
+    handler.get_prev_sampled_outputs(has_forward=False)
+    assert len(calls) == 3
+    assert handler.get_prev_sampled_outputs() is None
