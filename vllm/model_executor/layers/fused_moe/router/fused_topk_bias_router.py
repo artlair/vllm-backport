@@ -91,7 +91,10 @@ def vllm_topk_softplus_sqrt(
     if image_sentinel_count not in (1, 5):
         raise ValueError("Native image routing supports one or five sentinels")
     if bias_vl is not None and image_sentinel_lo > 0 and image_sentinel_count == 1:
-        assert input_tokens is not None and hash_indices_table is None
+        if hash_indices_table is not None or input_tokens is None:
+            raise ValueError(
+                "Single-sentinel routing requires token ids without a hash table"
+            )
         input_tokens = input_tokens.masked_fill(input_tokens != image_sentinel_lo, 0)
     ops.topk_hash_softplus_sqrt(
         topk_weights,
@@ -391,6 +394,12 @@ class FusedTopKBiasRouter(BaseRouter):
         self.scoring_func = scoring_func
         self.routed_scaling_factor = routed_scaling_factor
         self.scoring_func = scoring_func
+        if (
+            image_sentinel_lo
+            and image_sentinel_count == 1
+            and hash_indices_table is not None
+        ):
+            raise ValueError("Single-sentinel vision routing cannot use a hash table")
         self._hash_indices_table = hash_indices_table
         # Vision bias: image sentinel tokens (consecutive in-vocab ids
         # starting at image_sentinel_lo) select experts with bias_vl instead

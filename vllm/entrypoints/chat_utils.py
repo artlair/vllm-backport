@@ -565,6 +565,8 @@ def _get_embeds_data(
     if is_list_of(data_items, torch.Tensor):
         embeds_key = f"{modality}_embeds"
         dict_items = [{embeds_key: item} for item in data_items]
+        for item in dict_items:
+            mm_processor.info.data_parser.validate_embedding_item(modality, item)
         return _merge_embeds(dict_items, mm_processor)[embeds_key]
 
     if is_list_of(data_items, dict):

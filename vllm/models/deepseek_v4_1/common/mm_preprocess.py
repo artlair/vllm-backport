@@ -373,6 +373,8 @@ class DeepseekV4VLMultiModalDataParser(MultiModalDataParser):
                 optional_fields=optional,
                 fields_factory=_get_image_fields,
             )
+        if self.is_embeddings(data):
+            raise ValueError("V4.1 image_embeds require llm_grid")
         return super()._parse_image_data(data)
 
 

@@ -361,6 +361,10 @@ def test_pad_free_image_spans_and_embedding_roundtrip(image_processor):
     output = processor(prompt, mm_items=processor.info.parse_mm_data({"image": images}))
     assert output["prompt_token_ids"] == [42, 42] + [IMAGE_SENTINEL_BASE_ID] * 9
     spans = output["mm_placeholders"]["image"]
+    config = processor.info.get_hf_config()
+    assert config.is_mm_prefix_lm and config.mm_prefix_clamp_sliding_window
+    # A nonzero modulus makes the runner strip real sentinels at even offsets.
+    assert getattr(config, "mm_prefix_span_leading_pad_modulus", 0) == 0
     assert [span.extract_embeds_range() for span in spans] == [[(2, 6)], [(7, 10)]]
     data = {
         "llm_grid": torch.tensor([[1, 2], [1, 1]]),
@@ -417,3 +421,12 @@ def test_amd_image_rows_and_delimiters():
     torch.testing.assert_close(
         model.embed_multimodal(image_embeds=torch.cat(spans), llm_grid=grid), spans
     )
+
+
+def test_v41_bare_embeddings_require_grid(image_processor):
+    embeds = torch.zeros(1, 1025, 8)
+    with pytest.raises(ValueError, match="llm_grid"):
+        _get_embeds_data("image", [embeds], image_processor)
+    for data in (embeds, [embeds[0]]):
+        with pytest.raises(ValueError, match="llm_grid"):
+            image_processor.info.parse_mm_data({"image": data})

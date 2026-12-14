@@ -846,3 +846,19 @@ def test_v4_router_sentinel_neighbors(base, count, experts, topk):
     assert ids[:, 0].tolist() == [experts - 1] + [0] * count + [experts - 1] * (
         6 - count
     )
+
+
+def test_single_sentinel_rejects_hash_routing_on_construction():
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+        FusedTopKBiasRouter,
+    )
+
+    with pytest.raises(ValueError, match="hash table"):
+        FusedTopKBiasRouter(
+            top_k=2,
+            global_num_experts=8,
+            image_sentinel_lo=129264,
+            image_sentinel_count=1,
+            bias_vl=torch.zeros(8),
+            hash_indices_table=torch.zeros(8, 2),
+        )

@@ -845,6 +845,8 @@ class DeepseekV4MoE(nn.Module):
             image_sentinel_lo if getattr(config, "vision_n_layers", 0) > 0 else 0
         )
         is_hash_moe = extract_layer_index(prefix) < num_hash_layers
+        if is_hash_moe and self.image_sentinel_lo and image_sentinel_count == 1:
+            raise ValueError("Single-sentinel vision routing cannot use hash layers")
         self.hash_indices_dtype = torch.int64 if self.use_mega_moe else torch.int32
         if is_hash_moe:
             # hash MoE doesn't use e_score_correction_bias
@@ -1047,7 +1049,9 @@ class DeepseekV4MoE(nn.Module):
             hash_indices_table=self.gate.tid2eid,
             routed_scaling_factor=self.routed_scaling_factor,
             bias_vl=bias_vl.data if bias_vl is not None else None,
-            image_sentinel_count=self.image_sentinel_count,
+            image_sentinel_count=self.image_sentinel_count
+            if bias_vl is not None
+            else 5,
             image_sentinel_lo=self.image_sentinel_lo if bias_vl is not None else 0,
         )
         activation_clamp = (
