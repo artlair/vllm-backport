@@ -11,6 +11,7 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
 )
 from vllm.logger import init_logger
+from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -31,113 +32,60 @@ logger = init_logger(__name__)
 
 
 class BlockHashToBlockMap:
-    """
-    Cache of blocks that are used for prefix caching. It caches blocks
-    from hash directly to a block or multiple blocks
-    (i.e. {block_hash: KVCacheBlocks})
-    - Mostly block_hash maps to a single KVCacheBlock, and KVCacheBlocks
-        would simply be a KVCacheBlock.
-    - Otherwise, KVCacheBlocks is a dict from {block_id: KVCacheBlock}
+    """Map a prefix hash to one or more blocks in the owning pool.
 
-    A cached block is a full block with a block hash that can be used
-    for prefix caching.
-    The cached block may be used by running requests or in the
-    free_block_queue that could potentially be evicted.
-
-    NOTE #1: We currently don't de-duplicate the blocks in the cache,
-    meaning that if a block becomes full and is cached, we don't check
-    if there is already an identical block in the cache. This is because
-    we want to make sure the allocated block IDs won't change so that
-    block tables are append-only.
-    NOTE #2: The union type is introduced in order to reduce GC costs
-    from the inner dict.
+    Duplicate prefixes retain distinct block IDs so request block tables
+    remain append-only. Keep the main index limited to bytes and integers
+    so the cyclic GC can skip it even when many requests share a prefix.
     """
 
-    def __init__(self):
-        self._cache: dict[
-            BlockHashWithGroupId, KVCacheBlock | dict[int, KVCacheBlock]
-        ] = {}
+    def __init__(self, blocks: list[KVCacheBlock]):
+        self._blocks = blocks
+        # Explicitly untrack even on Python versions that track atomic dicts.
+        self._cache: dict[BlockHashWithGroupId, int] = gc_untrack({})
+        # All block ids, in insertion order, of keys cached by several blocks.
+        # Kept apart so that `_cache` holds no containers.
+        self._dup_ids: dict[BlockHashWithGroupId, dict[int, None]] = {}
 
     def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
-        """
-        Gets any block with the given block hash key.
-        """
-        blocks = self._cache.get(key)
-        if blocks is not None:
-            if isinstance(blocks, KVCacheBlock):
-                return blocks
-            if isinstance(blocks, dict):
-                return next(iter(blocks.values()))
-            self._unexpected_blocks_type(blocks)
-        return None
+        """Gets any block with the given block hash key."""
+        block_id = self._cache.get(key)
+        return None if block_id is None else self._blocks[block_id]
 
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
-        """
-        Checks whether the key maps to the given block ID.
-        """
-        blocks = self._cache.get(key)
-        if blocks is None:
-            return False
-        if isinstance(blocks, KVCacheBlock):
-            return blocks.block_id == block_id
-        if isinstance(blocks, dict):
-            return block_id in blocks
-        self._unexpected_blocks_type(blocks)
-        return False
+        """Checks whether the key maps to the given block ID."""
+        dup_ids = self._dup_ids.get(key)
+        if dup_ids is not None:
+            return block_id in dup_ids
+        return self._cache.get(key) == block_id
 
     def insert(self, key: BlockHashWithGroupId, block: KVCacheBlock) -> None:
-        """
-        Inserts the KVCacheBlock to the cache
-        """
-        blocks = self._cache.get(key)
-        if blocks is None:
-            # When key is not found, attach a single block to the key
-            self._cache[key] = block
-        elif isinstance(blocks, KVCacheBlock):
-            # If there's a block with the same key, merge the original block
-            # and the new block into a dict
-            self._cache[key] = {blocks.block_id: blocks, block.block_id: block}
-        elif isinstance(blocks, dict):
-            # If it's already a dict, simply insert the block
-            blocks[block.block_id] = block
-        else:
-            self._unexpected_blocks_type(blocks)
+        """Inserts the KVCacheBlock to the cache"""
+        block_id = self._cache.setdefault(key, block.block_id)
+        if block_id != block.block_id:
+            self._dup_ids.setdefault(key, {block_id: None})[block.block_id] = None
 
     def pop(self, key: BlockHashWithGroupId, block_id: int) -> KVCacheBlock | None:
-        """
-        Checks if block_hash exists and pop block_id from the cache
-        """
-        blocks = self._cache.pop(key, None)
-        if blocks is None:
-            # block_hash not found in the cache
-            return None
-        # TODO(Jialin): If key is found, block_id should always present
-        # in blocks. We currently keep the original behaviour for safety.
-        #
-        # Will add block_id == blocks.block_id assertion and
-        # use del blocks[block_id] instead as followup.
-        if isinstance(blocks, KVCacheBlock):
-            if blocks.block_id == block_id:
-                return blocks
-            # If the single block ID doesn't match, we should put the
-            # block back (it should happen rarely)
-            self._cache[key] = blocks
-            return None
-        if isinstance(blocks, dict):
-            # Try to pop block_id from the block dict, and if dict still
-            # contain blocks, put back to the cache.
-            block = blocks.pop(block_id, None)
-            if len(blocks) > 0:
-                self._cache[key] = blocks
-            return block
-        self._unexpected_blocks_type(blocks)
-        return None
+        """Pops block_id from the blocks cached under key, if it is there."""
+        dup_ids = self._dup_ids.get(key)
+        if dup_ids is None:
+            if self._cache.get(key) != block_id:
+                return None
+            del self._cache[key]
+        else:
+            if dup_ids.pop(block_id, False) is False:
+                return None
+            self._cache[key] = next(iter(dup_ids))
+            if len(dup_ids) == 1:
+                del self._dup_ids[key]
+        return self._blocks[block_id]
 
     def __len__(self) -> int:
         return len(self._cache)
 
-    def _unexpected_blocks_type(self, blocks: Any) -> None:
-        raise AssertionError(f"Invalid KV cache block type {type(blocks)}")
+    def clear(self) -> None:
+        self._cache.clear()
+        self._dup_ids.clear()
 
 
 class BlockPool:
@@ -181,7 +129,7 @@ class BlockPool:
         self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
 
         # Cache for block lookup
-        self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
+        self.cached_block_hash_to_block = BlockHashToBlockMap(self.blocks)
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
 
         # To represent a placeholder block with block_id=0.
@@ -264,10 +212,13 @@ class BlockPool:
             request.block_hashes, self.hash_block_size, block_size
         )
 
-        new_block_hashes = block_hashes[num_cached_blocks:]
+        # A mixed-size hash view materializes slices. Only resolve this chunk.
+        new_block_hashes = block_hashes[num_cached_blocks:num_full_blocks]
         new_hashes: list[ExternalBlockHash] | None = (
             [] if self.enable_kv_cache_events else None
         )
+        # Pack the group ID once for all blocks in this chunk.
+        group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
         for i, blk in enumerate(new_full_blocks):
             # Some blocks may be null or masked out when enabling sparse attention
             # like sliding window attention, or Mamba models with prefix-caching
@@ -277,10 +228,7 @@ class BlockPool:
             block_hash = new_block_hashes[i]
             num_hash_tokens = (num_cached_blocks + i + 1) * block_size
 
-            # Update and added the full block to the cache.
-            block_hash_with_group_id = make_block_hash_with_group_id(
-                block_hash, kv_cache_group_id
-            )
+            block_hash_with_group_id = BlockHashWithGroupId(block_hash + group_suffix)
             if blk.block_hash is not None:
                 # The only valid case where a "new full block" already has a
                 # hash is partial->full promotion of the same cache block.
@@ -583,12 +531,12 @@ class BlockPool:
         self,
         block: KVCacheBlock,
     ) -> list[BlockHashWithGroupId]:
-        block_hashes: list[BlockHashWithGroupId] = []
-        if block.block_hash is not None:
-            block_hashes.append(block.block_hash)
-        block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
-        if not block_hashes:
+        # A block only has secondary hashes alongside a primary one.
+        if block.block_hash is None:
             return []
+
+        block_hashes = [block.block_hash]
+        block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
 
         removed_hashes: list[BlockHashWithGroupId] = []
         for block_hash in block_hashes:
@@ -621,16 +569,16 @@ class BlockPool:
         block: KVCacheBlock,
         num_tokens: int | None,
     ) -> None:
-        if block.block_hash == block_hash_with_group_id:
-            return
-
-        if self.cached_block_hash_to_block.contain(
-            block_hash_with_group_id, block.block_id
+        if block.block_hash is None:
+            # A block without a hash has no entries in the cache yet.
+            block.set_block_hash(block_hash_with_group_id, num_tokens=num_tokens)
+        elif (
+            block.block_hash == block_hash_with_group_id
+            or self.cached_block_hash_to_block.contain(
+                block_hash_with_group_id, block.block_id
+            )
         ):
             return
-
-        if block.block_hash is None:
-            block.set_block_hash(block_hash_with_group_id, num_tokens=num_tokens)
         else:
             self.cached_block_hashes_by_block.setdefault(block.block_id, set()).add(
                 block_hash_with_group_id
@@ -671,18 +619,24 @@ class BlockPool:
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
 
-        # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
-            for block in ret:
-                self._maybe_evict_cached_block(block)
-                assert block.ref_cnt == 0
-                block.ref_cnt += 1
-                if self.metrics_collector:
+            if self.metrics_collector:
+                for block in ret:
+                    self._maybe_evict_cached_block(block)
+                    assert block.ref_cnt == 0
+                    block.ref_cnt = 1
                     self.metrics_collector.on_block_allocated(block)
+            else:
+                for block in ret:
+                    # Most blocks were never cached, so skip the call when possible.
+                    if block.block_hash is not None:
+                        self._maybe_evict_cached_block(block)
+                    assert block.ref_cnt == 0
+                    block.ref_cnt = 1
         else:
             for block in ret:
                 assert block.ref_cnt == 0
-                block.ref_cnt += 1
+                block.ref_cnt = 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
         return ret
@@ -795,7 +749,7 @@ class BlockPool:
             return False
 
         # Remove all hashes so that no new blocks will hit.
-        self.cached_block_hash_to_block = BlockHashToBlockMap()
+        self.cached_block_hash_to_block.clear()
         self.cached_block_hashes_by_block.clear()
 
         # Remove all hashes from all blocks.
