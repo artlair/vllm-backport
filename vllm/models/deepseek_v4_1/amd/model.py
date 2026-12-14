@@ -24,6 +24,9 @@ from vllm.model_executor.kernels.mhc.torch import (
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+    FusedTopKBiasRouter,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -123,8 +126,10 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
                 requires_grad=False,
             )
             self.image_sentinel_lo = IMAGE_SENTINEL_BASE_ID
-            self.experts.router.bias_vl = self.gate.bias_vl
-            self.experts.router.image_sentinel_lo = self.image_sentinel_lo
+            router = typing.cast(FusedTopKBiasRouter, self.experts.router)
+            router.bias_vl = self.gate.bias_vl
+            router.image_sentinel_lo = self.image_sentinel_lo
+            router.image_sentinel_count = 1
         self.use_mega_moe = False
         # Expose the MixtureOfExperts protocol fields expected by the V4.1
         # outer model.  The current ROCm runner has no redundant EPLB copies,
@@ -138,9 +143,9 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
 def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
     """Pick the ROCm sparse-MLA implementation for DeepSeek V4.1."""
     backend = vllm_config.attention_config.backend
-    if backend not in (
-        None,
-        AttentionBackendEnum.ROCM_FLASHMLA_SPARSE_DSV4,
+    if (
+        backend is not None
+        and backend != AttentionBackendEnum.ROCM_FLASHMLA_SPARSE_DSV4
     ):
         raise ValueError(
             f"{backend.name} is not supported for DeepSeek V4.1 on ROCm; "

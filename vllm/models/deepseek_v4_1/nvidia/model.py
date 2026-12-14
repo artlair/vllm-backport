@@ -116,6 +116,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             n_activated_experts=n_activated_experts,
             num_hash_layers=0,
             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
+            image_sentinel_count=1,
         )
 
 

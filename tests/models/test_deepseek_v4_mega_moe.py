@@ -78,7 +78,7 @@ def test_deepseek_v41_moe_routes_without_hash_table(
         moe = DeepseekV41MoE(v41_moe_config, prefix=f"model.layers.{layer_id}.ffn")
         hidden_states = torch.randn(4, config.hidden_size)
         input_ids = (
-            torch.tensor([42, IMAGE_SENTINEL_BASE_ID, IMAGE_SENTINEL_BASE_ID, 129257])
+            torch.tensor([129263, IMAGE_SENTINEL_BASE_ID, 129265, 129268])
             if vision
             else None
         )
@@ -817,4 +817,32 @@ def test_deepseek_v4_mega_moe_fused_input_staging_masks_padding():
     assert torch.equal(
         fused_topk_weights.view(torch.uint8),
         ref_topk_weights.view(torch.uint8),
+    )
+
+
+@pytest.mark.parametrize("base,count", [(129257, 5), (129264, 1)])
+@pytest.mark.parametrize("experts,topk", [(8, 2), (256, 6)])
+def test_v4_router_sentinel_neighbors(base, count, experts, topk):
+    """Check the native and Triton paths on each side of the image range."""
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+        fused_topk_bias,
+    )
+
+    tokens = torch.arange(base - 1, base + 6, device="cuda")
+    logits = torch.zeros(len(tokens), experts, device="cuda")
+    bias = torch.arange(experts, dtype=torch.float32, device="cuda")
+    _, ids = fused_topk_bias(
+        logits,
+        logits,
+        "sqrtsoftplus",
+        bias,
+        topk,
+        True,
+        input_tokens=tokens,
+        bias_vl=-bias,
+        image_sentinel_lo=base,
+        image_sentinel_count=count,
+    )
+    assert ids[:, 0].tolist() == [experts - 1] + [0] * count + [experts - 1] * (
+        6 - count
     )
