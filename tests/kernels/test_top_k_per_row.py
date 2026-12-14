@@ -1363,7 +1363,6 @@ def test_decode_topk_column_lengths_with_speculative_rows(
 ) -> None:
     """Request columns derive offsets, compressed per-row lengths are exact."""
     next_n = 5
-    lengths = torch.tensor([[3], [k], [width]], dtype=torch.int32, device="cuda")
     if per_row:
         lengths = torch.tensor(
             [
@@ -1374,6 +1373,8 @@ def test_decode_topk_column_lengths_with_speculative_rows(
             dtype=torch.int32,
             device="cuda",
         )
+    else:
+        lengths = torch.tensor([[3], [k], [width]], dtype=torch.int32, device="cuda")
     rows = lengths.shape[0] * next_n
     logits = torch.arange(width, dtype=torch.float32, device="cuda").repeat(rows, 1)
     indices = torch.full((rows, k), -2, dtype=torch.int32, device="cuda")
@@ -1400,7 +1401,7 @@ def test_decode_topk_rejects_invalid_width(k: int) -> None:
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="gfx950 required")
-def test_gfx950_short_rows_preserve_negative_infinity():
+def test_gfx950_short_rows_preserve_negative_infinity() -> None:
     if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950"):
         pytest.skip("gfx950 device-length-aware launch required")
     k, width, rows = 1024, 262144, 80

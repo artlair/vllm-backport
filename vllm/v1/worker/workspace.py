@@ -74,16 +74,13 @@ class WorkspaceManager:
         if num_lanes < 1:
             raise ValueError(f"num_lanes must be at least one, got {num_lanes}.")
         self._num_lanes = num_lanes
-        self._current_workspaces: list[torch.Tensor | None] = [None] * (
-            self._num_ubatches * self._num_lanes
-        )
+        num_slots = self._num_ubatches * self._num_lanes
+        self._current_workspaces: list[torch.Tensor | None] = [None] * num_slots
         # One retained tail per (ubatch, lane), invalidated on overlap or growth.
-        self._retained: list[_RetainedSpan | None] = [
-            None for _ in self._current_workspaces
-        ]
+        self._retained: list[_RetainedSpan | None] = [None] * num_slots
         # A captured scratch write can replay between two eager prefill layers
         # without calling get_simultaneous again.
-        self._captured_bytes = [0] * len(self._current_workspaces)
+        self._captured_bytes: list[int] = [0] * num_slots
         self._locked: bool = False
 
     def _is_capturing(self) -> bool:
@@ -210,7 +207,7 @@ class WorkspaceManager:
         if current_workspace is None and required_bytes == 0:
             current_workspace = torch.empty(0, dtype=torch.uint8, device=self._device)
             self._current_workspaces[workspace_id] = current_workspace
-        if current_size < required_bytes:
+        elif current_size < required_bytes:
 
             def get_caller_info() -> str:
                 """Find first frame outside WorkspaceManager."""
