@@ -266,7 +266,7 @@ def test_execute_model_prompt_tail_dispatch(
         "add_requests",
         "update_requests",
     ):
-        monkeypatch.setattr(runner, method, lambda *args: None)
+        monkeypatch.setattr(runner, method, lambda *args, **kwargs: None)
     runner.block_tables = SimpleNamespace(apply_staged_writes=lambda: None)
     runner.lora_config = None
     runner.is_encoder_decoder = False
