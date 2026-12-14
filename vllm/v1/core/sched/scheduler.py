@@ -966,6 +966,12 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.peek_request()
                 request_id = request.request_id
 
+                # The first in-flight result will finish failed admissions.
+                # Do not re-probe their prefix or connectors in the meantime.
+                if request_id in self.admission_error_reqs:
+                    step_skipped_waiting.prepend_request(request_queue.pop_request())
+                    continue
+
                 # try to promote blocked statuses while traversing skipped queue.
                 if self._is_blocked_waiting_status(
                     request.status
@@ -1871,6 +1877,11 @@ class Scheduler(SchedulerInterface):
                 return [], 0, encoder_compute_budget, []
 
         initial_encoder_budget = encoder_compute_budget
+        prior_pins = (
+            self.encoder_cache_manager.get_cached_input_ids(request).copy()
+            if whole_mm and shift_computed_tokens
+            else None
+        )
         encoder_inputs_to_schedule: list[int] = []
         mm_features = request.mm_features
         assert mm_features is not None
@@ -1935,7 +1946,7 @@ class Scheduler(SchedulerInterface):
                 request, i, encoder_compute_budget, num_embeds_to_schedule
             ):
                 # The encoder cache is full or the encoder budget is exhausted.
-                if whole_mm and shift_computed_tokens:
+                if prior_pins is not None:
                     before = max(
                         0, start_pos - num_computed_tokens - shift_computed_tokens
                     )
@@ -1946,7 +1957,12 @@ class Scheduler(SchedulerInterface):
                         < before
                     ):
                         # An adjacent image would be split by this rollback.
-                        # Retry the group when the encoder budget is available.
+                        # A running request may still need its earlier pins.
+                        manager = self.encoder_cache_manager
+                        for pinned in (
+                            manager.get_cached_input_ids(request) - prior_pins
+                        ):
+                            manager.free_encoder_input(request, pinned)
                         return [], 0, initial_encoder_budget, []
                 # NOTE(woosuk): We assume that the encoder input tokens should
                 # be processed altogether, as the encoder usually uses

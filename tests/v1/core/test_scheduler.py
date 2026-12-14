@@ -7012,3 +7012,85 @@ def test_mm_prefill_adjacent_images_share_lookahead_boundary():
     step = scheduler.schedule()
     assert step.num_scheduled_tokens == {request.request_id: 600}
     assert step.scheduled_encoder_inputs == {request.request_id: [0, 1]}
+
+
+def test_sync_v2_pp_keeps_stepping_before_first_sample(monkeypatch):
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setattr("vllm.config.parallel.current_platform.device_count", lambda: 6)
+    scheduler = create_scheduler(
+        max_model_len=64,
+        max_num_batched_tokens=16,
+        pipeline_parallel_size=6,
+        async_scheduling=False,
+        use_v2_model_runner=True,
+    )
+    assert scheduler.vllm_config.use_v2_model_runner
+    (req,) = create_requests(1, 2)
+    scheduler.add_request(req)
+    assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 2}
+    assert not scheduler.schedule().num_scheduled_tokens
+    assert scheduler.should_schedule()
+
+
+def test_mm_prefill_rollback_unpins_running_cache_hits():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        max_model_len=2048,
+        long_prefill_token_threshold=99,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    cache = scheduler.encoder_cache_manager
+    (busy,) = create_requests(
+        1,
+        500,
+        req_ids=["busy"],
+        mm_hashes_list=[["other"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=500)]],
+    )
+    (req,) = create_requests(
+        1,
+        710,
+        mm_positions=[
+            [
+                PlaceholderRange(offset=100, length=300),
+                PlaceholderRange(offset=400, length=300),
+            ]
+        ],
+    )
+    cache.allocate(busy, 0)
+    cache.allocate(req, 0)
+    cache.free(req)
+    scheduler.add_request(req)
+    assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 99}
+    assert not scheduler.schedule().num_scheduled_tokens
+    assert not cache.get_cached_input_ids(req)
+    assert req.mm_features[0].identifier in cache.freeable
+    cache.free(busy)
+    assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 601}
+
+
+def test_mm_prefill_failed_admission_is_final_before_output():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=576,
+        max_model_len=2048,
+        disable_chunked_mm_input=True,
+        async_scheduling=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    (bad,) = create_requests(
+        1,
+        1200,
+        mm_positions=[[PlaceholderRange(offset=576, length=576)]],
+    )
+    scheduler.add_request(bad)
+    failed_step = scheduler.schedule()
+    assert not failed_step.num_scheduled_tokens
+    # Even if more KV has arrived before the first step completes, the
+    # request is already awaiting error delivery and must never be run.
+    bad.num_computed_tokens = 640
+    assert not scheduler.schedule().num_scheduled_tokens
+    result = scheduler.update_from_output(failed_step, make_output(scheduler))
+    assert [out.finish_reason for out in result[0].outputs] == [FinishReason.ERROR]
