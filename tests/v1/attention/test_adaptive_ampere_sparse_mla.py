@@ -19,6 +19,7 @@ These tests pin the two claims the Ampere builders now make:
 
 import math
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -29,6 +30,9 @@ from tests.kernels.attention.test_rocm_triton_attn_dsv4 import (
     _read_fp8_ds_mla_cache_rows,
 )
 from tests.v1.attention.utils import create_vllm_config
+from vllm.config import set_current_vllm_config
+from vllm.forward_context import ForwardContext, override_forward_context
+from vllm.model_executor.layers import sparse_attn_indexer as indexer
 from vllm.models.deepseek_v4_1.amd.rocm import (
     DeepseekV4ROCMAiterMLASparseBackend,
     DeepseekV4ROCMAiterSparseSWAMetadataBuilder,
@@ -51,7 +55,6 @@ from vllm.models.deepseek_v4_1.common.ops.cache_utils import (
 from vllm.models.deepseek_v4_1.sparse_mla import DeepseekV4SparseMLAMetadataBuilder
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadataBuilder,
@@ -973,10 +976,9 @@ def test_captured_decode_replay_matches_per_request_reference(bucket):
     # Warm up outside the graph so the Triton kernels are compiled.
     rig.run_decode(capture_metadata)
     graph = torch.cuda.CUDAGraph()
-    # Capture on the process's dedicated stream, as the runner does. Letting
-    # torch.cuda.graph pick a side stream leaves the vllm stream tracker back on
-    # the default stream, which later captures in this process cannot use.
-    with torch.cuda.graph(graph, stream=current_stream()):
+    # PyTorch selects a non-default capture stream even after another
+    # graph test has restored stream zero.
+    with torch.cuda.graph(graph):
         rig.run_decode(capture_metadata)
 
     for batch in [capture_batch, *replay_batches]:
@@ -1134,3 +1136,34 @@ def test_relay_consumer_refreshes_compressed_prefill_each_step(monkeypatch):
             layer, q, positions, cache, swa_cache, out, metadata, swa
         )
         torch.testing.assert_close(out, torch.full_like(q, (10 + 4) / 2))
+
+
+@GPU
+@pytest.mark.parametrize(
+    "drafts,deep_gemm,expected_mb", [(4, False, 5), (0, False, 1), (4, True, 1)]
+)
+def test_indexer_profiles_after_leaving_config_context(
+    monkeypatch, drafts, deep_gemm, expected_mb
+):
+    config = _lane_config(adaptive=False)
+    config.speculative_config.num_speculative_tokens = drafts
+    monkeypatch.setattr(indexer.envs, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", 1)
+    monkeypatch.setattr(indexer, "is_deep_gemm_supported", lambda: deep_gemm)
+    device = torch.device("cuda")
+    monkeypatch.setattr(workspace, "_manager", workspace.WorkspaceManager(device))
+    dummy = torch.empty(1, device=device)
+    cache = SimpleNamespace(prefix="indexer", kv_cache=dummy)
+    indices = torch.empty((1, 512), device=device, dtype=torch.int32)
+    with set_current_vllm_config(config):
+        layer = indexer.SparseAttnIndexer(
+            cache, 128, "ue8m0", 512, 128, 16384, 64, indices
+        )
+    # The real worker profile runs with forward metadata absent, after init.
+    with (
+        override_forward_context(ForwardContext({}, None, {})),
+        patch.object(torch, "empty", wraps=torch.empty) as allocate,
+    ):
+        layer.forward_cuda(dummy, dummy, None, dummy)
+    allocate.assert_any_call(
+        expected_mb * 1024**2, dtype=torch.uint8, device=dummy.device
+    )

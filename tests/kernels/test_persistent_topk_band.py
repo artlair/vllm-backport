@@ -255,3 +255,24 @@ def test_persistent_topk_stride_independent_with_ties():
     assert torch.equal(outs[524288], outs[131072]), (
         "tie ordering must not depend on the padded row width"
     )
+
+
+@requires_cuda
+def test_sm86_radix_regrouping_respects_workspace_bound():
+    if not current_platform.is_device_capability(86):
+        pytest.skip("SM86 uses the persistent kernel even for large batches")
+    rows, width = 128, 262144
+    logits = torch.arange(width, dtype=torch.float32, device="cuda").repeat(rows, 1)
+    lengths = torch.tensor(
+        [40000, 33000, 512, 0] * (rows // 4), dtype=torch.int32, device="cuda"
+    )
+    output = torch.empty((rows, K), dtype=torch.int32, device="cuda")
+    # Query the bound for the actual grid, which depends on device occupancy.
+    short = torch.empty(1, dtype=torch.uint8, device="cuda")
+    with pytest.raises(RuntimeError, match="workspace too small") as exc:
+        torch.ops._C.persistent_topk(logits, lengths, output, short, K, width)
+    size = int(str(exc.value).split("need ")[1].split()[0])
+    guarded = torch.full((size + 4096,), 77, dtype=torch.uint8, device="cuda")
+    torch.ops._C.persistent_topk(logits, lengths, output, guarded[:size], K, width)
+    _assert_matches_torch(logits, lengths, output, K)
+    assert torch.all(guarded[size:] == 77)

@@ -174,6 +174,7 @@ def _fp8_paged_mqa_logits_kernel(
     BLOCK_D: tl.constexpr,
     BLOCK_N: tl.constexpr,
     Q_IS_BF16: tl.constexpr,
+    PER_ROW_CONTEXT_LENS: tl.constexpr,
 ):
     token_id = tl.program_id(0)
     block_rk = tl.program_id(1)
@@ -181,11 +182,14 @@ def _fp8_paged_mqa_logits_kernel(
     batch_id = token_id // next_n
     next_n_id = token_id % next_n
 
-    context_len = tl.load(context_lens_ptr + batch_id)
+    if PER_ROW_CONTEXT_LENS:
+        context_len = tl.load(context_lens_ptr + token_id)
+        q_offset = context_len - 1
+    else:
+        context_len = tl.load(context_lens_ptr + batch_id)
+        q_offset = context_len - next_n + next_n_id
     if block_rk * block_size >= context_len:
         return
-
-    q_offset = context_len - next_n + next_n_id
 
     # int64: unified-KV-pool layer views carry a large block stride (~1e6
     # elements), so int32 `block_idx * stride` wraps once a batch touches
@@ -268,7 +272,8 @@ def fp8_paged_mqa_logits_triton(
         q:             [B, next_n, H, D] fp8_e4m3fn
         kv_cache:      [num_blocks, block_size, 1, D+4] uint8 (FP8 + fp32 scale)
         weights:       [B*next_n, H] float32
-        context_lens:  [B] int32
+        context_lens:  [B] or [B, 1] request ends, or [B, next_n] effective
+                       row ends after compression (int32).
         block_tables:  [B, max_blocks] int32
         max_model_len: output width. Caller passes the active batch max so
             the logits buffer and grid stay tight.
@@ -281,6 +286,8 @@ def fp8_paged_mqa_logits_triton(
     _, block_size, one, d_plus_4 = kv_cache.shape
     assert one == 1
     assert d_plus_4 == head_dim + 4
+    assert context_lens.shape in ((B,), (B, 1), (B, next_n))
+    context_lens = context_lens.contiguous()
 
     # Cache layout from `indexer_k_quant_and_cache`: per block, FP8 K bytes
     # (block_size * head_dim) followed by fp32 scales (block_size * 4). The
@@ -362,6 +369,7 @@ def fp8_paged_mqa_logits_triton(
         BLOCK_D=BLOCK_D,
         BLOCK_N=BLOCK_N,
         Q_IS_BF16=q_is_bf16,
+        PER_ROW_CONTEXT_LENS=next_n > 1 and context_lens.numel() == B * next_n,
     )
     return logits
 

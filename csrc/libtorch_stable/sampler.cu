@@ -699,7 +699,8 @@ static __global__
 __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecodeDeviceLengthAware(
     const float* logits, const int* seqLens, int* outIndices, int stride0,
     int stride1, const int topK, int next_n, int perRowLengths = 0,
-    float* outLogits = nullptr, const int* indices = nullptr) {
+    float* outLogits = nullptr, const int* indices = nullptr,
+    int* rowOutIndices = nullptr) {
   static constexpr int kNumBins = 2048;
   int rowIdx = blockIdx.x;
   int batch_idx = rowIdx / next_n;
@@ -707,6 +708,15 @@ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecodeDeviceLengthAware(
   int seq_len = perRowLengths ? seqLens[rowIdx] : seqLens[batch_idx];
   int rowEnd = perRowLengths ? max(0, seq_len)
                              : max(0, seq_len - next_n + next_n_idx + 1);
+  if (rowEnd <= topK) {
+    if constexpr (!mergeBlocks) {
+      if (blockIdx.y > 0) return;
+      rowOutIndices += static_cast<int64_t>(rowIdx) * topK;
+      for (int i = threadIdx.x; i < topK; i += kNumThreadsPerBlock)
+        rowOutIndices[i] = i < rowEnd ? i : -1;
+    }
+    return;
+  }
   const int activeBlocks = rowEnd >= kGfx950C4ATwoSplitMinRowLength
                                ? kGfx950C4ALongRowNumBlocks
                                : kGfx950C4AShortRowNumBlocks;
@@ -844,7 +854,8 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
               outIndicesAux.mutable_data_ptr<int>(), static_cast<int>(stride0),
               static_cast<int>(stride1), static_cast<int>(topK),
               static_cast<int>(next_n), perRowLengths,
-              outLogitsAux.mutable_data_ptr<float>());
+              outLogitsAux.mutable_data_ptr<float>(), nullptr,
+              indices.mutable_data_ptr<int>());
       constexpr int kNumThreadsPerBlockMerge = 1024;
       vllm::topKPerRowDecodeDeviceLengthAware<kNumThreadsPerBlockMerge, true>
           <<<numRows, kNumThreadsPerBlockMerge, topK * sizeof(int32_t),

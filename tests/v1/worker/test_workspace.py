@@ -8,7 +8,6 @@ import torch
 
 import vllm.v1.worker.workspace as workspace
 from vllm.config import VllmConfig
-from vllm.utils.torch_utils import current_stream
 from vllm.v1.worker.gpu_worker import _num_workspace_lanes
 
 
@@ -158,7 +157,7 @@ def test_retained_gather_excludes_captured_scratch() -> None:
     manager.get_simultaneous(((1024,), torch.uint8))
     manager.lock()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=current_stream()):
+    with torch.cuda.graph(graph):
         manager.get_simultaneous(((512,), torch.uint8))[0].zero_()
     for size, safe in [(512, True), (513, False)]:
         view, intact = manager.get_retained("source", (size,), torch.uint8)
@@ -168,3 +167,27 @@ def test_retained_gather_excludes_captured_scratch() -> None:
         reused, intact = manager.get_retained("source", (size,), torch.uint8)
         assert intact == safe
         assert torch.all(reused == 42).item() == safe
+
+
+def test_empty_views_on_fresh_workspace():
+    manager = workspace.WorkspaceManager(torch.device("cpu"), num_lanes=2)
+    empty, intact = manager.get_retained("kv", (0, 16), torch.bfloat16)
+    assert not intact and empty.shape == (0, 16)
+    with workspace.use_workspace_lane(1):
+        (scratch,) = manager.get_simultaneous(((0,), torch.uint8))
+        assert scratch.numel() == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph required")
+def test_retained_view_written_during_capture_is_never_reused():
+    manager = workspace.WorkspaceManager(torch.device("cuda"))
+    manager.get_simultaneous(((1024,), torch.uint8))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        manager.get_retained("kv", (512,), torch.uint8)[0].zero_()
+    view, intact = manager.get_retained("kv", (512,), torch.uint8)
+    assert not intact
+    view.fill_(42)
+    graph.replay()
+    view, intact = manager.get_retained("kv", (512,), torch.uint8)
+    assert not intact and not view.any()

@@ -1357,17 +1357,32 @@ def test_workspace_topk_padded_stride(top_k: int, backend: str) -> None:
 )
 @pytest.mark.parametrize("width", [4096, 32768, 262144])
 @pytest.mark.parametrize("k", [512, 2048])
-def test_decode_topk_column_lengths_with_speculative_rows(width: int, k: int) -> None:
-    """(B, 1) supplies one end per request, even on a split grid."""
+@pytest.mark.parametrize("per_row", [False, True])
+def test_decode_topk_column_lengths_with_speculative_rows(
+    width: int, k: int, per_row: bool
+) -> None:
+    """Request columns derive offsets, compressed per-row lengths are exact."""
     next_n = 5
     lengths = torch.tensor([[3], [k], [width]], dtype=torch.int32, device="cuda")
-    rows = lengths.numel() * next_n
+    if per_row:
+        lengths = torch.tensor(
+            [
+                [0, 0, 1, 1, 2],
+                [k - 1, k, k, k + 1, k + 1],
+                [width - 2, width - 2, width - 1, width - 1, width],
+            ],
+            dtype=torch.int32,
+            device="cuda",
+        )
+    rows = lengths.shape[0] * next_n
     logits = torch.arange(width, dtype=torch.float32, device="cuda").repeat(rows, 1)
     indices = torch.full((rows, k), -2, dtype=torch.int32, device="cuda")
     _run_topk_backend(
         "top_k_per_row_decode", logits, lengths, indices, k, width, next_n
     )
-    ends = (lengths - torch.arange(next_n - 1, -1, -1, device="cuda")).reshape(-1, 1)
+    if not per_row:
+        lengths = lengths - torch.arange(next_n - 1, -1, -1, device="cuda")
+    ends = lengths.reshape(-1, 1)
     expected = (ends - torch.arange(k, 0, -1, device="cuda")).clamp_min(-1)
     assert torch.equal(indices.sort(dim=1).values, expected)
 
@@ -1382,3 +1397,16 @@ def test_decode_topk_rejects_invalid_width(k: int) -> None:
     indices = torch.empty((1, k), dtype=torch.int32, device="cuda")
     with pytest.raises(RuntimeError, match="topK must be"):
         _run_topk_backend("top_k_per_row_decode", logits, lengths, indices, k, 8193)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="gfx950 required")
+def test_gfx950_short_rows_preserve_negative_infinity():
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950"):
+        pytest.skip("gfx950 device-length-aware launch required")
+    k, width, rows = 1024, 262144, 80
+    lengths = torch.arange(rows, dtype=torch.int32, device="cuda") * 12
+    logits = torch.full((rows, width), -torch.inf, device="cuda")
+    indices = torch.full((rows, k), -2, dtype=torch.int32, device="cuda")
+    _run_topk_backend("top_k_per_row_decode", logits, lengths, indices, k, width)
+    offsets = torch.arange(k, dtype=torch.int32, device="cuda")
+    assert torch.equal(indices, torch.where(offsets < lengths[:, None], offsets, -1))

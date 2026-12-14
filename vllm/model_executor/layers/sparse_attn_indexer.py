@@ -11,7 +11,6 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import (
     CUDAGraphMode,
     get_current_vllm_config,
-    get_current_vllm_config_or_none,
 )
 from vllm.distributed import (
     get_dcp_group,
@@ -401,18 +400,12 @@ def _apply_prefill_candidates(
         )
 
 
-def _profile_logits_bytes(max_model_len: int) -> int:
+def _profile_logits_bytes(max_model_len: int, max_decode_rows: int) -> int:
     """Peak logits buffer bytes to reserve during memory profiling."""
-    logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
-    cfg = get_current_vllm_config_or_none()
-    if cfg is not None and not is_deep_gemm_supported():
-        scheduler = cfg.scheduler_config
-        # Eager mixed steps can pad every decode request up to next_n rows.
-        rows = min(scheduler.max_num_seqs, scheduler.max_num_batched_tokens) * (
-            1 + cfg.num_speculative_tokens
-        )
-        logits_bytes = max(logits_bytes, rows * max_model_len * torch.float32.itemsize)
-    return logits_bytes
+    prefill = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+    if is_deep_gemm_supported():
+        return prefill
+    return max(prefill, max_decode_rows * max_model_len * torch.float32.itemsize)
 
 
 def _reusable_prefill_logits_elems(
@@ -464,6 +457,7 @@ def sparse_attn_indexer(
     candidate_blocks: torch.Tensor | None = None,
     candidate_block_size: int = 0,
     candidate_write: bool = False,
+    max_decode_rows: int = 0,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
@@ -492,7 +486,7 @@ def sparse_attn_indexer(
         )
 
         _ = torch.empty(
-            _profile_logits_bytes(max_model_len),
+            _profile_logits_bytes(max_model_len, max_decode_rows),
             dtype=torch.uint8,
             device=hidden_states.device,
         )
@@ -519,6 +513,7 @@ def sparse_attn_indexer(
             candidate_blocks=candidate_blocks,
             candidate_block_size=candidate_block_size,
             candidate_write=candidate_write,
+            max_decode_rows=max_decode_rows,
         )
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
     assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
@@ -1056,6 +1051,7 @@ def sparse_attn_indexer_fake(
     candidate_blocks: torch.Tensor | None = None,
     candidate_block_size: int = 0,
     candidate_write: bool = False,
+    max_decode_rows: int = 0,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1122,6 +1118,12 @@ class SparseAttnIndexer(CustomOp):
         # during model construction) and pass them into the custom op, rather
         # than threading them through per-step metadata.
         vllm_config = get_current_vllm_config()
+        # The worker profiles after leaving the model construction context.
+        # Native decode can pad each request to a full speculative group.
+        scheduler = vllm_config.scheduler_config
+        self.max_decode_rows = min(
+            scheduler.max_num_seqs, scheduler.max_num_batched_tokens
+        ) * (1 + vllm_config.num_speculative_tokens)
         parallel_config = vllm_config.parallel_config
         self._parallel_config = parallel_config
         self.dcp_world_size = parallel_config.decode_context_parallel_size
@@ -1262,6 +1264,7 @@ class SparseAttnIndexer(CustomOp):
             candidate_blocks=self.candidate_blocks,
             candidate_block_size=self.candidate_block_size,
             candidate_write=self.candidate_write,
+            max_decode_rows=self.max_decode_rows,
         )
 
     def forward_xpu(

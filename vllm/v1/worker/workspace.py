@@ -207,6 +207,9 @@ class WorkspaceManager:
         current_workspace = self._current_workspaces[workspace_id]
         current_size = self._workspace_size_bytes(current_workspace)
 
+        if current_workspace is None and required_bytes == 0:
+            current_workspace = torch.empty(0, dtype=torch.uint8, device=self._device)
+            self._current_workspaces[workspace_id] = current_workspace
         if current_size < required_bytes:
 
             def get_caller_info() -> str:
