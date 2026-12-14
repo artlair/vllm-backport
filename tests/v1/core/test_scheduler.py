@@ -7292,3 +7292,184 @@ def test_mm_prefill_pins_later_hit_before_planning_earlier_miss():
     step = scheduler.schedule()
     assert step.scheduled_encoder_inputs == {request.request_id: [0]}
     assert step.free_encoder_mm_hashes == ["stale"]
+
+
+@pytest.mark.parametrize("offsets", [(577, 576, 577), (577, 577)])
+def test_mm_prefill_reserves_room_to_finish_held_images(offsets):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1200,
+        max_model_len=2048,
+        long_prefill_token_threshold=256,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    requests = create_requests(
+        len(offsets),
+        1160,
+        max_tokens=1,
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=576),
+                PlaceholderRange(offset=offset, length=576),
+            ]
+            for offset in offsets
+        ],
+    )
+    for request in requests:
+        scheduler.add_request(request)
+    for iteration in range(16):
+        step = scheduler.schedule()
+        if not iteration:
+            assert step.num_scheduled_tokens == {"0": 576}
+        _model_output(
+            scheduler,
+            step,
+            [
+                [] if scheduler.requests[r].is_prefill_chunk else [42]
+                for r in step.num_scheduled_tokens
+            ],
+        )
+        if all(req.is_finished() for req in requests):
+            break
+    assert [list(req.output_token_ids) for req in requests] == [[42]] * len(offsets)
+
+
+def test_mm_prefill_text_bypass_is_bounded():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        max_model_len=2048,
+        disable_chunked_mm_input=True,
+    )
+    (active,) = create_requests(1, 2, max_tokens=3, req_ids=["active"])
+    scheduler.add_request(active)
+    _model_output(scheduler, scheduler.schedule(), [[42]])
+    (image,) = create_requests(
+        1,
+        600,
+        req_ids=["image"],
+        max_tokens=1,
+        mm_positions=[[PlaceholderRange(offset=0, length=600)]],
+    )
+    scheduler.add_request(image)
+    for req in create_requests(3, 10, max_tokens=1):
+        scheduler.add_request(req)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"active": 1, "0": 10}
+    _model_output(scheduler, first, [[42], [42]])
+    second = scheduler.schedule()
+    assert second.num_scheduled_tokens == {"active": 1}
+    _model_output(scheduler, second, [[42]])
+    assert scheduler.schedule().num_scheduled_tokens == {"image": 600}
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_mm_prefill_duplicate_follows_actual_pin_lifetime(cached):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1200,
+        max_model_len=4096,
+        long_prefill_token_threshold=256,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    (request,) = create_requests(
+        1,
+        2310,
+        mm_hashes_list=[["a", "a", "b", "c"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=offset, length=576)
+                for offset in (0, 576, 1153, 1729)
+            ]
+        ],
+    )
+    scheduler.add_request(request)
+    if cached:
+        # A cache hit pins both positions. The second pin overlaps B and C.
+        cache = scheduler.encoder_cache_manager
+        cache.allocate(request, 0)
+        cache.free(request)
+        step = scheduler.schedule()
+        assert not step.num_scheduled_tokens
+        _model_output(scheduler, step, [])
+        assert request.status == RequestStatus.FINISHED_ERROR
+        return
+
+    # Cold A is allocated only at position zero and released before B and C.
+    for count, inputs in [(1152, [0]), (1153, [2, 3]), (5, [])]:
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {request.request_id: count}
+        assert step.scheduled_encoder_inputs.get(request.request_id, []) == inputs
+        _model_output(scheduler, step, [[] if request.is_prefill_chunk else [42]])
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_mm_prefill_lost_encoder_hit_fails_running_request(remote):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=610,
+        max_model_len=2048,
+        long_prefill_token_threshold=99,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=600)
+    scheduler.num_prefill_lookahead = 1
+    scheduler.max_num_encoder_input_tokens = 576
+    (request,) = create_requests(
+        1,
+        710,
+        mm_positions=[
+            [
+                PlaceholderRange(offset=100, length=300),
+                PlaceholderRange(offset=400, length=300),
+            ]
+        ],
+    )
+    scheduler.add_request(request)
+    if remote:
+        scheduler.ec_connector = Mock()
+        scheduler.ec_connector.has_cache_item.side_effect = {
+            request.mm_features[0].identifier
+        }.__contains__
+        scheduler.ec_connector.take_unavailable_requests.return_value = set()
+        scheduler.ec_connector.request_finished.return_value = (False, None)
+    else:
+        cache = scheduler.encoder_cache_manager
+        cache.allocate(request, 0)
+        cache.free(request)
+        (competitor,) = create_requests(
+            1,
+            580,
+            max_tokens=1,
+            req_ids=["other"],
+            mm_hashes_list=[["other-image"]],
+            mm_positions=[[PlaceholderRange(offset=0, length=576)]],
+        )
+        competitor.num_computed_tokens = 544
+        scheduler.add_request(competitor)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens[request.request_id] == 99
+    if remote:
+        scheduler.ec_connector.has_cache_item.side_effect = None
+        scheduler.ec_connector.has_cache_item.return_value = False
+    else:
+        assert request.mm_features[0].identifier not in cache.cached
+    _model_output(scheduler, first, [[]] if remote else [[], [42]])
+    assert request.status == RequestStatus.RUNNING
+    blocked = scheduler.schedule()
+    assert not blocked.num_scheduled_tokens
+    outputs = scheduler.update_from_output(
+        blocked,
+        ModelRunnerOutput(
+            req_ids=[],
+            req_id_to_index={},
+            sampled_token_ids=[],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert outputs[0].outputs[0].finish_reason == FinishReason.ERROR
