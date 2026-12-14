@@ -1165,6 +1165,9 @@ def test_pp_flush_before_idle_and_resume(monkeypatch, depth, rank, pause):
         assert len(calls) == 3 * max(1, i + 1 - (depth - 1 - rank))
 
     runner = Mock(pp_handler=handler)
+    runner._no_forward = model_runner.GPUModelRunner._no_forward.__get__(runner)
+    runner.kv_connector.no_forward.return_value = None
+    runner.ec_connector.no_forward.return_value.ec_connector_output = None
     runner.req_states.draft_tokens = None
     runner.update_pp_decode_requests = (
         model_runner.GPUModelRunner.update_pp_decode_requests.__get__(runner)
@@ -1185,9 +1188,20 @@ def test_pp_flush_before_idle_and_resume(monkeypatch, depth, rank, pause):
         assert drafts.shape == (size, 4) and drafts.dtype == torch.int64
     # A pause consumes no slot. A zero-token scheduler step consumes one.
     remaining = depth if pause else depth - 1
-    for size in batches[-remaining:]:
+    resumed = list(range(1, depth + 1))
+    for i, size in enumerate(resumed):
+        prev = handler.get_prev_sampled_outputs()
+        if i < remaining:
+            assert prev["sampled_tokens"].shape == (batches[i - remaining], 5)
+        else:
+            assert prev is None
+        handler.receive(make_input_batch(size))
+        due = max(0, i + 1 - (depth - 1 - rank))
+        assert len(calls) == 3 * (len(batches) + due)
+    handler.flush_receives()
+    assert len(calls) == 3 * (len(batches) + depth)
+    for size in resumed:
         assert handler.get_prev_sampled_outputs()["sampled_tokens"].shape == (size, 5)
-    assert len(calls) == 3 * len(batches)
 
 
 def _nccl_relay_rank(rank: int, depth: int, port: int):
@@ -1244,10 +1258,37 @@ def _nccl_relay_rank(rank: int, depth: int, port: int):
 
 @requires_cuda
 @pytest.mark.distributed(num_gpus=2)
-def test_deferred_receive_drains_before_nccl_idle():
+@pytest.mark.parametrize("depth", [2, 4, 6])
+def test_deferred_receive_drains_before_nccl_idle(depth):
     """Wrap the PP queue, go idle and verify the last in-flight drafts."""
     from vllm.utils.network_utils import get_open_port
 
-    if torch.cuda.device_count() < 2:
-        pytest.skip("Requires two GPUs")
-    torch.multiprocessing.spawn(_nccl_relay_rank, args=(2, get_open_port()), nprocs=2)
+    if torch.cuda.device_count() < depth:
+        pytest.skip(f"Requires {depth} GPUs")
+    torch.multiprocessing.spawn(
+        _nccl_relay_rank, args=(depth, get_open_port()), nprocs=depth
+    )
+
+
+def test_worker_flushes_before_profiler_and_checkpoint(monkeypatch):
+    worker = object.__new__(gpu_worker.Worker)
+    events = Mock()
+    worker.model_runner = SimpleNamespace(pp_handler=events.handler)
+    worker.profiler_config = SimpleNamespace(profiler="torch")
+    worker.profiler = events.profiler
+    worker.profiler.is_active = True
+    worker.profiler.is_running = False
+    monkeypatch.setattr(
+        gpu_worker, "checkpoint_prepare_distributed_state", events.prepare
+    )
+    worker.annotate_profile(None)
+    worker.profile(is_start=False)
+    worker.checkpoint_prepare()
+    assert [call[0] for call in events.mock_calls] == [
+        "handler.flush_receives",
+        "profiler.step",
+        "handler.flush_receives",
+        "profiler.stop",
+        "handler.flush_receives",
+        "prepare",
+    ]

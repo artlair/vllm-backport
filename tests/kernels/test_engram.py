@@ -665,8 +665,11 @@ def test_engram_lookup_reuses_jit_across_token_shapes(monkeypatch):
         large = -(-128 * grid // 24)
         for num_tokens in (1, 7, large - 1, large, 2 * large):
             stride = 2 if background else 1
-            ids = torch.zeros(
-                num_tokens, 24 * stride, dtype=torch.int32, device="cuda"
+            ids = torch.randint(
+                layer.part_num_embeddings,
+                (num_tokens, 24 * stride),
+                dtype=torch.int32,
+                device="cuda",
             )[:, ::stride]
             out = torch.empty(
                 num_tokens,
@@ -676,6 +679,14 @@ def test_engram_lookup_reuses_jit_across_token_shapes(monkeypatch):
                 device="cuda",
             )
             layer.lookup(ids, out, background=background)
+            reference = _reference_lookup(
+                layer.weight,
+                layer.weight_scale_inv,
+                ids,
+                layer.vocab_start_idx,
+                layer.vocab_end_idx,
+            )
+            assert torch.equal(out, reference)
             args = launch.call_args.kwargs
             expected = (128, 8) if num_tokens >= large else (16, 4)
             assert (args["BLOCK_R"], args["num_warps"]) == expected

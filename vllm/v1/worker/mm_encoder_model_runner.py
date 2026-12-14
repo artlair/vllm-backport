@@ -82,11 +82,6 @@ class MMEncoderModelRunner(GPUModelRunner):
     def _dummy_pooler_run(self, hidden_states: torch.Tensor) -> None:
         return
 
-    def _no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:
-        return self._merge_ec_connector_no_forward(
-            scheduler_output, self.kv_connector.no_forward(scheduler_output)
-        )
-
     @torch.inference_mode()
     def execute_model(
         self,

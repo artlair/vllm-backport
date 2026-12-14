@@ -241,11 +241,14 @@ class Worker(WorkerBase):
             )
         return self._sleep_mode_backend
 
-    def synchronize_device(self) -> None:
-        # A keep-mode pause can skip the scheduler's zero-token cleanup step.
-        handler = getattr(self.model_runner, "pp_handler", None)
+    def _flush_pp_receives(self) -> None:
+        # Lifecycle calls can synchronize CUDA without a zero-token step.
+        handler = getattr(getattr(self, "model_runner", None), "pp_handler", None)
         if handler is not None:
             handler.flush_receives()
+
+    def synchronize_device(self) -> None:
+        self._flush_pp_receives()
         super().synchronize_device()
 
     def sleep(self, level: int = 1) -> None:
@@ -310,6 +313,7 @@ class Worker(WorkerBase):
         self.synchronize_device()
 
     def checkpoint_prepare(self) -> None:
+        self._flush_pp_receives()
         checkpoint_prepare_distributed_state()
 
     def checkpoint_restore(self) -> None:
@@ -1064,6 +1068,9 @@ class Worker(WorkerBase):
         if not self.profiler:
             return nullcontext()
 
+        # A scheduled step may start or stop the profiler and synchronize CUDA.
+        if self.profiler.is_active:
+            self._flush_pp_receives()
         self.profiler.step()
         if not self.profiler.is_running:
             return nullcontext()
@@ -1344,12 +1351,14 @@ class Worker(WorkerBase):
                         f"Invalid profiler value of {self.profiler_config.profiler}"
                     )
 
+            self._flush_pp_receives()
             self.profiler.start()
         else:
             if self.profiler is None:
                 logger.warning("Profiler was not started, nothing to stop.")
                 return
             try:
+                self._flush_pp_receives()
                 self.profiler.stop()
             finally:
                 if self.profiler_config.profiler == "proton":
@@ -1522,6 +1531,7 @@ class Worker(WorkerBase):
             self.model_runner.reset_lora_state()
 
     def shutdown(self) -> None:
+        self._flush_pp_receives()
         gc.unfreeze()
 
         # has_kv_transfer_group can be None during interpreter shutdown.
