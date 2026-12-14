@@ -373,8 +373,13 @@ class DeepseekV4VLMultiModalDataParser(MultiModalDataParser):
                 optional_fields=optional,
                 fields_factory=_get_image_fields,
             )
-        if self.is_embeddings(data):
-            raise ValueError("V4.1 image_embeds require llm_grid")
+        if self.is_embeddings(data) or (
+            isinstance(data, torch.Tensor) and data.ndim < 3
+        ):
+            raise ValueError(
+                "V4.1 image_embeds require llm_grid. For raw pixels pass a "
+                "list of images or a four-dimensional image batch."
+            )
         return super()._parse_image_data(data)
 
 

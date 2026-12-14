@@ -366,6 +366,8 @@ def test_pad_free_image_spans_and_embedding_roundtrip(image_processor):
     # A nonzero modulus makes the runner strip real sentinels at even offsets.
     assert getattr(config, "mm_prefix_span_leading_pad_modulus", 0) == 0
     assert [span.extract_embeds_range() for span in spans] == [[(2, 6)], [(7, 10)]]
+    config.sliding_window = 4
+    assert _runner_image_ranges(config, spans) == {0: [(2, 6), (7, 10)]}
     data = {
         "llm_grid": torch.tensor([[1, 2], [1, 1]]),
         "image_embeds": torch.rand(9, 8),
@@ -427,6 +429,69 @@ def test_v41_bare_embeddings_require_grid(image_processor):
     embeds = torch.zeros(1, 1025, 8)
     with pytest.raises(ValueError, match="llm_grid"):
         _get_embeds_data("image", [embeds], image_processor)
-    for data in (embeds, [embeds[0]]):
+    for data in (embeds, embeds[0], embeds[0, :2], [embeds[0]]):
         with pytest.raises(ValueError, match="llm_grid"):
             image_processor.info.parse_mm_data({"image": data})
+
+
+def _runner_image_ranges(config, spans):
+    """Build the runner's common metadata for a single prefill on CPU."""
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+    features = [SimpleNamespace(modality="image", mm_position=span) for span in spans]
+    size = spans[-1].offset + spans[-1].length
+    lengths = torch.tensor([size], dtype=torch.int32)
+    offsets = torch.tensor([0, size], dtype=torch.int32)
+    runner = SimpleNamespace(
+        model=object(),
+        model_config=SimpleNamespace(hf_text_config=config, rswa_window=None),
+        is_mm_prefix_lm=config.is_mm_prefix_lm,
+        requests={"req": SimpleNamespace(mm_features=features)},
+        input_batch=SimpleNamespace(
+            req_ids=["req"],
+            req_id_to_index={"req": 0},
+            num_computed_tokens_cpu_tensor=torch.zeros_like(lengths),
+            num_prompt_tokens_cpu_tensor=lengths,
+            block_table=[
+                SimpleNamespace(
+                    get_device_tensor=lambda n: torch.zeros((n, 1), dtype=torch.int32)
+                )
+            ],
+        ),
+        seq_lens=lengths,
+        optimistic_seq_lens_cpu=lengths,
+        query_start_loc=SimpleNamespace(cpu=offsets, gpu=offsets),
+        positions=torch.arange(size),
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())]
+        ),
+        cache_config=SimpleNamespace(use_replayssm=False),
+        routed_experts_initialized=False,
+        use_async_spec_decode=False,
+        dcp_world_size=1,
+        attn_groups=[[]],
+        _get_encoder_seq_lens=lambda *args, **kwargs: (None, None),
+        speculative_config=object(),
+        drafter=object(),
+    )
+    _, metadata = GPUModelRunner._build_attention_metadata(
+        runner,
+        num_tokens=size,
+        num_reqs=1,
+        max_query_len=size,
+        slot_mappings={0: torch.arange(size)},
+    )
+    return metadata.mm_req_doc_ranges
+
+
+@pytest.mark.parametrize("other", [None, torch.zeros(5, 8)])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_mixed_image_embedding_formats_fail_validation(image_processor, other, reverse):
+    from vllm.exceptions import VLLMValidationError
+
+    inputs = [{"llm_grid": [1, 2], "image_embeds": torch.zeros(5, 8)}, other]
+    if reverse:
+        inputs.reverse()
+    with pytest.raises(VLLMValidationError, match="same format"):
+        _get_embeds_data("image", inputs, image_processor)
+    assert _get_embeds_data("image", [None, None], image_processor) == [None, None]

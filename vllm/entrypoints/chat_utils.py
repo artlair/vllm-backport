@@ -562,14 +562,14 @@ def _get_embeds_data(
     if all(item is None for item in data_items):
         return data_items
 
-    if is_list_of(data_items, torch.Tensor):
+    if is_list_of(data_items, torch.Tensor, check="all"):
         embeds_key = f"{modality}_embeds"
         dict_items = [{embeds_key: item} for item in data_items]
         for item in dict_items:
             mm_processor.info.data_parser.validate_embedding_item(modality, item)
         return _merge_embeds(dict_items, mm_processor)[embeds_key]
 
-    if is_list_of(data_items, dict):
+    if is_list_of(data_items, dict, check="all"):
         metadata_fields = mm_processor.info.data_parser.placeholder_metadata_fields(
             modality
         )
@@ -586,7 +586,10 @@ def _get_embeds_data(
             mm_processor.info.data_parser.validate_embedding_item(modality, item)
         return _merge_embeds(data_items, mm_processor)
 
-    raise NotImplementedError(type(data_items))
+    raise VLLMValidationError(
+        f"All {modality} embeddings must use the same format "
+        "(tensor, dictionary, or UUID only)."
+    )
 
 
 class BaseMultiModalItemTracker(ABC, Generic[_T]):

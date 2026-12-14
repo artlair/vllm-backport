@@ -1009,9 +1009,16 @@ def test_anthropic_null_flags_respect_disabled_thinking(flag):
         messages=[_USER],
         thinking={"type": "disabled"},
         chat_template_kwargs={flag: None},
+        output_config={"effort": "high"},
     )
-    chat = AnthropicServingMessages.to_chat_completion_request(request)
-    assert render(chat.messages, **chat.chat_template_kwargs).endswith("</think>")
+    chat = AnthropicServingMessages.to_chat_completion_request(
+        request, inline_tool_images=True
+    )
+    params = chat.build_chat_params(None, "auto").with_defaults(
+        {"thinking": True, "enable_thinking": True}
+    )
+    kwargs = params.get_apply_chat_template_kwargs()
+    assert render(chat.messages, **kwargs).endswith("</think>")
 
 
 def test_scale_out_interleaved_tool_media(render_with_media):
