@@ -3,17 +3,23 @@
 
 import asyncio
 import copy
+import io
 import json
 import string
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pybase64 as base64
 import pytest
+from PIL import Image
 from tokenizers import AddedToken, Tokenizer, models
 from transformers import TokenizersBackend
 
 from tests.tokenizers_.test_deepseek_v4 import FakeHfTokenizer
+from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
 from vllm.entrypoints.chat_utils import BaseMultiModalItemTracker
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.renderers.deepseek_v4 import DeepseekV4Renderer
@@ -257,8 +263,6 @@ def test_encode_uses_one_bos_and_forwards_truncation():
     "image_type", ["image_url", "input_image", "image_pil", "image_embeds"]
 )
 def test_images_preserve_content_order_and_reference_separator(image_type):
-    from PIL import Image
-
     def image_part(color):
         if image_type == "image_pil":
             return {"type": image_type, "image_pil": Image.new("RGB", (2, 2), color)}
@@ -395,7 +399,11 @@ def render_with_media(request, monkeypatch):
     renderer._apply_chat_template_async = make_async(renderer._apply_chat_template)
 
     def run(messages, **kwargs):
-        expected = render(messages, **kwargs)
+        expected = (
+            render(messages, **kwargs)
+            if not isinstance(messages[0].get("content"), Iterator)
+            else None
+        )
         params = ChatParams(chat_template_kwargs={"tokenize": False, **kwargs})
         if request.param:
             _, prompt = asyncio.run(renderer.render_messages_async(messages, params))
@@ -407,15 +415,14 @@ def render_with_media(request, monkeypatch):
         # The ids spell the text of the tokenizer's own text rendering, so the
         # assertions below are made on what the renderer returned.
         text = "".join(_TOK.convert_ids_to_tokens(ids))
-        assert text == expected
+        if expected is not None:
+            assert text == expected
         return prompt, text
 
     return run
 
 
 def _image(color):
-    from PIL import Image
-
     return {
         "type": "image_pil",
         "image_pil": Image.new("RGB", (2, 2), color),
@@ -856,3 +863,124 @@ def test_rendering_does_not_modify_the_request():
     _TOK.apply_chat_template(messages, tools=tools, tokenize=True)
     # Same content as the deep copy taken before rendering.
     assert (messages, tools) == expected
+
+
+def test_empty_assistant_prefill_starts_answer():
+    prompt = render(
+        [_USER, {"role": "assistant", "content": ""}],
+        thinking=True,
+        continue_final_message=True,
+        add_generation_prompt=False,
+    )
+    assert prompt.endswith("<｜Assistant｜><think></think>")
+
+
+@pytest.mark.parametrize("key", ["enable_thinking", "thinking"])
+def test_null_thinking_flag_uses_default(key):
+    assert render([_USER], **{key: None}) == render([_USER])
+
+
+def test_nullable_content_and_tuple_schemas():
+    assert render(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": None},
+                    {"type": "tool_reference", "name": None},
+                    {"type": "text", "text": "go"},
+                ],
+            }
+        ]
+    ) == render([_USER])
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"k": {"enum": ("a </think> b",)}},
+    }
+    tools = [function_tool("test", "description", schema, False)]
+    ids = _TOK.apply_chat_template([_USER], tools=tools)
+    schema["properties"]["k"]["enum"] = ("plain",)
+    baseline = _TOK.apply_chat_template([_USER], tools=tools)
+    assert ids.count(_ID["</think>"]) == baseline.count(_ID["</think>"])
+
+
+@pytest.mark.parametrize("content", ["plain", "a <think> b"])
+def test_template_truncation_strategies_match(content):
+    tok = get_deepseek_v41_tokenizer(_tiny_tokenizer())
+    tok.model_max_length = 7
+    messages = [{"role": "user", "content": content}]
+    full = tok.apply_chat_template(messages)
+    assert len(full) > 7
+    assert tok.apply_chat_template(messages, max_length=5) == full[:5]
+    assert tok.apply_chat_template(messages, truncation=True) == full[:7]
+    for strategy in (False, None, "do_not_truncate"):
+        assert (
+            tok.apply_chat_template(messages, truncation=strategy, max_length=5) == full
+        )
+    with pytest.raises(ValueError):
+        tok.apply_chat_template(messages, truncation="bogus", max_length=5)
+    cls = RENDERER_REGISTRY.load_renderer_cls("deepseek_v41")
+    renderer = object.__new__(cls)
+    renderer.tokenizer = tok
+    ids, _ = renderer._apply_chat_template(
+        messages=messages, truncation=True, max_length=5
+    )
+    assert ids == full
+
+
+def test_renderer_preserves_one_shot_text(render_with_media):
+    _, text = render_with_media(
+        [{"role": "user", "content": iter([{"type": "text", "text": "hello"}])}]
+    )
+    assert "hello" in text
+
+
+def _anthropic_image_result(color):
+    buffer = io.BytesIO()
+    Image.new("RGB", (2, 2), color).save(buffer, format="PNG")
+    return {
+        "type": "tool_result",
+        "tool_use_id": color,
+        "content": [
+            {"type": "text", "text": "result " + color},
+            {"type": "tool_reference", "tool_name": color},
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": base64.b64encode(buffer.getvalue()).decode(),
+                },
+            },
+        ],
+    }
+
+
+def test_anthropic_parallel_tool_images_stay_attached(render_with_media):
+    request = AnthropicMessagesRequest(
+        model="test",
+        max_tokens=128,
+        messages=[
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": color, "name": color, "input": {}}
+                    for color in ("red", "blue")
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    _anthropic_image_result("blue"),
+                    _anthropic_image_result("red"),
+                ],
+            },
+        ],
+    )
+    chat = AnthropicServingMessages.to_chat_completion_request(
+        request, inline_tool_images=True
+    )
+    prompt, text = render_with_media(chat.messages)
+    assert text.index("result red") < text.index("result blue")
+    images = prompt["multi_modal_data"]["image"]
+    assert [im.getpixel((0, 0)) for im in images] == [(255, 0, 0), (0, 0, 255)]

@@ -13,6 +13,7 @@ from typing import Any
 import regex as re
 import tokenizers
 from transformers import TokenizersBackend
+from transformers.tokenization_utils_base import TruncationStrategy
 
 from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
 
@@ -74,7 +75,7 @@ class _TextEscaper:
         """Escape every key and string of a JSON-like value."""
         if isinstance(value, dict):
             return {self.escape_deep(k): self.escape_deep(v) for k, v in value.items()}
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
             return [self.escape_deep(v) for v in value]
         return self.escape(value) if isinstance(value, str) else value
 
@@ -119,7 +120,8 @@ def _normalize_messages(
             for block in content:
                 part_type = block.get("type")
                 if part_type in ("text", "input_text", "output_text"):
-                    parts.append(text_escaper.escape(block.get("text", "")))
+                    if block.get("text") is not None:
+                        parts.append(text_escaper.escape(block["text"]))
                 elif part_type in (
                     "image_url",
                     "input_image",
@@ -130,7 +132,9 @@ def _normalize_messages(
                     image_indices.append(image_idx)
                     image_idx += 1
                 elif part_type == "tool_reference":
-                    ref_name = block.get("name", "")
+                    ref_name = block.get("name")
+                    if ref_name is None:
+                        continue
                     parts.append(escaper.escape(ref_name))
                     tool_references.append(ref_name)
                 else:
@@ -234,7 +238,7 @@ def _prepare_conversation(
 
 def _resolve_thinking_and_effort(kwargs: Mapping[str, Any]) -> tuple[bool, str | int]:
     thinking = bool(kwargs.get("thinking") or kwargs.get("enable_thinking"))
-    if "thinking" not in kwargs and "enable_thinking" not in kwargs:
+    if kwargs.get("thinking") is None and kwargs.get("enable_thinking") is None:
         thinking = True
     effort = kwargs.get("reasoning_effort")
     if effort == "none":
@@ -393,14 +397,29 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                 add_generation_prompt=kwargs.get("add_generation_prompt", True),
                 continue_final_message=kwargs.get("continue_final_message", False),
             )
-            tokenizer_kwargs = {
-                key: kwargs[key]
-                for key in ("truncation", "max_length")
-                if key in kwargs
-            }
+            tokenize = kwargs.get("tokenize", True)
+            if not tokenize and nonce not in prompt:
+                return prompt
+            max_length = kwargs.get("max_length")
+            truncation = kwargs.get("truncation", max_length is not None)
+            if isinstance(truncation, str):
+                strategy = TruncationStrategy(truncation)
+                if strategy is TruncationStrategy.ONLY_SECOND:
+                    raise ValueError("A chat prompt has no second sequence to truncate")
+                truncation = strategy is not TruncationStrategy.DO_NOT_TRUNCATE
+            elif truncation is not None and not isinstance(truncation, bool):
+                raise ValueError("Invalid truncation strategy")
+            if truncation and max_length is None:
+                max_length = getattr(self, "model_max_length", None)
+            if truncation and max_length is not None:
+                if type(max_length) is not int or max_length < 0:
+                    raise ValueError("max_length must be a nonnegative integer")
+                if max_length == 0 and tokenize:
+                    return []
             if nonce not in prompt:
-                if not kwargs.get("tokenize", True):
-                    return prompt
+                tokenizer_kwargs = {}
+                if truncation and max_length is not None and max_length < 2**63:
+                    tokenizer_kwargs = {"truncation": True, "max_length": max_length}
                 return self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
 
             sentinel_re = re.compile(
@@ -417,8 +436,8 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                 added_tokens_re,
                 added_vocab,
                 self._get_plain_tokenizer(),
-                truncation=bool(tokenizer_kwargs.get("truncation")),
-                max_length=tokenizer_kwargs.get("max_length"),
+                truncation=bool(truncation),
+                max_length=max_length,
                 truncation_side=getattr(self, "truncation_side", "right"),
             )
 

@@ -30,7 +30,7 @@ def get_deepseek_v4_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
             thinking = kwargs.get("thinking")
             enable_thinking = kwargs.get("enable_thinking")
             thinking_enabled = bool(thinking) or bool(enable_thinking)
-            if "thinking" not in kwargs and "enable_thinking" not in kwargs:
+            if thinking is None and enable_thinking is None:
                 thinking_enabled = True
             thinking_mode = "thinking" if thinking_enabled else "chat"
 

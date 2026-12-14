@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from vllm.config import VllmConfig
@@ -21,6 +21,14 @@ from .base import BaseRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
 from .params import ChatParams
+
+
+def _materialize_content(messages: list[ChatCompletionMessageParam]) -> None:
+    # Both chat parsing and the original-message encoder need these parts.
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, Iterator):
+            message["content"] = list(content)
 
 
 class DeepseekV4Renderer(BaseRenderer[DeepseekV4Tokenizer]):
@@ -94,6 +102,7 @@ class DeepseekV4Renderer(BaseRenderer[DeepseekV4Tokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
+        _materialize_content(messages)
         conversation, mm_data, mm_uuids = parse_chat_messages(
             messages,
             self.model_config,
@@ -115,6 +124,7 @@ class DeepseekV4Renderer(BaseRenderer[DeepseekV4Tokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
+        _materialize_content(messages)
         conversation, mm_data, mm_uuids = await parse_chat_messages_async(
             messages,
             self.model_config,
@@ -141,7 +151,7 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
         # A caller's tokenize=False would return text that the engine tokenizes
         # again, making reserved tokens in client text special.
         kwargs["tokenize"] = True
-        for key in ("padding", "max_length", "tokenizer_kwargs"):
+        for key in ("padding", "truncation", "max_length", "tokenizer_kwargs"):
             kwargs.pop(key, None)
         prompt_raw = self.get_tokenizer().apply_chat_template(*args, **kwargs)
         return prompt_raw, image_order

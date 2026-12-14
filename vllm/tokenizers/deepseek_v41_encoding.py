@@ -493,6 +493,8 @@ def render_message(
 
         if thinking_mode == "thinking" and not prev_has_task:
             if not drop_thinking or index > last_user_idx:
+                # Only a nonempty reasoning prefill keeps thinking open.
+                # An empty assistant prefill starts the answer, as in 1017.
                 if (
                     is_last
                     and continue_final_message

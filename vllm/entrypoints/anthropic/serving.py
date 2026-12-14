@@ -196,6 +196,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         anthropic_request: AnthropicMessagesRequest | AnthropicCountTokensRequest,
         *,
         merge_inline_system: bool = False,
+        inline_tool_images: bool = False,
     ) -> ChatCompletionRequest:
         """Convert Anthropic message format to OpenAI format"""
         openai_messages: list[dict[str, Any]] = []
@@ -208,6 +209,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         cls._convert_messages(
             anthropic_request.messages,
             openai_messages,
+            inline_tool_images=inline_tool_images,
             merge_inline_system=merge_inline_system,
         )
         req = cls._build_base_request(anthropic_request, openai_messages)
@@ -278,6 +280,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         openai_messages: list[dict[str, Any]],
         *,
         merge_inline_system: bool = False,
+        inline_tool_images: bool = False,
     ) -> None:
         """Convert Anthropic messages to OpenAI format"""
         for msg in messages:
@@ -299,7 +302,12 @@ class AnthropicServingMessages(OpenAIServingChat):
             if isinstance(msg.content, str):
                 openai_msg["content"] = msg.content
             else:
-                cls._convert_message_content(msg, openai_msg, openai_messages)
+                cls._convert_message_content(
+                    msg,
+                    openai_msg,
+                    openai_messages,
+                    inline_tool_images=inline_tool_images,
+                )
 
             if not (msg.role == "user" and "content" not in openai_msg):
                 openai_messages.append(openai_msg)
@@ -310,6 +318,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         msg,
         openai_msg: dict[str, Any],
         openai_messages: list[dict[str, Any]],
+        inline_tool_images: bool = False,
     ) -> None:
         """Convert complex message content blocks"""
         content_parts: list[dict[str, Any]] = []
@@ -324,6 +333,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                 tool_calls,
                 reasoning_parts,
                 openai_messages,
+                inline_tool_images=inline_tool_images,
             )
 
         if reasoning_parts:
@@ -349,6 +359,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         tool_calls: list[dict[str, Any]],
         reasoning_parts: list[str],
         openai_messages: list[dict[str, Any]],
+        inline_tool_images: bool = False,
     ) -> None:
         """Convert individual content block"""
         if block.type == "text" and block.text:
@@ -367,7 +378,13 @@ class AnthropicServingMessages(OpenAIServingChat):
         elif block.type == "tool_use":
             cls._convert_tool_use_block(block, tool_calls)
         elif block.type == "tool_result":
-            cls._convert_tool_result_block(block, role, openai_messages, content_parts)
+            cls._convert_tool_result_block(
+                block,
+                role,
+                openai_messages,
+                content_parts,
+                inline_tool_images=inline_tool_images,
+            )
         elif block.type == "tool_reference":
             # Tool references are expanded during tool_result processing
             # when they appear inside tool_result content.
@@ -393,10 +410,13 @@ class AnthropicServingMessages(OpenAIServingChat):
         role: str,
         openai_messages: list[dict[str, Any]],
         content_parts: list[dict[str, Any]],
+        inline_tool_images: bool = False,
     ) -> None:
         """Convert tool_result block to OpenAI format"""
         if role == "user":
-            cls._convert_user_tool_result(block, openai_messages)
+            cls._convert_user_tool_result(
+                block, openai_messages, inline_tool_images=inline_tool_images
+            )
         else:
             tool_result_text = str(block.content) if block.content else ""
             content_parts.append(
@@ -405,7 +425,10 @@ class AnthropicServingMessages(OpenAIServingChat):
 
     @classmethod
     def _convert_user_tool_result(
-        cls, block, openai_messages: list[dict[str, Any]]
+        cls,
+        block,
+        openai_messages: list[dict[str, Any]],
+        inline_tool_images: bool = False,
     ) -> None:
         """Convert user tool_result with text and image support"""
         tool_text = ""
@@ -436,12 +459,19 @@ class AnthropicServingMessages(OpenAIServingChat):
             tool_text = "\n".join(text_parts)
 
         tool_content: str | list[dict[str, Any]] = tool_text or ""
-        if tool_reference:
+        if tool_reference or (inline_tool_images and tool_image_urls):
             # One tool message per tool_result. Chat templates that expand
             # tool references check the first content part.
             tool_content = tool_reference
             if tool_text:
                 tool_content.append({"type": "text", "text": tool_text})
+            if inline_tool_images:
+                # V4.1 orders parallel results by call id. Keep the media
+                # attached so its placeholders follow the same permutation.
+                tool_content.extend(
+                    {"type": "image_url", "image_url": {"url": url}}
+                    for url in tool_image_urls
+                )
         openai_messages.append(
             {
                 "role": "tool",
@@ -450,7 +480,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             }
         )
 
-        if tool_image_urls:
+        if tool_image_urls and not inline_tool_images:
             openai_messages.append(
                 {
                     "role": "user",
@@ -626,6 +656,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         chat_req = self.to_chat_completion_request(
             request,
             merge_inline_system=self._merge_inline_system,
+            inline_tool_images=self.model_config.tokenizer_mode == "deepseek_v41",
         )
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("Convert to OpenAI request %s", chat_req.model_dump_json())
@@ -1073,6 +1104,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         chat_req = self.to_chat_completion_request(
             request,
             merge_inline_system=self._merge_inline_system,
+            inline_tool_images=self.model_config.tokenizer_mode == "deepseek_v41",
         )
         result = await self.render_chat_request(chat_req)
         if isinstance(result, ErrorResponse):
