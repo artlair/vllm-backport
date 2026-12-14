@@ -34,6 +34,7 @@ from vllm.sampling_params import StructuredOutputsParams
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import Tool, ToolParser
 from vllm.tool_parsers.streaming import (
+    RequiredToolCallScanner,
     extract_named_tool_call_streaming,
     extract_required_tool_call_streaming,
 )
@@ -56,6 +57,9 @@ class StreamState:
     # only used for "required" and "named tool" choices,
     # tracks whether function name has been fully returned in the stream yet
     function_name_returned: bool = False
+    required_tool_call_scanner: RequiredToolCallScanner = field(
+        default_factory=RequiredToolCallScanner
+    )
     engine_based: bool = False
 
     def advance(
@@ -186,6 +190,10 @@ class Parser:
             return
         state.history_tool_call_cnt = count_history_tool_calls(request)
         state.history_tool_call_cnt_initialized = True
+
+    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int]) -> None:
+        if self._reasoning_parser is not None:
+            self._reasoning_parser.set_prompt_token_ids(prompt_token_ids)
 
     # ========== Reasoning Parser Methods ==========
 
@@ -737,12 +745,10 @@ class DelegatingParser(Parser):
         if supports_required_and_named and request.tool_choice == "required":
             delta_message, function_name_returned = (
                 extract_required_tool_call_streaming(
-                    previous_text=previous_text,
-                    current_text=current_text,
                     delta_text=delta_text,
-                    function_name_returned=function_name_returned,
                     tool_call_idx=tool_call_idx,
                     tool_call_id_type=tool_call_id_type,
+                    scanner=self._stream_state.required_tool_call_scanner,
                 )
             )
             return delta_message, function_name_returned
@@ -850,6 +856,7 @@ class DelegatingParser(Parser):
 
         if not state.prompt_reasoning_checked and prompt_token_ids is not None:
             state.prompt_reasoning_checked = True
+            self.set_prompt_token_ids(prompt_token_ids)
             if self._reasoning_parser is None or self.is_reasoning_end(
                 prompt_token_ids
             ):
