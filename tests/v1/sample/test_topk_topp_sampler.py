@@ -245,9 +245,9 @@ def test_flashinfer_sampler():
 def _triton_kernel_available() -> bool:
     if not HAS_TRITON:
         return False
-    from vllm.v1.sample.ops.topk_topp_triton import _supported_device
+    from vllm.v1.sample.ops.topk_topp_triton import is_supported
 
-    return _supported_device()
+    return is_supported(2)
 
 
 TRITON_KERNEL_AVAILABLE = _triton_kernel_available()

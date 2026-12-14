@@ -79,16 +79,17 @@ class DFlashCudaGraphManager(CudaGraphManager):
         # Anchor-first DSpark uses K rows per request, while the target
         # verifies K+1. Preserve the request counts of a uniform target
         # ladder. Leave mixed token ladders and dynamic speculation alone.
-        width = self.decode_query_len
-        spec = self.vllm_config.speculative_config
+        draft_width = self.decode_query_len
+        target_width = draft_width + 1
+        spec_config = self.vllm_config.speculative_config
         if (
             sizes
-            and width == self.vllm_config.num_speculative_tokens
-            and spec is not None
-            and not spec.uses_dynamic_speculative_decoding()
-            and all(n % (width + 1) == 0 for n in sizes)
+            and draft_width == self.vllm_config.num_speculative_tokens
+            and spec_config is not None
+            and not spec_config.uses_dynamic_speculative_decoding()
+            and all(size % target_width == 0 for size in sizes)
         ):
-            return [n // (width + 1) * width for n in sizes]
+            return [size // target_width * draft_width for size in sizes]
         return sizes
 
     def capture(

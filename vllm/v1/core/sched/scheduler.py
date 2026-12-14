@@ -2765,9 +2765,9 @@ class Scheduler(SchedulerInterface):
     def _has_decode_awaiting_cadence(self) -> bool:
         # An empty step is still needed to advance the PP broadcast ring.
         return any(
-            self.current_step < r.next_decode_eligible_step
-            and not self._needs_no_more_steps(r)
-            for r in self.running
+            self.current_step < request.next_decode_eligible_step
+            and not self._needs_no_more_steps(request)
+            for request in self.running
         )
 
     def should_schedule(self) -> bool:

@@ -9,6 +9,7 @@ pytest.importorskip("triton")
 if not torch.cuda.is_available():
     pytest.skip("CUDA required for sampler flag tests", allow_module_level=True)
 
+import vllm.envs as envs
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.states import RequestState
@@ -96,8 +97,6 @@ def test_logits_processing_cache_only_checks_active_requests():
 
 @pytest.mark.parametrize("mode", ["processed_logits", "processed_logprobs"])
 def test_batch_invariant_unprocessed_row_uses_dense_fp32(mode, monkeypatch):
-    import vllm.envs as envs
-
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     sampler = _make_sampler()
     sampler.logprobs_mode = mode

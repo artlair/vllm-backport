@@ -207,6 +207,7 @@ def compute_prompt_logprobs_with_chunking(
     logits_fn: Callable[[torch.Tensor], torch.Tensor],
     num_prompt_logprobs: int,
     logprobs_mode: LogprobsMode = "raw_logprobs",
+    topk_max_elements: int = TOPK_MAX_ELEMENTS,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Since materializing the full prompt logits can take too much memory,
     # we compute it in chunks.
@@ -222,7 +223,7 @@ def compute_prompt_logprobs_with_chunking(
         prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx])
         vocab_size = prompt_logits.shape[-1]
         requested_num = vocab_size if num_prompt_logprobs == -1 else num_prompt_logprobs
-        rows_per_topk = max(1, TOPK_MAX_ELEMENTS // (requested_num + 1))
+        rows_per_topk = max(1, topk_max_elements // (requested_num + 1))
         for block_start in range(0, prompt_logits.shape[0], rows_per_topk):
             logits = prompt_logits[block_start : block_start + rows_per_topk]
             num_logits = len(logits)
@@ -253,8 +254,8 @@ def compute_prompt_logprobs_with_chunking(
             scores[rows] = result.logprobs
             ranks[rows] = result.selected_token_ranks
             # Free each block's results before ranking the next.
-            del result
-        del prompt_logits, logits
+            del result, logits
+        del prompt_logits
 
     assert token_ids is not None and scores is not None and ranks is not None
     return token_ids, scores, ranks

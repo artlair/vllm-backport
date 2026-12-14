@@ -640,16 +640,18 @@ def test_skip_masked_vocab_blocks_is_bitwise_identical(
     if not has_draft_logits:
         inputs["draft_logits"] = None
 
-    def run(skip: bool) -> tuple[torch.Tensor, torch.Tensor]:
-        return rejection_sample(
-            **inputs,
-            num_speculative_steps=K,
-            use_fp64=use_fp64,
-            skip_masked_vocab_blocks=skip,
-        )
-
-    ref_sampled, ref_num_sampled = run(False)
-    sampled, num_sampled = run(True)
+    ref_sampled, ref_num_sampled = rejection_sample(
+        **inputs,
+        num_speculative_steps=K,
+        use_fp64=use_fp64,
+        skip_masked_vocab_blocks=False,
+    )
+    sampled, num_sampled = rejection_sample(
+        **inputs,
+        num_speculative_steps=K,
+        use_fp64=use_fp64,
+        skip_masked_vocab_blocks=True,
+    )
 
     torch.testing.assert_close(num_sampled, ref_num_sampled, rtol=0, atol=0)
     valid = torch.arange(K + 1, device=device) < num_sampled.unsqueeze(1)

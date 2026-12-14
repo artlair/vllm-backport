@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
@@ -14,13 +13,27 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 
 @dataclass(slots=True)
 class _PendingCopy:
-    # Cleared once synchronized, to skip redundant driver calls.
+    """Shared completion event for a batch of async-copied draft rows.
+
+    Attributes:
+        event: CUDA event recorded after the copy; cleared once synchronized
+            to skip redundant driver calls.
+    """
+
     event: torch.cuda.Event | None
 
     def wait(self) -> None:
         if self.event is not None:
             self.event.synchronize()
             self.event = None
+
+
+@dataclass(frozen=True, slots=True)
+class _DraftRow:
+    """Async-copied draft token row for one request."""
+
+    tokens: np.ndarray
+    copy: _PendingCopy
 
 
 class DraftTokensHandler:
@@ -31,16 +44,16 @@ class DraftTokensHandler:
         # Latest drafts per live request: a row view into an async-copied
         # pinned array with its copy's event (synced in get_draft_tokens), or
         # just the draft width when the scheduler doesn't need the token ids.
-        self._draft_tokens_by_req: dict[str, tuple[np.ndarray, _PendingCopy] | int] = {}
+        self._draft_tokens_by_req: dict[str, _DraftRow | int] = {}
         # Requests whose drafts the scheduler will fetch for the latest step's
         # structured-output grammar bitmask; None means all requests.
-        self._spec_decode_req_ids: Iterable[str] | None = None
+        self._spec_decode_req_ids: tuple[str, ...] | None = None
 
     def begin_step(self, scheduler_output: SchedulerOutput) -> None:
         # get_draft_tokens is only called for the most recently executed
         # scheduler output.
         self._spec_decode_req_ids = (
-            scheduler_output.scheduled_spec_decode_tokens.keys()
+            tuple(scheduler_output.scheduled_spec_decode_tokens)
             if scheduler_output.has_structured_output_spec_decode
             else None
         )
@@ -72,12 +85,12 @@ class DraftTokensHandler:
 
         copy = _PendingCopy(copy_event)
         for req_id, row in zip(input_batch.req_ids, draft_tokens_np):
-            self._draft_tokens_by_req[req_id] = (row, copy)
+            self._draft_tokens_by_req[req_id] = _DraftRow(row, copy)
 
     def discard(self, req_id: str) -> None:
         self._draft_tokens_by_req.pop(req_id, None)
 
-    def get_draft_tokens(self) -> DraftTokenIds | None:
+    def get_draft_tokens(self) -> DraftTokenIds:
         """Return the latest drafts needed for the current step's grammar bitmask.
         Requests without retained drafts are omitted.
         """
@@ -89,15 +102,12 @@ class DraftTokensHandler:
             out_req_ids = [req_id for req_id in req_ids if req_id in drafts_by_req]
         draft_token_ids: list[list[int]] = []
         for req_id in out_req_ids:
-            drafts = drafts_by_req[req_id]
-            if isinstance(drafts, int):
-                # Construct placeholders from draft token width.
-                draft_token_ids.append([-1] * drafts)
-            else:
-                ids, copy = drafts
-                copy.wait()
-                # Convert numpy view to list.
-                draft_token_ids.append(ids.tolist())
+            match drafts_by_req[req_id]:
+                case int() as num_draft_tokens:
+                    draft_token_ids.append([-1] * num_draft_tokens)
+                case _DraftRow(tokens=tokens, copy=copy):
+                    copy.wait()
+                    draft_token_ids.append(tokens.tolist())
 
         return DraftTokenIds(out_req_ids, draft_token_ids)
 
