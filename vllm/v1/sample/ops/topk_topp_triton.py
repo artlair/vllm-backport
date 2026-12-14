@@ -23,7 +23,8 @@
       program, by an exact radix select.
    c. Fill (rows x splits): -inf, then the kept logits of the rows cut by a tier.
 On SM86 the histogram uses direct atomic counts and flat top-p rows skip radix
-selection. Active rows mask NaNs. Positive infinities share all probability mass.
+selection. Filtered batches mask NaNs in every row. Positive infinities share
+all probability mass.
 Exactly k logits are kept, ties broken by the lowest index, then the smallest prefix
 whose mass reaches p. Runtime ints are not specialized, so one compiled variant serves
 every batch size and k/p mix.
@@ -372,9 +373,16 @@ def _levels_kernel(
     row = tl.program_id(0)
     split = tl.program_id(1)
     k, p = _row_params(k_ptr, p_ptr, row, vocab, has_k, has_p)
-    if (k >= vocab) & (p >= 1.0):
-        return
     row_ptr = logits_ptr + row.to(tl.int64) * stride
+    if (k >= vocab) & (p >= 1.0):
+        # The row still reaches the sampler alongside filtered requests.
+        for start in range(
+            split * chunk, tl.minimum((split + 1) * chunk, vocab), BLOCK
+        ):
+            idx = start + tl.arange(0, BLOCK)
+            x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
+            tl.store(row_ptr + idx, -float("inf"), mask=x != x)
+        return
     level1_row = level1_ptr + row.to(tl.int64) * groups
     level2_row = level2_ptr + row.to(tl.int64) * supergroups
     with_sum = (p < 1.0) & (k >= vocab)
@@ -399,7 +407,7 @@ def _levels_kernel(
         new_max = tl.maximum(row_max, tl.max(supergroup_max))
         if with_sum:
             rescale = tl.exp(row_max - new_max).to(tl.float64)
-            row_sum = row_sum * rescale + tl.sum(tl.exp(x - new_max)).to(tl.float64)
+            row_sum = row_sum * rescale + tl.sum(tl.exp(x - new_max).to(tl.float64))
         row_max = new_max
     program = row * MAX_SPLITS + split
     tl.store(stats_ptr + 2 * program, tl.cast(row_max, tl.float64))
@@ -1366,8 +1374,8 @@ def _gather_part(
     top, floor, scale, _ = _span(span_row, row_max, first, BIN_SCALE)
     offs = tl.arange(0, BLOCK)
     end = tl.minimum(start_at + chunk, vocab)
-    above = tl.zeros([BLOCK], tl.float32)
-    between = tl.zeros([BLOCK], tl.float32)
+    above = tl.zeros([BLOCK], tl.float64)
+    between = tl.zeros([BLOCK], tl.float64)
     # The next block is loaded before this one is processed: its layout conversions sync
     # the warps, which would otherwise expose the load latency once per block.
     x_next = tl.load(
@@ -1401,10 +1409,8 @@ def _gather_part(
         tl.store(scratch + pos, idx, mask=hit & (pos < WINDOW))
         below = valid & (b > hi) & (b != kb) & (x > -float("inf"))
         tl.store(row_ptr + idx, -float("inf"), mask=below)
-    tl.atomic_add(more_row, tl.sum(above).to(tl.float64), sem="relaxed", scope="gpu")
-    tl.atomic_add(
-        more_row + 1, tl.sum(between).to(tl.float64), sem="relaxed", scope="gpu"
-    )
+    tl.atomic_add(more_row, tl.sum(above), sem="relaxed", scope="gpu")
+    tl.atomic_add(more_row + 1, tl.sum(between), sem="relaxed", scope="gpu")
 
 
 @triton.jit(noinline=True)
@@ -1525,7 +1531,7 @@ def _cut_window(
     tl.store(row_ptr + index, -float("inf"), mask=valid & (rank > last))
     kept = above * 0.0
     if want_kept:
-        weight = tl.exp(_key_value(key) - row_max)
+        weight = tl.exp(_key_value(key) - row_max).to(tl.float64)
         kept = above + between + tl.sum(tl.where(valid & (rank <= last), weight, 0.0))
     return kept
 
@@ -1664,8 +1670,8 @@ def _digit_histogram(
         ]
         counts += tl.sum(onehot.to(tl.float32), 0).to(tl.float64)
         if MASS:
-            weight = tl.exp(x - row_max)
-            masses += tl.sum(tl.where(onehot, weight[:, None], 0.0), 0).to(tl.float64)
+            weight = tl.exp(x - row_max).to(tl.float64)
+            masses += tl.sum(tl.where(onehot, weight[:, None], 0.0), 0)
     return counts, masses
 
 

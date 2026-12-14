@@ -984,6 +984,7 @@ class TestTritonTopkTopp:
         source[8, 0:200:5] = torch.tensor([0.0, -0.0] * 20)
         source[8, [7, 11]] = torch.tensor([1.0, 0.5])
         source[9, [3, 50, 500]] = float("nan")
+        source[11, 23] = float("nan")  # No k or p for this row.
         p = torch.tensor(
             [0.9, 1 - 1e-6, 1e-6, 0.95, 0.5, 1, 0.95, 0.95, 0.9, 0.9, 0.9, 1]
         )
@@ -1209,6 +1210,22 @@ class TestTritonTopkTopp:
         p = torch.tensor([0.95, 0.5, 0.0001, 0.99])
         actual = tt.apply_top_k_top_p_triton(source.clone(), None, p)
         _assert_exact_filter(source, actual, None, p)
+
+    def test_top_p_near_one_preserves_small_masses(self):
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        # At the last FP32 probability below one, reducing these weights in
+        # FP32 first can either round away the tail or keep all of it.
+        logits = torch.full((2, 65537), -torch.inf)
+        logits[:, 0] = 0
+        logits[0, 1:3] = -16.6
+        logits[0, 17:30] = -22
+        indices = [2**i for i in range(12)]
+        logits[1, indices] = -16.64
+        p = torch.full((2,), 1 - 2**-24)
+        result = apply_top_k_top_p_triton(logits, None, p)
+        assert result[0].isfinite().nonzero().flatten().tolist() == [0, 1, 2]
+        assert result[1].isfinite().nonzero().flatten().tolist() == [0, *indices[:-1]]
 
     def test_tier_keeps_contiguous_prefix_across_calls(self):
         from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
