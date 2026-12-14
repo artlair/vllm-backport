@@ -291,6 +291,11 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 # kernel needs PTX, add +PTX to that kernel's CMake arch list instead.
 ARG torch_cuda_arch_list='7.5 8.0 8.6 8.9 9.0 10.0 11.0 12.0'
 ENV TORCH_CUDA_ARCH_LIST=${torch_cuda_arch_list}
+
+# CUDA Python packages can install a different nvcc into /opt/venv/bin.
+# Keep PyTorch and CMake on the complete toolkit in the devel image.
+ENV CUDA_HOME=/usr/local/cuda
+ENV PATH="${CUDA_HOME}/bin:${PATH}"
 #################### BUILD BASE IMAGE ####################
 
 #################### RUST BUILD IMAGE ####################
