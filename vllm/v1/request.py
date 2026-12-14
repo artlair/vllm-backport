@@ -35,7 +35,8 @@ class StreamingUpdate:
     """Lightweight data for streaming session continuation.
 
     Contains only the fields needed to update an existing streaming session
-    with new input data.
+    with new input data. Streaming token IDs must be atomic `int` values
+    with no back-references, just like the original prompt tokens.
     """
 
     mm_features: list[MultiModalFeatureSpec] | None
@@ -58,6 +59,14 @@ class StreamingUpdate:
 
 
 class Request:
+    """Engine request with token and block hash lists outside cyclic GC.
+
+    Prompt, streaming and output token IDs must be atomic `int` values.
+    Custom `block_hasher` callbacks must return atomic `bytes` hashes.
+    Subclasses with back-references to the request or its lists can create
+    cycles that the garbage collector cannot reclaim.
+    """
+
     def __init__(
         self,
         request_id: str,

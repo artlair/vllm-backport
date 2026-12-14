@@ -798,6 +798,10 @@ def get_request_block_hasher(
     full prefix, so each hash uniquely fingerprints the prefix ending at its
     boundary. Coarser group block sizes and partial-cache boundaries reuse
     these hashes directly (see ``BlockHashListWithBlockSize``).
+
+    Custom `caching_hash_fn` implementations must return atomic `bytes`
+    with no back-references. The request stores hashes in a list excluded
+    from cyclic garbage collection.
     """
 
     def request_block_hasher(request: Request) -> list[BlockHash]:
