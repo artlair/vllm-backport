@@ -594,3 +594,29 @@ def test_responses_context_honors_prompt(context_kind, thinking):
         context.append_output(output)
         assert [m.type for m in context.response_messages] == ["message"]
         assert context.response_messages[0].content[0].text == "12"
+
+
+@pytest.mark.parametrize("first_stream", [False, True])
+@pytest.mark.parametrize("prompt", [None, [55, 50]])
+def test_reused_direct_parser_starts_new_reasoning_and_tool_indices(
+    first_stream, prompt
+):
+    tokenizer, _ = tokenizer_for("12", False)
+    parser = DeepSeekV41Parser(tokenizer)
+    req = _test_request(tools=DUMMY_TOOLS)
+    parser.set_prompt_token_ids([55, 50, 51])
+    if first_stream:
+        first = parser.parse_delta(CALLS, [], req, finished=True)
+        assert first.tool_calls[0].index == 0
+    else:
+        _, _, calls = parser.parse(CALLS, req, enable_auto_tools=True)
+        assert len(calls) == 2
+    delta = parser.parse_delta(
+        "12", [100, 101], req, prompt_token_ids=prompt, finished=False
+    )
+    assert delta.reasoning == "12" and not delta.content
+    following = parser.parse_delta("</think>" + CALLS, [], req, finished=True)
+    assert following.tool_calls[0].index == 0
+    parser.set_prompt_token_ids(None)
+    final = parser.parse_delta("12", [100, 101], req, finished=True)
+    assert final.reasoning == "12" and not final.content

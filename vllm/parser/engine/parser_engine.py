@@ -261,6 +261,9 @@ class ParserEngine(Parser):
         off. Only configs with turn boundaries can tell a closed block in
         this turn from one in an earlier turn, so others are left as is.
         """
+        # A caller can also supply the prompt before the first delta.
+        self._prompt_streaming_prepared = False
+        self._streaming_initialized = False
         self._prompt_closes_reasoning = (
             prompt_token_ids is not None
             and self.parser_engine_config.initial_state is ParserState.REASONING
@@ -548,21 +551,29 @@ class ParserEngine(Parser):
         *,
         finished: bool,
     ) -> DeltaMessage | None:
-        self._initialize_history_tool_call_cnt(request)
         if not self._prompt_streaming_prepared:
             if prompt_token_ids is not None:
                 self.set_prompt_token_ids(prompt_token_ids)
+            self._stream_state = StreamState(
+                tool_call_id_type=self._stream_state.tool_call_id_type
+            )
+            self._suppress_tool_calls = False
+            self._reset()
+            if prompt_token_ids is not None:
                 self.adjust_initial_state_from_prompt(prompt_token_ids)
-            if self._prompt_closes_reasoning:
-                self._reset()
-            # Both hooks can reset the live streaming state.
             self._prompt_streaming_prepared = True
+        self._initialize_history_tool_call_cnt(request)
         self._check_skip_tool_parsing(request)
         events = self._feed(delta_text, delta_token_ids)
         if finished:
             events.extend(self._engine.finish())
         result = self._events_to_delta(events, finished=finished)
         result = self._strip_trailing_reasoning(result)
+        if finished:
+            # Keep the token counts available until the next request.
+            self._prompt_streaming_prepared = False
+            self._streaming_initialized = False
+            self._prompt_closes_reasoning = False
 
         # Suppress reasoning deltas if not requested
         if result and not request.include_reasoning:
@@ -829,12 +840,18 @@ class ParserEngine(Parser):
         enable_auto_tools: bool = False,
         model_output_token_ids: Sequence[int] = (),
     ) -> tuple[str | None, str | None, list[FunctionCall] | None]:
+        self._stream_state = StreamState(
+            tool_call_id_type=self._stream_state.tool_call_id_type
+        )
+        self._suppress_tool_calls = False
         self._initialize_history_tool_call_cnt(request)
         self._check_skip_tool_parsing(request)
         reasoning, content, tool_call_info = self._single_pass_parse(
             model_output,
             model_output_token_ids,
         )
+        self._prompt_closes_reasoning = False
+        self._streaming_initialized = False
 
         tool_calls: list[FunctionCall] | None = None
         if tool_call_info.tools_called:
