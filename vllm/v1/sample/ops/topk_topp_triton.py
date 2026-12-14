@@ -23,10 +23,12 @@
       program, by an exact radix select.
    c. Fill (rows x splits): -inf, then the kept logits of the rows cut by a tier.
 On SM86 the histogram uses direct atomic counts and flat top-p rows skip radix
-selection. Filtered batches mask NaNs in every row. Positive infinities share
-all probability mass.
-Exactly k logits are kept, ties broken by the lowest index, then the smallest prefix
-whose mass reaches p. Runtime ints are not specialized, so one compiled variant serves
+selection. Filtered batches mask NaNs in every row. Normally the best k available
+logits are kept, ties broken by the lowest index, then the smallest prefix whose
+mass reaches p. An active row with positive infinities uses their limiting
+distribution instead. Only those infinities compete, even if fewer than k, and
+survivors get equal zero logits so softmax, scores and Gumbel remain defined.
+Runtime ints are not specialized, so one compiled variant serves
 every batch size and k/p mix.
 """
 
@@ -93,6 +95,10 @@ def apply_top_k_top_p_triton(
     p: torch.Tensor | None,
 ) -> torch.Tensor:
     """Mask logits outside the per-row top-k, then outside the top-p nucleus.
+
+    In an actively filtered row containing +inf, only the +inf tokens compete
+    and the surviving tokens receive zero logits. Rows with both filters
+    disabled retain their positive infinities.
 
     Args:
         logits: [batch_size, vocab_size] float32 CUDA tensor.
@@ -741,7 +747,7 @@ def _cut_infinities(row_ptr, vocab, k, p, BLOCK: tl.constexpr):
         x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
         hits = (x == float("inf")).to(tl.int32)
         keep = (hits != 0) & (seen + tl.cumsum(hits, 0) <= limit)
-        tl.store(row_ptr + idx, -float("inf"), mask=(idx < vocab) & ~keep)
+        tl.store(row_ptr + idx, tl.where(keep, 0.0, -float("inf")), mask=idx < vocab)
         seen += tl.sum(hits)
 
 

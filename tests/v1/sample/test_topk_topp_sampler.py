@@ -1259,9 +1259,55 @@ class TestTritonTopkTopp:
         assert not actual.isnan().any()
         assert actual[0].isfinite().sum().item() == 32768
         assert actual[1].isfinite().sum().item() == 20
-        assert actual[2].isposinf().nonzero().flatten().tolist() == [14, 200]
+        assert (actual[2] == 0).nonzero().flatten().tolist() == [14, 200]
         assert actual[2].isneginf().sum().item() == 65535
         assert actual[3].isfinite().nonzero().flatten().tolist() == [9999]
+
+    @pytest.mark.parametrize(
+        "top_k,top_p,winners",
+        [(6, None, 4), (2, None, 2), (None, 0.5, 2), (3, 0.5, 2)],
+    )
+    def test_positive_infinities_have_equal_sampleable_scores(
+        self, top_k, top_p, winners
+    ):
+        from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+        from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+
+        batch = 128
+        logits = torch.full((batch, 8192), 10.0)
+        ids = [2, 4, 4097, 8191]
+        logits[:, ids] = torch.inf
+        k = None if top_k is None else torch.full((batch,), top_k, dtype=torch.int32)
+        p = None if top_p is None else torch.full((batch,), top_p)
+        actual = apply_top_k_top_p(logits, k, p)
+        expected = torch.full_like(actual, -torch.inf)
+        expected[:, ids[:winners]] = 0
+        torch.testing.assert_close(actual, expected)
+        assert actual.softmax(-1).isfinite().all()
+
+        sampled = gumbel_sample(
+            actual,
+            torch.arange(batch, dtype=torch.int32),
+            torch.ones(batch),
+            torch.arange(batch, dtype=torch.int64),
+            torch.zeros(batch, dtype=torch.int64),
+            apply_temperature=False,
+            is_drafting=False,
+        )
+        assert sampled.unique().tolist() == ids[:winners]
+        scores = compute_topk_scores(actual, winners, sampled)
+        torch.testing.assert_close(
+            scores.logprobs, torch.full_like(scores.logprobs, 1 / winners).log()
+        )
+
+    def test_disabled_positive_infinity_row_is_unchanged(self):
+        source = torch.tensor([[0.0, torch.inf, 8.0], [0.0, 1.0, 2.0]])
+        assert apply_top_k_top_p(source, None, None) is source
+        actual = apply_top_k_top_p(
+            source.clone(), torch.tensor([3, 1], dtype=torch.int32), torch.ones(2)
+        )
+        torch.testing.assert_close(actual[0], source[0])
+        assert actual[1].isfinite().tolist() == [False, False, True]
 
     @pytest.mark.parametrize("param", ["k", "p"])
     def test_invalid_filter_vector_length(self, param):
