@@ -12,6 +12,8 @@ every rank.
 """
 
 import itertools
+from collections.abc import Sequence
+from dataclasses import dataclass
 from functools import lru_cache
 
 import numpy as np
@@ -49,7 +51,8 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 
-def _compute_vision_cos_sin(
+@lru_cache(8)
+def get_vision_cos_sin(
     n_h: int, n_w: int, dim: int, theta: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
     inv_freq = 1.0 / (
@@ -62,11 +65,22 @@ def _compute_vision_cos_sin(
     return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
 
 
-@lru_cache(8)
-def get_vision_cos_sin(
-    n_h: int, n_w: int, dim: int, theta: float
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return _compute_vision_cos_sin(n_h, n_w, dim, theta)
+@dataclass(frozen=True, slots=True)
+class PackedVitMetadata:
+    """Precomputed RoPE and varlen attention metadata for a packed ViT pass."""
+
+    vit_cos: torch.Tensor
+    vit_sin: torch.Tensor
+    cu_seqlens: torch.Tensor
+    max_seqlen: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class PackedMergeMetadata:
+    """Gather indices and validity mask for a packed spatial-merge pass."""
+
+    merge_idx: torch.Tensor
+    merge_mask: torch.Tensor
 
 
 class DeepseekV4RMSNorm(nn.Module):
@@ -145,7 +159,7 @@ class DeepseekV4VisionAttention(nn.Module):
         q, k = vision_qk_rotary(qkv, cos, sin, self.n_heads, self.head_dim)
         v = qkv.chunk(3, -1)[2].view(n, self.n_heads, self.head_dim)
         # Dense (cu_seqlens=None): one image per call. Varlen (cu_seqlens
-        # set): packed multi-image batch for encoder CUDA graph replay.
+        # set): packed multi-image batch.
         o = self.attn(
             q.unsqueeze(0),
             k.unsqueeze(0),
@@ -247,9 +261,8 @@ class DeepseekV4ViT(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: torch.Tensor,
     ) -> torch.Tensor:
-        """Varlen path for encoder CUDA graphs: multiple images packed along
-        rows, per-image attention via `cu_seqlens`, RoPE tables precomputed
-        on device. Pure-tensor (no host reads, no H2D), safe to capture."""
+        """Packed varlen pass: multiple images along rows, per-image attention
+        via `cu_seqlens`, and precomputed on-device RoPE tables."""
         x = self.patch_embed(patches)
         for block in self.blocks:
             x = block(x, cos, sin, cu_seqlens, max_seqlen)
@@ -257,31 +270,23 @@ class DeepseekV4ViT(nn.Module):
 
     def build_packed_vit_metadata(
         self,
-        grids: list[list[int]] | list[tuple[int, int]],
+        grids: Sequence[Sequence[int]],
         *,
         device: torch.device,
-        max_seqlen_override: int | None = None,
-        cached: bool = True,
-    ) -> dict[str, torch.Tensor]:
+    ) -> PackedVitMetadata:
         """Precompute packed-batch ViT metadata for `forward_packed`.
 
         Args:
             grids: `[n_vit_h, n_vit_w]` per image, in packing order.
             device: Device for RoPE tables and the default for `cu_seqlens`.
-            max_seqlen_override: Worst-case value baked in at CUDA graph capture
-                (the attention wrapper reads `max_seqlen` on the host, so the
-                capture-time value becomes a graph constant).
-            cached: Use the shared `lru_cache` for RoPE tables. Capture-time
-                dummy grids pass `False` to avoid evicting real entries.
 
         """
-        cos_sin = get_vision_cos_sin if cached else _compute_vision_cos_sin
         cos_list: list[torch.Tensor] = []
         sin_list: list[torch.Tensor] = []
         cu_seqlens = [0]
         max_seqlen = 0
         for n_h, n_w in grids:
-            cos, sin = cos_sin(n_h, n_w, self.rope_dim, self.rope_theta)
+            cos, sin = get_vision_cos_sin(n_h, n_w, self.rope_dim, self.rope_theta)
             cos_list.append(cos)
             sin_list.append(sin)
             num_patches = n_h * n_w
@@ -293,8 +298,6 @@ class DeepseekV4ViT(nn.Module):
         else:
             cos = torch.zeros((0, 1, self.rope_dim), dtype=torch.float32, device=device)
             sin = torch.zeros((0, 1, self.rope_dim), dtype=torch.float32, device=device)
-        if max_seqlen_override is not None:
-            max_seqlen = max_seqlen_override
 
         vision_attn = self.blocks[0].attn
         cu_seqlens_tensor = MMEncoderAttention.maybe_recompute_cu_seqlens(
@@ -304,23 +307,23 @@ class DeepseekV4ViT(nn.Module):
             vision_attn.tp_size,
             device,
         )
-        return {
-            "vit_cos": cos,
-            "vit_sin": sin,
-            "cu_seqlens": cu_seqlens_tensor,
+        return PackedVitMetadata(
+            vit_cos=cos,
+            vit_sin=sin,
+            cu_seqlens=cu_seqlens_tensor,
             # Read on the host by the attention wrapper; keep on CPU.
-            "max_seqlen": torch.tensor(max_seqlen, dtype=torch.int32, device="cpu"),
-        }
+            max_seqlen=torch.tensor(max_seqlen, dtype=torch.int32, device="cpu"),
+        )
 
 
 def build_packed_merge_metadata(
-    grids: list[list[int]] | list[tuple[int, int]],
+    grids: Sequence[Sequence[int]],
     downsample_ratio: int,
     *,
     device: torch.device,
     dtype: torch.dtype,
-) -> dict[str, torch.Tensor]:
-    """Gather indices/mask for `DeepseekV4Aligner.forward_packed`.
+) -> PackedMergeMetadata:
+    """Gather indices and mask for `DeepseekV4Aligner.forward_packed`.
 
     For each aligner output row, the `r x r` source patch rows in the
     packed ViT output; positions past the image edge (the eager path pads
@@ -352,7 +355,7 @@ def build_packed_merge_metadata(
     else:
         merge_idx = torch.zeros((0, r * r), dtype=torch.int64, device=device)
         merge_mask = torch.zeros((0, r * r, 1), dtype=dtype, device=device)
-    return {"merge_idx": merge_idx, "merge_mask": merge_mask}
+    return PackedMergeMetadata(merge_idx=merge_idx, merge_mask=merge_mask)
 
 
 class DeepseekV4Aligner(nn.Module):
@@ -394,7 +397,7 @@ class DeepseekV4Aligner(nn.Module):
         merge_idx: torch.Tensor,
         merge_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Packed multi-image path for encoder CUDA graphs.
+        """Packed multi-image spatial merge and MLP projection.
 
         `merge_idx`/`merge_mask` come from `build_packed_merge_metadata`;
         gather+mask reproduces the eager `F.pad` + `F.unfold` merge
@@ -430,7 +433,7 @@ def encode_images(
     """
     sizes = [h * w for h, w in vit_grid]
     attn_backend = vision_model.blocks[0].attn.attn.attn_backend
-    if len(vit_grid) == 1 or attn_backend != AttentionBackendEnum.FLASH_ATTN:
+    if len(vit_grid) <= 1 or attn_backend is not AttentionBackendEnum.FLASH_ATTN:
         return [
             aligner(vision_model(item, h, w), h, w)
             for item, (h, w) in zip(patches.split(sizes), vit_grid, strict=True)
@@ -445,13 +448,13 @@ def encode_images(
     )
     hidden_states = vision_model.forward_packed(
         patches,
-        vit_metadata["vit_cos"],
-        vit_metadata["vit_sin"],
-        vit_metadata["cu_seqlens"],
-        vit_metadata["max_seqlen"],
+        vit_metadata.vit_cos,
+        vit_metadata.vit_sin,
+        vit_metadata.cu_seqlens,
+        vit_metadata.max_seqlen,
     )
     rows = aligner.forward_packed(
-        hidden_states, merge_metadata["merge_idx"], merge_metadata["merge_mask"]
+        hidden_states, merge_metadata.merge_idx, merge_metadata.merge_mask
     )
     return list(rows.split([-(-h // r) * -(-w // r) for h, w in vit_grid]))
 

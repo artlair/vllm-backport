@@ -3,6 +3,7 @@
 
 import json
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from typing import TYPE_CHECKING
 
 from vllm.entrypoints.chat_utils import make_tool_call_id
@@ -101,14 +102,16 @@ class _RequiredToolCallSpan:
         return self.name is not None and self.args_start is not None
 
 
-# Parse states for one element object of the required-tool-call array.
-_EXPECT_KEY = 0
-_EXPECT_COLON = 1
-_EXPECT_VALUE = 2
-_IN_STRING_VALUE = 3
-_IN_CONTAINER_VALUE = 4
-_IN_SCALAR_VALUE = 5
-_AFTER_VALUE = 6
+class _ScanExpect(Enum):
+    """Parse states for one element object of the required-tool-call array."""
+
+    EXPECT_KEY = auto()
+    EXPECT_COLON = auto()
+    EXPECT_VALUE = auto()
+    IN_STRING_VALUE = auto()
+    IN_CONTAINER_VALUE = auto()
+    IN_SCALAR_VALUE = auto()
+    AFTER_VALUE = auto()
 
 
 @dataclass(slots=True)
@@ -122,10 +125,31 @@ class RequiredToolCallScanner:
     escaped: bool = False
     string_start: int = 0
     cur: _RequiredToolCallSpan | None = None
-    expect: int = _EXPECT_KEY
+    expect: _ScanExpect = _ScanExpect.EXPECT_KEY
     key: str | None = None
     value_start: int = 0
     done: bool = False
+
+    def _start_value(self, pos: int, value_state: _ScanExpect) -> None:
+        assert self.cur is not None
+        self.value_start = pos
+        if self.key == "parameters":
+            self.cur.args_start = pos
+        self.expect = value_state
+
+    def _end_value(self, pos: int) -> None:
+        assert self.cur is not None
+        if self.key == "parameters":
+            self.cur.args_end = pos
+        elif self.key == "name" and self.expect is _ScanExpect.IN_STRING_VALUE:
+            try:
+                self.cur.name = json.loads(self.text[self.value_start : pos])
+                self.cur.name_end = pos
+            except json.JSONDecodeError:
+                # Not a valid JSON string: the call can never become ready,
+                # which matches the non-streaming path rejecting the array.
+                self.cur.name = None
+        self.expect = _ScanExpect.AFTER_VALUE
 
     def scan(self, delta_text: str) -> list[_RequiredToolCallSpan]:
         """Append and scan new text, retaining lexical state across deltas."""
@@ -134,27 +158,6 @@ class RequiredToolCallScanner:
         text = self.text
         if self.done:
             return self.spans
-
-        def end_value(pos: int) -> None:
-            assert self.cur is not None
-            if self.key == "parameters":
-                self.cur.args_end = pos
-            elif self.key == "name" and self.expect == _IN_STRING_VALUE:
-                try:
-                    self.cur.name = json.loads(text[self.value_start : pos])
-                    self.cur.name_end = pos
-                except json.JSONDecodeError:
-                    # Not a valid JSON string: the call can never become ready,
-                    # which matches the non-streaming path rejecting the array.
-                    self.cur.name = None
-            self.expect = _AFTER_VALUE
-
-        def start_value(pos: int, value_state: int) -> None:
-            assert self.cur is not None
-            self.value_start = pos
-            if self.key == "parameters":
-                self.cur.args_start = pos
-            self.expect = value_state
 
         for i in range(start, len(text)):
             ch = text[i]
@@ -166,11 +169,11 @@ class RequiredToolCallScanner:
                 elif ch == '"':
                     self.in_string = False
                     if self.depth == 2 and self.cur is not None:
-                        if self.expect == _EXPECT_KEY:
+                        if self.expect is _ScanExpect.EXPECT_KEY:
                             self.key = text[self.string_start + 1 : i]
-                            self.expect = _EXPECT_COLON
-                        elif self.expect == _IN_STRING_VALUE:
-                            end_value(i + 1)
+                            self.expect = _ScanExpect.EXPECT_COLON
+                        elif self.expect is _ScanExpect.IN_STRING_VALUE:
+                            self._end_value(i + 1)
                 continue
 
             if ch == '"':
@@ -179,9 +182,9 @@ class RequiredToolCallScanner:
                 if (
                     self.depth == 2
                     and self.cur is not None
-                    and self.expect == _EXPECT_VALUE
+                    and self.expect is _ScanExpect.EXPECT_VALUE
                 ):
-                    start_value(i, _IN_STRING_VALUE)
+                    self._start_value(i, _ScanExpect.IN_STRING_VALUE)
                 continue
 
             if ch in "{[":
@@ -195,14 +198,14 @@ class RequiredToolCallScanner:
                         return self.spans
                     self.cur = _RequiredToolCallSpan()
                     self.spans.append(self.cur)
-                    self.expect = _EXPECT_KEY
+                    self.expect = _ScanExpect.EXPECT_KEY
                     self.key = None
                 elif (
                     self.depth == 2
                     and self.cur is not None
-                    and self.expect == _EXPECT_VALUE
+                    and self.expect is _ScanExpect.EXPECT_VALUE
                 ):
-                    start_value(i, _IN_CONTAINER_VALUE)
+                    self._start_value(i, _ScanExpect.IN_CONTAINER_VALUE)
                 self.depth += 1
                 continue
 
@@ -210,16 +213,16 @@ class RequiredToolCallScanner:
                 if (
                     self.depth == 2
                     and self.cur is not None
-                    and self.expect == _IN_SCALAR_VALUE
+                    and self.expect is _ScanExpect.IN_SCALAR_VALUE
                 ):
-                    end_value(i)
+                    self._end_value(i)
                 self.depth -= 1
                 if (
                     self.depth == 2
                     and self.cur is not None
-                    and self.expect == _IN_CONTAINER_VALUE
+                    and self.expect is _ScanExpect.IN_CONTAINER_VALUE
                 ):
-                    end_value(i + 1)
+                    self._end_value(i + 1)
                 elif self.depth == 1:
                     self.cur = None
                 elif self.depth <= 0:
@@ -231,18 +234,18 @@ class RequiredToolCallScanner:
                 continue
 
             if ch == ":":
-                if self.expect == _EXPECT_COLON:
-                    self.expect = _EXPECT_VALUE
+                if self.expect is _ScanExpect.EXPECT_COLON:
+                    self.expect = _ScanExpect.EXPECT_VALUE
             elif ch == ",":
-                if self.expect == _IN_SCALAR_VALUE:
-                    end_value(i)
-                self.expect = _EXPECT_KEY
+                if self.expect is _ScanExpect.IN_SCALAR_VALUE:
+                    self._end_value(i)
+                self.expect = _ScanExpect.EXPECT_KEY
                 self.key = None
             elif ch.isspace():
-                if self.expect == _IN_SCALAR_VALUE:
-                    end_value(i)
-            elif self.expect == _EXPECT_VALUE:
-                start_value(i, _IN_SCALAR_VALUE)
+                if self.expect is _ScanExpect.IN_SCALAR_VALUE:
+                    self._end_value(i)
+            elif self.expect is _ScanExpect.EXPECT_VALUE:
+                self._start_value(i, _ScanExpect.IN_SCALAR_VALUE)
 
         return self.spans
 
@@ -267,10 +270,9 @@ def extract_required_tool_call_streaming(
     tool_calls: list[DeltaToolCall] = []
     started = 0
     for index, span in enumerate(spans):
-        if not span.ready:
+        if span.name is None or span.args_start is None:
             # Elements are generated in order: nothing later can be ready.
             break
-        assert span.args_start is not None
         end = span.args_end if span.args_end is not None else len(current_text)
         if span.ready_at(sent_len):
             # Already announced: send only the new argument text.

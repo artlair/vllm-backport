@@ -111,7 +111,7 @@ def test_vision_spatial_merge_preserves_channel_order_and_padding(dtype, grids):
             .squeeze(0)
             .T
         )
-    actual = vision_spatial_merge(x, metadata["merge_idx"], metadata["merge_mask"])
+    actual = vision_spatial_merge(x, metadata.merge_idx, metadata.merge_mask)
     torch.testing.assert_close(actual, torch.cat(expected), atol=0, rtol=0)
 
 

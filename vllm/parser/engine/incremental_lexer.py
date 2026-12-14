@@ -191,24 +191,16 @@ class IncrementalLexer:
         n = len(buf)
         pos = 0
 
-        def emit(terminal: str, end: int, value: str | None = None) -> None:
-            nonlocal pos
-            tokens.append(
-                LexToken(
-                    terminal,
-                    buf[pos:end] if value is None else value,
-                    sum(counts[pos:end]),
-                )
-            )
-            pos = end
-
         while pos < n:
             if has_only_literals and first_chars:
                 for i in range(pos, n):
                     if buf[i] in first_chars:
                         break
                 else:
-                    emit(content_terminal, n)
+                    tokens.append(
+                        LexToken(content_terminal, buf[pos:n], sum(counts[pos:n]))
+                    )
+                    pos = n
                     break
 
             best_match: tuple[str, str, int] | None = None
@@ -225,24 +217,30 @@ class IncrementalLexer:
             # "<invoke name=" should not be emitted before the next chunk
             # proves whether this is the quoted form '<invoke name="'.
             rest = buf[pos:] if n - pos < max_literal_len else None
-            if rest is not None and rest in prefix_set and not final:
-                if best_match is not None:
-                    longer_match = False
-                    for lit, _ in literals_by_first.get(first, ()):
-                        if len(lit) > best_match[2] and lit.startswith(rest):
-                            longer_match = True
-                            break
-                    if not longer_match:
-                        emit(best_match[0], pos + best_match[2], best_match[1])
-                        continue
-                    break
-                else:
-                    break
+            if (
+                rest is not None
+                and rest in prefix_set
+                and not final
+                and (
+                    best_match is None
+                    or any(
+                        len(lit) > best_match[2] and lit.startswith(rest)
+                        for lit, _ in literals_by_first.get(first, ())
+                    )
+                )
+            ):
+                break
 
             if best_match is not None:
-                emit(best_match[0], pos + best_match[2], best_match[1])
+                name, lit, lit_len = best_match
+                end = pos + lit_len
+                tokens.append(LexToken(name, lit, sum(counts[pos:end])))
             else:
-                emit(content_terminal, self._find_content_boundary(buf, pos))
+                end = self._find_content_boundary(buf, pos)
+                tokens.append(
+                    LexToken(content_terminal, buf[pos:end], sum(counts[pos:end]))
+                )
+            pos = end
 
         self.buffer = buf[pos:]
         del counts[:pos]

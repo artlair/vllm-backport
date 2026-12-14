@@ -5,8 +5,6 @@
 import functools
 from dataclasses import replace
 
-import regex as re
-
 from vllm.parser.deepseek_v4 import (
     DSML_INVOKE_END as _V4_INVOKE_END,
 )
@@ -32,6 +30,7 @@ from vllm.parser.deepseek_v4 import (
     DeepSeekV4Parser,
     _dsml_arg_converter,
     _dsml_arg_value_extender,
+    _DsmlParamDialect,
     deepseek_v4_config,
 )
 from vllm.parser.engine.parser_engine_config import ParserEngineConfig
@@ -82,18 +81,14 @@ _TOLERATED_VARIANTS: dict[str, tuple[str, ...]] = {
 
 # The space after the marker is the only difference between the two families,
 # and it is the part that gets dropped, so parameter patterns accept it
-# optionally rather than pinning one spelling (`_param_patterns` otherwise).
-_PARAM_OPEN = r"<｜DSML｜ ?parameter"
-_PARAM_SHUT = r"</｜DSML｜ ?parameter>"
-_PARAM_HEAD = rf'{_PARAM_OPEN}\s+name="([^"]+)"(?:\s+string="([^"]*)")?\s*>'
-_PARAM_RE = re.compile(
-    rf"{_PARAM_HEAD}(.*?)(?:{_PARAM_SHUT}|(?={_PARAM_OPEN}\s+name=))", re.DOTALL
+# optionally rather than pinning one spelling. Streaming helpers look for the
+# shared marker prefix to spot the next tag.
+_V41_PARAM_DIALECT = _DsmlParamDialect.from_patterns(
+    r"<｜DSML｜ ?parameter",
+    r"</｜DSML｜ ?parameter>",
+    param_start="<｜DSML｜",
+    param_close="</｜DSML｜",
 )
-_PARTIAL_PARAM_RE = re.compile(rf"{_PARAM_HEAD}(.*)\Z", re.DOTALL)
-# What the streaming helpers look for to spot the next tag: the prefix both
-# spellings of the parameter tags share.
-_PARAM_TAG_OPEN = "<｜DSML｜"
-_PARAM_TAG_SHUT = "</｜DSML｜"
 
 
 @functools.cache
@@ -117,17 +112,10 @@ def deepseek_v41_config(thinking: bool = False) -> ParserEngineConfig:
             for key, value in config.token_id_terminals.items()
         },
         arg_converter=functools.partial(
-            _dsml_arg_converter,
-            param_re=_PARAM_RE,
-            partial_param_re=_PARTIAL_PARAM_RE,
-            param_start=_PARAM_TAG_OPEN,
+            _dsml_arg_converter, dialect=_V41_PARAM_DIALECT
         ),
         arg_value_extender=functools.partial(
-            _dsml_arg_value_extender,
-            param_re=_PARAM_RE,
-            partial_param_re=_PARTIAL_PARAM_RE,
-            param_start=_PARAM_TAG_OPEN,
-            param_close=_PARAM_TAG_SHUT,
+            _dsml_arg_value_extender, dialect=_V41_PARAM_DIALECT
         ),
     )
 

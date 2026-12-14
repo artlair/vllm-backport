@@ -276,19 +276,19 @@ def parse_tool_call_arguments(arguments: Any) -> Dict[str, Any]:
     escapes the keys and strings of the result before rendering, with this same
     function.
     """
+    if isinstance(arguments, dict):
+        return arguments
     parsed = arguments
-    if not isinstance(parsed, dict):
-        for _ in range(2):
-            if isinstance(parsed, str):
-                try:
-                    parsed = json.loads(parsed)
-                except Exception:
-                    break
-            else:
-                break
-        if not isinstance(parsed, dict):
-            parsed = {"arguments": arguments}
-    return parsed
+    for _ in range(2):
+        if not isinstance(parsed, str):
+            break
+        try:
+            parsed = json.loads(parsed)
+        except json.JSONDecodeError:
+            break
+    if isinstance(parsed, dict):
+        return parsed
+    return {"arguments": arguments}
 
 
 def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
@@ -493,9 +493,6 @@ def render_message(
 
         if thinking_mode == "thinking" and not prev_has_task:
             if not drop_thinking or index > last_user_idx:
-                thinking_part = (
-                    thinking_template.format(reasoning_content=rc) + thinking_end_token
-                )
                 if (
                     is_last
                     and continue_final_message
@@ -504,6 +501,11 @@ def render_message(
                     and not tc_content
                 ):
                     thinking_part = rc
+                else:
+                    thinking_part = (
+                        thinking_template.format(reasoning_content=rc)
+                        + thinking_end_token
+                    )
             else:
                 thinking_part = ""
 
