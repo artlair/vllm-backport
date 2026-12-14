@@ -6799,3 +6799,70 @@ def test_update_draft_token_ids_in_output_strips_padding(monkeypatch):
         -1,
     ]
     assert scheduler_output.num_invalid_spec_tokens == {request.request_id: 2}
+
+
+@pytest.mark.parametrize("computed", [400, 600])
+def test_no_mm_input_chunking_from_cached_prefix(computed):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+    )
+    (req,) = create_requests(
+        num_requests=1,
+        num_tokens=1200,
+        mm_positions=[[PlaceholderRange(offset=400, length=800)]],
+    )
+    # A cached prefix may end exactly at the image or partway through it.
+    assert scheduler._try_schedule_encoder_inputs(req, computed, 500, 1024)[1] == 0
+    rest = 1200 - computed
+    assert scheduler._try_schedule_encoder_inputs(req, computed, rest, 1024)[1] == rest
+
+
+def test_pp_can_evict_consumed_image_before_previous_output_arrives():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        max_model_len=2048,
+        async_scheduling=True,
+    )
+    first, second = create_requests(
+        num_requests=2,
+        num_tokens=600,
+        max_tokens=1,
+        mm_positions=[[PlaceholderRange(offset=0, length=576)] for _ in range(2)],
+    )
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+    prefill = scheduler.schedule()
+    assert prefill.scheduled_encoder_inputs == {first.request_id: [0]}
+    assert not prefill.free_encoder_mm_hashes
+    following = scheduler.schedule()
+    assert following.scheduled_encoder_inputs == {second.request_id: [0]}
+    assert following.free_encoder_mm_hashes == [first.mm_features[0].identifier]
+
+
+def test_waiting_encoder_hit_released_if_lookahead_blocks_admission():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        max_model_len=2048,
+    )
+    scheduler.num_prefill_lookahead = 3
+    cache = scheduler.encoder_cache_manager
+    (req,) = create_requests(
+        num_requests=1,
+        num_tokens=578,
+        mm_positions=[[PlaceholderRange(offset=0, length=576)]],
+    )
+    cache.allocate(req, 0)
+    cache.free(req)
+    (filler,) = create_requests(1, 1199, req_ids=["filler"])
+    scheduler.add_request(filler)
+    assert scheduler.schedule().total_num_scheduled_tokens == 600
+    req.num_computed_tokens = 575
+    scheduler.add_request(req)
+    assert scheduler.schedule().num_scheduled_tokens == {"filler": 599}
+    assert not cache.get_cached_input_ids(req)
+    assert req.mm_features[0].identifier in cache.freeable

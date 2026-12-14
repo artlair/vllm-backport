@@ -1168,7 +1168,10 @@ class Scheduler(SchedulerInterface):
                     )
 
                     if num_new_tokens == 0:
-                        # The request cannot be scheduled.
+                        # Earlier items can have pinned cache hits before a
+                        # later item or drafter lookahead blocked this step.
+                        if request.has_encoder_inputs and not self.is_encoder_decoder:
+                            self.encoder_cache_manager.free(request)
                         break
 
                 # During async KV load, no forward pass is run yet.
@@ -1220,9 +1223,8 @@ class Scheduler(SchedulerInterface):
                 if new_blocks is None:
                     # The request cannot be scheduled.
 
-                    # NOTE: we need to untouch the request from the encode cache
-                    # manager
-                    if request.has_encoder_inputs:
+                    # Encoder-decoder inputs are allocated only after admission.
+                    if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     break
 
@@ -1608,6 +1610,14 @@ class Scheduler(SchedulerInterface):
             # Drop from the in-flight-prefill set once it's no longer prefilling.
             if not request.is_prefill_chunk:
                 self._inflight_prefills.discard(request)
+            # Worker steps are ordered. The entry stays resident until a
+            # later step evicts it. Keep connector notifications at completion.
+            if (
+                request.has_encoder_inputs
+                and self.ec_connector is None
+                and not self.is_encoder_decoder
+            ):
+                self._free_encoder_inputs(request)
 
         # Snapshot block IDs for routed experts before forward starts.
         # A concurrent schedule() may preempt requests and free blocks
@@ -1826,15 +1836,11 @@ class Scheduler(SchedulerInterface):
             # If no encoder input chunking is allowed, we do not want to
             # partially schedule a multimodal item. If the scheduled range would
             # only cover part of the mm input, roll back to before the mm item.
-            if (
-                self.scheduler_config.disable_chunked_mm_input
-                and num_computed_tokens < start_pos
-                and (num_computed_tokens + num_new_tokens)
-                < (start_pos + num_encoder_tokens)
-            ):
-                # Account for EAGLE shift when rolling back to avoid
-                # encoder cache miss. This ensures the scheduled range
-                # stops before start_pos even with the shift.
+            if self.scheduler_config.disable_chunked_mm_input and (
+                num_computed_tokens + num_new_tokens
+            ) < (start_pos + num_encoder_tokens):
+                # A prefix hit can end on or inside the item. Wait for the
+                # entire remainder, including the drafter's read-ahead.
                 num_new_tokens = max(
                     0, start_pos - (num_computed_tokens + shift_computed_tokens)
                 )
@@ -2078,7 +2084,7 @@ class Scheduler(SchedulerInterface):
                         detailed=self.spec_decode_metrics_level == "detailed",
                     )
 
-            # Free encoder inputs only after the step has actually executed.
+            # Release inputs held for pending output tokens or connector work.
             if request.has_encoder_inputs:
                 self._free_encoder_inputs(request)
 
