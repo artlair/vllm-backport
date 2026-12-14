@@ -6,6 +6,9 @@ import torch
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
+_POINTWISE_BLOCK = 1024
+_ROTARY_BLOCK = 512
+
 
 @triton.jit
 def _square_kernel(X, Squared, n_elements, BLOCK: tl.constexpr):
@@ -49,8 +52,8 @@ def vision_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.
         return (weight * x).to(dtype)
 
     squared = torch.empty_like(x, dtype=torch.float32)
-    grid = (triton.cdiv(x.numel(), 1024),)
-    _square_kernel[grid](x, squared, x.numel(), BLOCK=1024)
+    grid = (triton.cdiv(x.numel(), _POINTWISE_BLOCK),)
+    _square_kernel[grid](x, squared, x.numel(), BLOCK=_POINTWISE_BLOCK)
     # Preserve the reference reduction order: even small rounding differences
     # can accumulate across the vision tower's BF16 residual blocks.
     variance = squared.mean(-1, keepdim=True)
@@ -63,7 +66,7 @@ def vision_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.
         x.numel(),
         x.shape[-1],
         eps,
-        BLOCK=1024,
+        BLOCK=_POINTWISE_BLOCK,
         enable_fp_fusion=False,
     )
     return out
@@ -116,14 +119,21 @@ def vision_qk_rotary(
     head_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     n = qkv.shape[0]
-    if not (current_platform.is_cuda() and qkv.is_cuda):
+    if not (
+        current_platform.is_cuda()
+        and qkv.is_cuda
+        and qkv.stride(-1) == 1
+        and cos.is_contiguous()
+        and sin.is_contiguous()
+        and n
+    ):
         q, k, _ = (t.view(n, num_heads, head_dim) for t in qkv.chunk(3, -1))
         return apply_rotary(q, cos, sin), apply_rotary(k, cos, sin)
 
     q, k = torch.empty(
         (2, n, num_heads, head_dim), dtype=qkv.dtype, device=qkv.device
     ).unbind()
-    _qk_rotary_kernel[(triton.cdiv(n * num_heads * head_dim // 2, 512),)](
+    _qk_rotary_kernel[(triton.cdiv(n * num_heads * head_dim // 2, _ROTARY_BLOCK),)](
         qkv,
         cos,
         sin,
@@ -133,7 +143,7 @@ def vision_qk_rotary(
         num_heads,
         head_dim,
         qkv.stride(0),
-        BLOCK=512,
+        BLOCK=_ROTARY_BLOCK,
         enable_fp_fusion=False,
     )
     return q, k
@@ -165,13 +175,20 @@ def vision_spatial_merge(
     x: torch.Tensor, indices: torch.Tensor, mask: torch.Tensor
 ) -> torch.Tensor:
     rows, r2 = indices.shape
-    if not (current_platform.is_cuda() and x.is_cuda and x.is_contiguous()):
+    if not (
+        current_platform.is_cuda()
+        and x.is_cuda
+        and x.is_contiguous()
+        and indices.is_contiguous()
+        and mask.is_contiguous()
+        and rows
+    ):
         gathered = (x[indices] * mask).view(rows, r2, -1)
         return gathered.permute(0, 2, 1).reshape(rows, -1)
 
     dim = x.shape[-1]
     out = torch.empty((rows, dim * r2), device=x.device, dtype=x.dtype)
-    _spatial_merge_kernel[(triton.cdiv(out.numel(), 1024),)](
+    _spatial_merge_kernel[(triton.cdiv(out.numel(), _POINTWISE_BLOCK),)](
         x,
         indices,
         mask,
@@ -179,6 +196,6 @@ def vision_spatial_merge(
         rows,
         dim,
         r2,
-        BLOCK=1024,
+        BLOCK=_POINTWISE_BLOCK,
     )
     return out

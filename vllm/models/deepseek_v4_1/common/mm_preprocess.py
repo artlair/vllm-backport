@@ -167,7 +167,11 @@ def load_image(
         image = image.resize((best_width, best_height))
     else:
         image = ImageOps.pad(image, (best_width, best_height), color=(127, 127, 127))
-    assert do_rescale == do_normalize
+    if do_rescale != do_normalize:
+        raise ValueError(
+            "DeepSeek V4.1 image preprocessing requires do_rescale and "
+            "do_normalize to match"
+        )
     pixels = np.asarray(image, dtype=np.uint8)
     patches_np = np.ascontiguousarray(
         pixels.reshape(n_vit_h, p, n_vit_w, p, 3)
