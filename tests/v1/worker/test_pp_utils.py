@@ -1188,3 +1188,66 @@ def test_pp_flush_before_idle_and_resume(monkeypatch, depth, rank, pause):
     for size in batches[-remaining:]:
         assert handler.get_prev_sampled_outputs()["sampled_tokens"].shape == (size, 5)
     assert len(calls) == 3 * len(batches)
+
+
+def _nccl_relay_rank(rank: int, depth: int, port: int):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=depth,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            handler = make_handler(
+                patch,
+                is_last_rank=rank == depth - 1,
+                num_speculative_steps=4,
+                world_size=depth,
+                rank=rank,
+            )
+            handler.broadcast_group = dist.group.WORLD
+            counts = torch.ones(3, device="cuda", dtype=torch.int32)
+            batch = make_input_batch(3)
+            received = []
+            for step in range(3 * depth):
+                prev = handler.get_prev_sampled_outputs()
+                if handler.is_last_rank:
+                    tokens = torch.full((3, 5), step, device="cuda", dtype=torch.int64)
+                    handler.broadcast(tokens, counts, counts, batch)
+                    handler.broadcast_drafts(tokens[:, :4], batch)
+                else:
+                    if step >= depth:
+                        received.append(prev)
+                    handler.receive(batch)
+
+            # No further forward pass can be relied on to unblock the root.
+            handler.flush_receives()
+            torch.cuda.synchronize()
+            dist.barrier()
+            if not handler.is_last_rank:
+                for _ in range(depth):
+                    received.append(handler.get_prev_sampled_outputs())
+                for step, output in enumerate(received):
+                    assert (output["sampled_tokens"] == step).all()
+                    assert (output["broadcast_drafts"] == step).all()
+                    assert (output["num_sampled"][:3] == 1).all()
+    finally:
+        dist.destroy_process_group()
+
+
+@requires_cuda
+@pytest.mark.distributed(num_gpus=2)
+def test_deferred_receive_drains_before_nccl_idle():
+    """Wrap the PP queue, go idle and verify the last in-flight drafts."""
+    from vllm.utils.network_utils import get_open_port
+
+    if torch.cuda.device_count() < 2:
+        pytest.skip("Requires two GPUs")
+    torch.multiprocessing.spawn(_nccl_relay_rank, args=(2, get_open_port()), nprocs=2)

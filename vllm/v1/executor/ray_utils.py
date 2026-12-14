@@ -517,9 +517,8 @@ def _wait_until_pg_ready(current_placement_group: "PlacementGroup"):
 def init_ray(*args, **kwargs) -> None:
     """Call `ray.init()` and keep the caller's Python SIGTERM handler.
 
-    `ray.init()` replaces it with `sys.exit()` and Ray's C++ failure handler,
-    which aborts the process 3 s after SIGTERM, so the caller's graceful
-    shutdown would not get to kill its Ray actors.
+    Ray can replace the handler during initialization, preventing the
+    engine from shutting down its actors gracefully.
     """
     sigterm_handler = (
         signal.getsignal(signal.SIGTERM)
