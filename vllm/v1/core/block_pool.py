@@ -54,30 +54,39 @@ class BlockHashToBlockMap:
 
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
+        cached_id = self._cache.get(key)
+        if cached_id is None:
+            return False
+        if cached_id == block_id:
+            return True
+        if not self._dup_ids:
+            return False
         dup_ids = self._dup_ids.get(key)
-        if dup_ids is not None:
-            return block_id in dup_ids
-        return self._cache.get(key) == block_id
+        return dup_ids is not None and block_id in dup_ids
 
     def insert(self, key: BlockHashWithGroupId, block: KVCacheBlock) -> None:
-        """Inserts the KVCacheBlock to the cache"""
+        """Inserts the KVCacheBlock to the cache."""
         block_id = self._cache.setdefault(key, block.block_id)
         if block_id != block.block_id:
             self._dup_ids.setdefault(key, {block_id: None})[block.block_id] = None
 
     def pop(self, key: BlockHashWithGroupId, block_id: int) -> KVCacheBlock | None:
         """Pops block_id from the blocks cached under key, if it is there."""
-        dup_ids = self._dup_ids.get(key)
-        if dup_ids is None:
-            if self._cache.get(key) != block_id:
+        if self._dup_ids and (dup_ids := self._dup_ids.get(key)) is not None:
+            if block_id not in dup_ids:
                 return None
-            del self._cache[key]
-        else:
-            if dup_ids.pop(block_id, False) is False:
-                return None
+            del dup_ids[block_id]
             self._cache[key] = next(iter(dup_ids))
             if len(dup_ids) == 1:
                 del self._dup_ids[key]
+            return self._blocks[block_id]
+
+        cached_id = self._cache.pop(key, None)
+        if cached_id is None:
+            return None
+        if cached_id != block_id:
+            self._cache[key] = cached_id
+            return None
         return self._blocks[block_id]
 
     def __len__(self) -> int:
@@ -532,20 +541,29 @@ class BlockPool:
         block: KVCacheBlock,
     ) -> list[BlockHashWithGroupId]:
         # A block only has secondary hashes alongside a primary one.
-        if block.block_hash is None:
+        primary_hash = block.block_hash
+        if primary_hash is None:
             return []
 
-        block_hashes = [block.block_hash]
-        block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
+        block_id = block.block_id
+        secondary_hashes = (
+            self.cached_block_hashes_by_block.pop(block_id, None)
+            if self.cached_block_hashes_by_block
+            else None
+        )
+        block.reset_hash()
+
+        if secondary_hashes is None:
+            if self.cached_block_hash_to_block.pop(primary_hash, block_id) is not None:
+                return [primary_hash]
+            return []
 
         removed_hashes: list[BlockHashWithGroupId] = []
-        for block_hash in block_hashes:
-            if (
-                self.cached_block_hash_to_block.pop(block_hash, block.block_id)
-                is not None
-            ):
+        if self.cached_block_hash_to_block.pop(primary_hash, block_id) is not None:
+            removed_hashes.append(primary_hash)
+        for block_hash in secondary_hashes:
+            if self.cached_block_hash_to_block.pop(block_hash, block_id) is not None:
                 removed_hashes.append(block_hash)
-        block.reset_hash()
         return removed_hashes
 
     def _emit_block_removed_events(
@@ -619,26 +637,24 @@ class BlockPool:
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
 
-        if self.enable_caching:
-            if self.metrics_collector:
-                for block in ret:
+        if self.metrics_collector:
+            for block in ret:
+                if self.enable_caching:
                     self._maybe_evict_cached_block(block)
-                    assert block.ref_cnt == 0
-                    block.ref_cnt = 1
-                    self.metrics_collector.on_block_allocated(block)
-            else:
-                for block in ret:
-                    # Most blocks were never cached, so skip the call when possible.
-                    if block.block_hash is not None:
-                        self._maybe_evict_cached_block(block)
-                    assert block.ref_cnt == 0
-                    block.ref_cnt = 1
+                assert block.ref_cnt == 0
+                block.ref_cnt = 1
+                self.metrics_collector.on_block_allocated(block)
+        elif self.enable_caching:
+            for block in ret:
+                # Most blocks were never cached, so skip the call when possible.
+                if block.block_hash is not None:
+                    self._maybe_evict_cached_block(block)
+                assert block.ref_cnt == 0
+                block.ref_cnt = 1
         else:
             for block in ret:
                 assert block.ref_cnt == 0
                 block.ref_cnt = 1
-                if self.metrics_collector:
-                    self.metrics_collector.on_block_allocated(block)
         return ret
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:

@@ -2088,6 +2088,10 @@ def test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group():
     manager.block_pool.evict_blocks({full_attention_blocks[3].block_id})
     assert manager.estimate_cached_tokens(request) == 3 * block_size
 
+    # Once any participating group has no cached blocks, the estimate drops to 0.
+    manager.block_pool.evict_blocks({blk.block_id for blk in full_attention_blocks[:3]})
+    assert manager.estimate_cached_tokens(request) == 0
+
 
 def test_reset_prefix_cache():
     block_size = 16
@@ -3870,6 +3874,70 @@ def test_block_lookup_cache_multi_blocks_per_key():
     assert cache.pop(key1, 11) is block11
     assert cache.get_one_block(key1) is None
     assert cache.pop(key1, 12) is None
+
+
+def test_block_lookup_cache_duplicate_key_order_and_contain():
+    blocks = [KVCacheBlock(i) for i in range(4)]
+    cache = BlockHashToBlockMap(blocks)
+    key = BlockHashWithGroupId(b"dup-key")
+    other_key = BlockHashWithGroupId(b"other-key")
+    block0, block1, block2, block3 = blocks
+
+    cache.insert(key, block0)
+    assert cache.contain(key, 0)
+    assert not cache.contain(key, 1)
+    assert not cache.contain(other_key, 0)
+
+    # Re-inserting the sole block is a no-op.
+    cache.insert(key, block0)
+    assert cache.get_one_block(key) is block0
+    assert len(cache) == 1
+
+    cache.insert(key, block1)
+    cache.insert(key, block2)
+    # Re-inserting existing primary or secondary blocks keeps insertion order.
+    cache.insert(key, block0)
+    cache.insert(key, block1)
+    assert len(cache) == 1
+    assert cache.get_one_block(key) is block0
+    assert cache.contain(key, 0)
+    assert cache.contain(key, 1)
+    assert cache.contain(key, 2)
+    assert not cache.contain(key, 3)
+
+    # Popping an absent block_id on a duplicate key leaves all entries intact.
+    assert cache.pop(key, 3) is None
+    assert cache.get_one_block(key) is block0
+
+    # Popping a non-head duplicate keeps the head and remaining duplicates.
+    assert cache.pop(key, 1) is block1
+    assert not cache.contain(key, 1)
+    assert cache.contain(key, 0)
+    assert cache.contain(key, 2)
+    assert cache.get_one_block(key) is block0
+
+    # Popping the head promotes the next remaining block in insertion order.
+    assert cache.pop(key, 0) is block0
+    assert not cache.contain(key, 0)
+    assert cache.contain(key, 2)
+    assert cache.get_one_block(key) is block2
+
+    assert cache.pop(key, 2) is block2
+    assert not cache.contain(key, 2)
+    assert cache.get_one_block(key) is None
+    assert len(cache) == 0
+
+    # Clearing removes both single and duplicate entries while keeping _cache untracked.
+    cache.insert(key, block0)
+    cache.insert(key, block1)
+    cache.insert(other_key, block3)
+    cache.clear()
+    assert len(cache) == 0
+    assert cache.get_one_block(key) is None
+    assert cache.get_one_block(other_key) is None
+    assert not cache.contain(key, 0)
+    assert not cache.contain(key, 1)
+    assert not gc.is_tracked(cache._cache)
 
 
 def test_can_fit_full_sequence_swa_cap_admits_long_prompt():
