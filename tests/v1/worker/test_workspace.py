@@ -8,6 +8,7 @@ import torch
 
 import vllm.v1.worker.workspace as workspace
 from vllm.config import VllmConfig
+from vllm.utils.torch_utils import current_stream
 from vllm.v1.worker.gpu_worker import _num_workspace_lanes
 
 
@@ -140,6 +141,11 @@ def test_retained_gather_survives_only_disjoint_scratch() -> None:
     manager.get_simultaneous(((512,), torch.uint8))[0].zero_()
     reused, intact = manager.get_retained(key, shape, torch.bfloat16)
     assert intact and torch.all(reused == 42)
+    # Same byte size with a different shape or dtype must miss.
+    assert not manager.get_retained(key, (1, 130), torch.bfloat16)[1]
+    assert not manager.get_retained(key, (1, 130), torch.float16)[1]
+    view, intact = manager.get_retained(key, shape, torch.bfloat16)
+    assert not intact
     manager.get_simultaneous(((513,), torch.uint8))
     assert not manager.get_retained(key, shape, torch.bfloat16)[1]
     assert not manager.get_retained(key, (2, 66), torch.bfloat16)[1]
@@ -152,7 +158,7 @@ def test_retained_gather_excludes_captured_scratch() -> None:
     manager.get_simultaneous(((1024,), torch.uint8))
     manager.lock()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, stream=current_stream()):
         manager.get_simultaneous(((512,), torch.uint8))[0].zero_()
     for size, safe in [(512, True), (513, False)]:
         view, intact = manager.get_retained("source", (size,), torch.uint8)

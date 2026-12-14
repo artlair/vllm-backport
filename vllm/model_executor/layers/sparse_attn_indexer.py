@@ -48,6 +48,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerPrefillChunkMetadata,
     indexer_decode_shard_rows,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
@@ -56,7 +57,7 @@ from vllm.v1.attention.ops.mqa_logits_triton import (
     fp8_paged_mqa_logits_triton,
 )
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
-from vllm.v1.worker.workspace import current_workspace_manager
+from vllm.v1.worker.workspace import WORKSPACE_VIEW_ALIGNMENT, current_workspace_manager
 
 logger = init_logger(__name__)
 
@@ -400,6 +401,42 @@ def _apply_prefill_candidates(
         )
 
 
+def _profile_logits_bytes(max_model_len: int) -> int:
+    """Peak logits buffer bytes to reserve during memory profiling."""
+    logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+    cfg = get_current_vllm_config_or_none()
+    if cfg is not None and not is_deep_gemm_supported():
+        scheduler = cfg.scheduler_config
+        # Eager mixed steps can pad every decode request up to next_n rows.
+        rows = min(scheduler.max_num_seqs, scheduler.max_num_batched_tokens) * (
+            1 + cfg.num_speculative_tokens
+        )
+        logits_bytes = max(logits_bytes, rows * max_model_len * torch.float32.itemsize)
+    return logits_bytes
+
+
+def _reusable_prefill_logits_elems(
+    chunks: list[DeepseekV32IndexerPrefillChunkMetadata],
+    row_step: int,
+    total_seq_lens: int,
+    max_keys: int,
+    head_dim: int,
+    fp8_itemsize: int,
+) -> int:
+    """Return FP32 logits slab size if it fits inside unused FP8 gather space."""
+    peak = max(
+        min(row_step, chunk.token_end - chunk.token_start)
+        * chunk.max_local_total_seq_lens
+        for chunk in chunks
+    )
+    budget = round_up(
+        total_seq_lens * head_dim * fp8_itemsize, WORKSPACE_VIEW_ALIGNMENT
+    )
+    used = round_up(max_keys * head_dim * fp8_itemsize, WORKSPACE_VIEW_ALIGNMENT)
+    needed = round_up(peak * torch.float32.itemsize, WORKSPACE_VIEW_ALIGNMENT)
+    return peak if needed <= budget - used else 0
+
+
 @eager_break_during_capture
 def sparse_attn_indexer(
     hidden_states: torch.Tensor,
@@ -454,17 +491,11 @@ def sparse_attn_indexer(
             ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
         )
 
-        # Eager mixed steps may also allocate a full FP32 decode slab.
-        logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
-        cfg = get_current_vllm_config_or_none()
-        if cfg is not None and not is_deep_gemm_supported():
-            scheduler = cfg.scheduler_config
-            rows = min(scheduler.max_num_seqs, scheduler.max_num_batched_tokens)
-            rows *= 1 + cfg.num_speculative_tokens
-            logits_bytes = max(
-                logits_bytes, rows * max_model_len * torch.float32.itemsize
-            )
-        _ = torch.empty(logits_bytes, dtype=torch.uint8, device=hidden_states.device)
+        _ = torch.empty(
+            _profile_logits_bytes(max_model_len),
+            dtype=torch.uint8,
+            device=hidden_states.device,
+        )
 
         return sparse_attn_indexer_fake(
             hidden_states,
@@ -578,14 +609,14 @@ def sparse_attn_indexer(
             # Fit the reusable FP32 slab inside the unused part of the
             # profiled FP8 values allocation. Keep the allocator fallback
             # when a large gather needs that space itself.
-            peak = max(
-                min(row_step, chunk.token_end - chunk.token_start)
-                * chunk.max_local_total_seq_lens
-                for chunk in chunks
+            logits_size = _reusable_prefill_logits_elems(
+                chunks,
+                row_step,
+                total_seq_lens,
+                max_keys,
+                head_dim,
+                fp8_dtype.itemsize,
             )
-            spare = total_seq_lens * head_dim - round_up(max_keys * head_dim, 256)
-            if round_up(peak * torch.float32.itemsize, 256) <= spare:
-                logits_size = peak
         k_quant_full, k_scale_full, logits_buffer = (
             current_workspace_manager().get_simultaneous(
                 values_spec, scales_spec, ((logits_size,), torch.float32)

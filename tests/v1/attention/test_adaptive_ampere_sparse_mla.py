@@ -34,6 +34,7 @@ from vllm.models.deepseek_v4_1.amd.rocm import (
     DeepseekV4ROCMAiterSparseSWAMetadataBuilder,
     DeepseekV41ROCMAiterMLAAttention,
     DeepseekV41ROCMAiterSparseSWABackend,
+    _combine_topk_swa_indices_torch,
     combine_topk_swa_indices,
     compute_global_topk_ragged_indices_and_indptr,
 )
@@ -1028,6 +1029,22 @@ def test_mixed_prefill_indices_match_cached_window(ratio):
     assert lens.tolist() == lengths
     torch.testing.assert_close(indices, expected)
 
+    torch_indices, torch_lens = _combine_topk_swa_indices_torch(
+        torch.full_like(indices, -1),
+        torch.empty_like(lens),
+        topk,
+        starts[1:],
+        seq[1:],
+        gather[1:],
+        3,
+        ratio,
+        4 if ratio else 0,
+        m,
+        n,
+    )
+    assert torch_lens.tolist() == lengths
+    torch.testing.assert_close(torch_indices, expected)
+
 
 @GPU
 def test_decode_compacts_holes_before_mapping_physical_slots():
@@ -1105,3 +1122,15 @@ def test_relay_consumer_refreshes_compressed_prefill_each_step(monkeypatch):
             )
             # Zero queries give equal weight to each visible compressed and SWA row.
             torch.testing.assert_close(out, torch.full_like(q, (value + window) / 2))
+            if window == 0:
+                # Overwrite cache in place: the next consumer in this step must
+                # still read the retained compressed columns while refreshing SWA.
+                quantize_and_insert_k_cache(
+                    rows.fill_(10), cache, positions, COMPRESSED_BLOCK_SIZE
+                )
+        # An overlapping scratch write forces a miss and picks up the new cache.
+        manager.get_simultaneous(((1, 2 * tokens, HEAD_SIZE), torch.bfloat16))
+        DeepseekV41AmpereMLAAttention._forward_prefill(
+            layer, q, positions, cache, swa_cache, out, metadata, swa
+        )
+        torch.testing.assert_close(out, torch.full_like(q, (10 + 4) / 2))
