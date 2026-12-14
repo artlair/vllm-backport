@@ -1450,6 +1450,8 @@ def test_dspark_sync_pp_drafts_wait_for_delayed_target(tmp_path, monkeypatch):
 
     blocked_output = scheduler.schedule()
     assert not blocked_output.num_scheduled_tokens
+    # Synchronous PP must issue empty steps to drain the broadcast ring.
+    assert scheduler.should_schedule()
     assert request.spec_token_ids == draft_token_ids
 
     scheduler.update_from_output(
@@ -6866,3 +6868,29 @@ def test_waiting_encoder_hit_released_if_lookahead_blocks_admission():
     assert scheduler.schedule().num_scheduled_tokens == {"filler": 599}
     assert not cache.get_cached_input_ids(req)
     assert req.mm_features[0].identifier in cache.freeable
+
+
+def test_async_image_prefill_survives_rejecting_every_draft():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        max_model_len=2048,
+        num_speculative_tokens=4,
+        speculative_method="ngram_gpu",
+        async_scheduling=True,
+        use_v2_model_runner=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    (req,) = create_requests(
+        1, 101, mm_positions=[[PlaceholderRange(offset=0, length=100)]]
+    )
+    scheduler.add_request(req)
+    prefill = scheduler.schedule()
+    assert prefill.scheduled_encoder_inputs == {req.request_id: [0]}
+    assert not prefill.free_encoder_mm_hashes
+    scheduler.update_from_output(prefill, make_output(scheduler))
+    verify = scheduler.schedule()
+    assert len(verify.scheduled_spec_decode_tokens[req.request_id]) == 4
+    scheduler.update_from_output(verify, make_output(scheduler))
+    assert req.num_computed_tokens >= req.num_prompt_tokens
+    assert not scheduler.schedule().scheduled_encoder_inputs

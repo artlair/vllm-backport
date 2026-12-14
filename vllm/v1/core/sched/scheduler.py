@@ -330,6 +330,7 @@ class Scheduler(SchedulerInterface):
         self.skip_idle_steps = (
             self.use_pp
             and self.use_v2_model_runner
+            and self.scheduler_config.async_scheduling
             and self.parallel_config.data_parallel_size == 1
         )
         self._idle_step: SchedulerOutput | None = None

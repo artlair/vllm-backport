@@ -46,21 +46,22 @@ class DraftTokensHandler:
         # just the draft width when the scheduler doesn't need the token ids.
         self._draft_tokens_by_req: dict[str, _DraftRow | int] = {}
         # Requests whose drafts the scheduler will fetch for the latest step's
-        # structured-output grammar bitmask; None means all requests.
-        self._spec_decode_req_ids: tuple[str, ...] | None = None
+        # grammar bitmask. Synchronous steps consume just their own proposals.
+        self._fetch_req_ids: tuple[str, ...] = ()
 
     def begin_step(self, scheduler_output: SchedulerOutput) -> None:
         # get_draft_tokens is only called for the most recently executed
         # scheduler output.
-        self._spec_decode_req_ids = (
+        self._fetch_req_ids = (
             tuple(scheduler_output.scheduled_spec_decode_tokens)
             if scheduler_output.has_structured_output_spec_decode
-            else None
+            else ()
         )
 
     def set_draft_tokens(
         self, input_batch: InputBatch, draft_tokens: torch.Tensor
     ) -> None:
+        self._fetch_req_ids = tuple(input_batch.req_ids)
         if not input_batch.has_structured_output_reqs:
             # No draft token validation needs to be performed by
             # the scheduler for this batch. Record draft token widths only.
@@ -95,11 +96,10 @@ class DraftTokensHandler:
         Requests without retained drafts are omitted.
         """
         drafts_by_req = self._draft_tokens_by_req
-        req_ids = self._spec_decode_req_ids
-        if req_ids is None:
-            out_req_ids = list(drafts_by_req)
-        else:
-            out_req_ids = [req_id for req_id in req_ids if req_id in drafts_by_req]
+        out_req_ids = [
+            req_id for req_id in self._fetch_req_ids if req_id in drafts_by_req
+        ]
+        self._fetch_req_ids = ()
         draft_token_ids: list[list[int]] = []
         for req_id in out_req_ids:
             match drafts_by_req[req_id]:

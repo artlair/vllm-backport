@@ -45,7 +45,7 @@ class StructuredOutputsWorker:
         # Each word is read just once. Use the runner's in-flight step depth
         # to keep pinned rows live until the kernel has consumed them.
         self.logits_indices = UvaBufferPool(1, torch.int32)
-        self.grammar_bitmask = UvaBufferPool((1, cdiv(vocab_size, 32)), torch.int32)
+        self.grammar_bitmask = UvaBufferPool(cdiv(vocab_size, 32), torch.int32)
         self.mask_stride = mask_stride
         self.num_bonus_tokens = num_bonus_tokens
 
@@ -75,7 +75,11 @@ class StructuredOutputsWorker:
         num_masks = grammar_bitmask.shape[0]
         assert num_masks == len(mapping)
         logits_indices = self.logits_indices.copy_to_uva(mapping)
-        bitmask = self.grammar_bitmask.copy_to_uva(grammar_bitmask)
+        # Backends may use the tokenizer vocabulary. Preserve their actual
+        # stride even when the number of packed words differs from the model.
+        bitmask = self.grammar_bitmask.copy_to_uva(grammar_bitmask.reshape(-1)).view(
+            grammar_bitmask.shape
+        )
         vocab_size = logits.shape[-1]
         BLOCK_SIZE = 8192
         grid = (num_masks, triton.cdiv(vocab_size, BLOCK_SIZE))
@@ -121,6 +125,7 @@ def _apply_grammar_bitmask_kernel(
     packed_bitmask = tl.load(
         bitmask_ptr + bitmask_idx * bitmask_stride + bitmask_offset,
         mask=bitmask_offset < bitmask_stride,
+        other=0,
     )
     # Unpack the bitmask.
     bitmask = ((packed_bitmask[:, None] >> (tl.arange(0, 32)[None, :])) & 1) == 0
