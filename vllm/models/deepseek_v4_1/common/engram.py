@@ -648,7 +648,16 @@ def _engram_head_shard_weight_loader(
         param.data.copy_(shard)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "vocab_start",
+        "vocab_end",
+        "num_rows",
+        "ids_stride_t",
+        "ids_stride_h",
+        "GRID",
+    ]
+)
 def _engram_lookup_kernel(
     weight,
     scales,
@@ -667,7 +676,7 @@ def _engram_lookup_kernel(
     DIM: tl.constexpr,
     QUANT_BLOCK: tl.constexpr,
     BLOCK_R: tl.constexpr,
-    GRID: tl.constexpr,
+    GRID,
 ):
     """Gather fp8 rows, apply their ue8m0 block scales, write bf16.
 
@@ -884,8 +893,10 @@ class ParallelEngramEmbedding(nn.Module):
         rows = indices.shape[0] * num_heads
         # The table dwarfs TLB reach, so a persistent grid near the SM count
         # beats one program per row; halve it to leave SMs for the main stream.
-        tiles = triton.cdiv(rows, 16)
-        grid = min(tiles, self._num_sms // 2 if background else self._num_sms)
+        max_grid = self._num_sms // 2 if background else self._num_sms
+        # Keep more host reads in flight when every SM can take a large tile.
+        block_r = 128 if rows >= 128 * max_grid else 16
+        grid = min(triton.cdiv(rows, block_r), max_grid)
         _engram_lookup_kernel[(grid,)](
             weight.view(torch.uint8),
             scales,
@@ -903,8 +914,9 @@ class ParallelEngramEmbedding(nn.Module):
             NUM_HEADS=num_heads,
             DIM=self.dim,
             QUANT_BLOCK=self.block_size,
-            BLOCK_R=16,
+            BLOCK_R=block_r,
             GRID=grid,
+            num_warps=8 if block_r == 128 else 4,
         )
 
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
