@@ -220,6 +220,7 @@ class PPHandler:
     def __init__(
         self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
     ):
+        self.rank_in_group = get_pp_group().rank_in_group
         self.is_last_rank = get_pp_group().is_last_rank
         self.last_rank = get_pp_group().last_rank
         self.max_sample_len = num_speculative_steps + 1
@@ -413,12 +414,12 @@ class PPHandler:
         return bool(need_sampled_mask.all())
 
     def _post_due_recv(self) -> None:
-        # Wait until the end of T+PP-1 to avoid occupying SMs while the last
-        # stage is still computing. Post before the next activation receive,
-        # even when all the original requests have since been freed.
-        slot = self.queue[0]
+        # Stage r finishes step T + PP - 1 - r around the time the last
+        # stage samples T. Waiting for step T + PP - 1 on every stage can
+        # stall stage zero behind the last receiver in the broadcast ring.
+        slot = self.queue[self.rank_in_group]
         if isinstance(slot, DeferredRecv):
-            self.queue[0] = self._post_recv(slot)
+            self.queue[self.rank_in_group] = self._post_recv(slot)
 
     def flush_receives(self) -> None:
         """Match every broadcast before idle, without advancing the PP queue."""

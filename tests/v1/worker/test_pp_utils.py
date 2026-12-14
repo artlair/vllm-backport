@@ -326,9 +326,11 @@ def make_handler(
     is_last_rank: bool,
     num_speculative_steps: int,
     world_size: int = 2,
+    rank: int = 0,
 ) -> PPHandler:
     """Build a real PPHandler with the PP group stubbed out."""
     pp_group = SimpleNamespace(
+        rank_in_group=world_size - 1 if is_last_rank else rank,
         is_last_rank=is_last_rank,
         last_rank=world_size - 1,
         world_size=world_size,
@@ -1142,11 +1144,15 @@ def test_adaptive_confidences_posts_immediately_without_deferring(monkeypatch):
 
 
 @requires_cuda
-@pytest.mark.parametrize("depth", [2, 6])
+@pytest.mark.parametrize("depth,rank", [(2, 0), *((6, rank) for rank in range(5))])
 @pytest.mark.parametrize("pause", [False, True])
-def test_pp_flush_before_idle_and_resume(monkeypatch, depth, pause):
+def test_pp_flush_before_idle_and_resume(monkeypatch, depth, rank, pause):
     handler = make_handler(
-        monkeypatch, is_last_rank=False, num_speculative_steps=4, world_size=depth
+        monkeypatch,
+        is_last_rank=False,
+        num_speculative_steps=4,
+        world_size=depth,
+        rank=rank,
     )
     calls = record_broadcasts(monkeypatch, fill_value=7)
     batches = [1, 3, 5, 2, 6, 4, 7, 2, 1, 5, 4, 2, 6, 3]
@@ -1155,8 +1161,9 @@ def test_pp_flush_before_idle_and_resume(monkeypatch, depth, pause):
         if i >= depth:
             assert prev["sampled_tokens"].shape == (batches[i - depth], 5)
         handler.receive(make_input_batch(size))
+        # The first receive initializes the communicator immediately.
+        assert len(calls) == 3 * max(1, i + 1 - (depth - 1 - rank))
 
-    assert len(calls) == 3 * (len(batches) - depth + 1)
     runner = Mock(pp_handler=handler)
     runner.req_states.draft_tokens = None
     runner.update_pp_decode_requests = (
