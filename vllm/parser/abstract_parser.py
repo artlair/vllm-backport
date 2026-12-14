@@ -7,9 +7,10 @@ from abc import abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
+from typing import Any
 
 from openai.types.responses import ToolChoiceFunction
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 from vllm.entrypoints.chat_utils import (
     get_tool_call_id_type,
@@ -40,6 +41,36 @@ from vllm.tool_parsers.streaming import (
 )
 
 logger = init_logger(__name__)
+
+
+class _CallObject(dict[str, Any]):
+    """Keep JSON's last value, retaining the first call fields for the outer object."""
+
+    def __init__(self, pairs: list[tuple[str, Any]]) -> None:
+        super().__init__(pairs)
+        self.first_fields: dict[str, Any] = {}
+        if len(pairs) != len(self):
+            for key, value in pairs:
+                if key in ("name", "parameters"):
+                    self.first_fields.setdefault(key, value)
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant {value}")
+
+
+def _parse_required_calls(content: str) -> list[FunctionDefinition]:
+    calls = json.loads(
+        content, object_pairs_hook=_CallObject, parse_constant=_reject_json_constant
+    )
+    if not isinstance(calls, list):
+        return []
+    # Only the call envelope follows the stream's first-field rule. Nested
+    # parameter objects retain their ordinary last-value JSON semantics.
+    for call in calls:
+        if isinstance(call, _CallObject):
+            call.update(call.first_fields)
+    return TypeAdapter(list[FunctionDefinition]).validate_python(calls)
 
 
 @dataclass
@@ -499,11 +530,8 @@ class DelegatingParser(Parser):
         elif is_required_tool_choice and supports_required_and_named:
             # "required" with standard JSON-based parsing
             parsed_calls = []
-            with contextlib.suppress(ValidationError):
-                content = content or ""
-                parsed_calls = TypeAdapter(list[FunctionDefinition]).validate_json(
-                    content
-                )
+            with contextlib.suppress(ValueError, RecursionError):
+                parsed_calls = _parse_required_calls(content or "")
             for tc in parsed_calls:
                 tool_calls.append(
                     FunctionCall(

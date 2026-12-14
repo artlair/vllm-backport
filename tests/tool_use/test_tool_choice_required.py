@@ -535,3 +535,94 @@ def test_required_tool_first_fields_are_stable(chunk):
 )
 def test_required_tool_invalid_prefix_is_not_announced(text, chunk):
     assert _stream_required_tool_calls(text, _fixed_len_deltas(text, chunk)) == []
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "trX",
+        "true0",
+        "01",
+        "1foo",
+        "1.e",
+        "-Infinity",
+        "1e++",
+        "NaN",
+        r'"\q',
+        r'"\u0z',
+        '"a\n',
+    ],
+)
+def test_required_invalid_prefix_does_not_announce(invalid):
+    prefix = '[{"name":"stub","parameters":{"a":' + invalid
+    assert not _stream_required_tool_calls(prefix, [prefix])
+    # An error is terminal, even if subsequent chunks contain a valid call.
+    rest = '}},{"name":"other","parameters":{}}]'
+    assert not _stream_required_tool_calls(prefix + rest, [prefix, rest])
+
+
+@pytest.mark.parametrize(
+    "tail,expected",
+    [
+        ("X}}]", '{"a":tr'),
+        ("true"[2:] + "} bad]", '{"a":true}'),
+    ],
+)
+def test_required_error_preserves_announced_prefix(tail, expected):
+    scanner = RequiredToolCallScanner()
+    chunks = ['[{"name":"stub","parameters":{"a":tr', tail, "ignored"]
+    emitted = []
+    for part in chunks:
+        delta, announced = extract_required_tool_call_streaming(
+            scanner=scanner,
+            delta_text=part,
+            tool_call_idx=0,
+            tool_call_id_type="kimi_k2",
+        )
+        assert announced
+        if delta:
+            emitted.extend(delta.tool_calls)
+    assert [c.id for c in emitted if c.id] == ["functions.stub:0"]
+    assert "".join(c.function.arguments for c in emitted) == expected
+
+
+@pytest.mark.parametrize("chunk", [1, 4, 1024])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "null",
+        "true",
+        "false",
+        "-1.25e-2",
+        "0",
+        '[1,"x",{}]',
+        r'"{\"a\":1}"',
+        r'{"days":12,"n":0.0,"s":"\u0041","more":[null,true,false]}',
+    ],
+)
+def test_required_all_json_values_preserve_next_call(chunk, value):
+    text = '[{"name":"a","parameters":' + value + '},{"name":"b","parameters":{}}]'
+    calls = _stream_required_tool_calls(text, _fixed_len_deltas(text, chunk))
+    assert [c["arguments"] for c in calls] == [value, "{}"]
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 1024])
+def test_required_batch_stream_agree_on_duplicate_call_fields(chunk):
+    text = (
+        r'[{"na\u006de":"stub","parameters":{"name":"first","name":"last",'
+        r'"parameters":1,"parameters":2},"name":"other","para\u006deters":{}}]'
+    )
+    stream = _stream_required_tool_calls(text, _fixed_len_deltas(text, chunk))
+    parser = _RequiredParser(MockTokenizer({}, []))
+    req = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=EXAMPLE_TOOLS,
+        tool_choice="required",
+    )
+    _, _, calls = parser.parse(text, req)
+    assert (
+        [(c.name, json.loads(c.arguments)) for c in calls]
+        == [(c["name"], json.loads(c["arguments"])) for c in stream]
+        == [("stub", {"name": "last", "parameters": 2})]
+    )
