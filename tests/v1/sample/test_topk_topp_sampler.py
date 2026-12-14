@@ -1039,12 +1039,65 @@ class TestTritonTopkTopp:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             apply_top_k_top_p_triton(logits, k, p)
+        # Replay must not rely on any live eager cache entry.
+        from vllm.v1.sample.ops.topk_topp_triton import reset_buffer_cache
+
+        reset_buffer_cache()
         for _ in range(4):
             k.copy_(k.roll(1))
             p.copy_(p.roll(-1))
             logits.copy_(source)
             graph.replay()
             _assert_exact_filter(source, logits, k, p)
+
+    def test_streams_keep_their_own_winners(self, monkeypatch):
+        """Interleave another stream between the levels and filter launches."""
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        primary, other = torch.cuda.Stream(), torch.cuda.Stream()
+        k = torch.ones(1, dtype=torch.int32)
+        first = torch.zeros(1, 65536)
+        second = torch.zeros_like(first)
+        first[0, 0] = second[0, -1] = 100
+        primary.wait_stream(torch.cuda.current_stream())
+        capacity = tt.capacity
+
+        def interleave(key, args):
+            if torch.cuda.current_stream() == primary:
+                other.wait_stream(primary)
+                with torch.cuda.stream(other):
+                    tt.apply_top_k_top_p_triton(second, k, None)
+                primary.wait_stream(other)
+            return capacity(key, args)
+
+        monkeypatch.setattr(tt, "capacity", interleave)
+        with torch.cuda.stream(primary):
+            tt.apply_top_k_top_p_triton(first, k, None)
+        torch.cuda.current_stream().wait_stream(primary)
+        assert first.isfinite().nonzero().tolist() == [[0, 0]]
+        assert second.isfinite().nonzero().tolist() == [[0, 65535]]
+
+    def test_concurrent_streams_have_bounded_workspaces(self):
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        tt.reset_buffer_cache()
+        streams = [torch.cuda.Stream() for _ in range(8)]
+        results = []
+        for i, stream in enumerate(streams):
+            with torch.cuda.stream(stream):
+                logits = torch.zeros(1, 65536)
+                logits[0, i * 1024] = 1
+                k = torch.ones(1, dtype=torch.int32)
+                tt.reserve_workspace(torch.device("cuda"), 8, logits.shape[1])
+                tt.apply_top_k_top_p_triton(logits, k, None)
+                results.append(logits)
+        for stream in streams:
+            torch.cuda.current_stream().wait_stream(stream)
+        assert torch.cat(results).isfinite().nonzero().tolist() == [
+            [i, i * 1024] for i in range(8)
+        ]
+        assert len(tt._BUFFERS) <= tt._MAX_WORKSPACES
+        tt.reset_buffer_cache()
 
     def test_warmup_covers_runtime_launch(self):
         """The startup warmup compiles the variant that every call launches, so

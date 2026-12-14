@@ -30,6 +30,7 @@ every batch size and k/p mix.
 """
 
 import functools
+from collections import OrderedDict
 
 import torch
 
@@ -141,8 +142,6 @@ def apply_top_k_top_p_triton(
 def reserve_workspace(device: torch.device, rows: int, vocab: int) -> None:
     """Allocate the workspace for rows rows now, e.g. while memory profiling counts
     it, so that serving does not grow it."""
-    if device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
     buffers(device, min(rows, MAX_ROWS), vocab)
 
 
@@ -281,16 +280,31 @@ def programs_per_sm_cuda(props, args: dict) -> int:
     return max(1, min(by_regs, by_smem, by_threads))
 
 
-_BUFFERS: dict[tuple[torch.device, int], dict[str, torch.Tensor]] = {}
-_SYNC: dict[torch.device, torch.Tensor] = {}
+# A workspace can be hundreds of MiB. Bound eager retention across transient
+# streams and vocabularies. Allocation and use are ordered on the same stream.
+_MAX_WORKSPACES = 4
+_BUFFERS: OrderedDict[tuple[torch.device, int, int], dict[str, torch.Tensor]] = (
+    OrderedDict()
+)
 
 
 def buffers(device: torch.device, rows: int, vocab: int) -> dict[str, torch.Tensor]:
-    """Per-row workspace for at least rows rows."""
-    key = (device, vocab)
-    if key not in _BUFFERS or _BUFFERS[key]["state"].numel() < rows:
-        _BUFFERS[key] = allocate(device, rows, vocab)
-    return _BUFFERS[key]
+    """Reserve and dispatch use the same physical device and stream."""
+    stream = torch.cuda.current_stream(device)
+    device = stream.device
+    if torch.cuda.is_current_stream_capturing():
+        # Capture in the graph's private pool. Its pointers must survive eager
+        # cache eviction, and separate graphs may replay on different streams.
+        return allocate(device, rows, vocab)
+
+    key = (device, stream.cuda_stream, vocab)
+    workspace = _BUFFERS.pop(key, None)
+    if workspace is None or workspace["state"].numel() < rows:
+        workspace = allocate(device, rows, vocab)
+    _BUFFERS[key] = workspace
+    if len(_BUFFERS) > _MAX_WORKSPACES:
+        _BUFFERS.popitem(last=False)
+    return workspace
 
 
 def allocate(device: torch.device, rows: int, vocab: int) -> dict[str, torch.Tensor]:
@@ -302,8 +316,6 @@ def allocate(device: torch.device, rows: int, vocab: int) -> dict[str, torch.Ten
     length at 2, next rows at 3 + r, cut rows at 3 + ROUNDS + r), which is
     zeroed once and reset by each call."""
     empty = functools.partial(torch.empty, device=device)
-    if device not in _SYNC:
-        _SYNC[device] = torch.zeros(16, dtype=torch.int32, device=device)
     return dict(
         level1=empty(rows * triton.cdiv(vocab, 16), dtype=torch.float32),
         level2=empty(rows * triton.cdiv(vocab, 256), dtype=torch.float32),
@@ -320,7 +332,7 @@ def allocate(device: torch.device, rows: int, vocab: int) -> dict[str, torch.Ten
         above=empty(rows * 4, dtype=torch.float64),
         tail=empty(rows * 2, dtype=torch.float32),
         queue=empty(rows, dtype=torch.int32),
-        sync=_SYNC[device],
+        sync=torch.zeros(16, dtype=torch.int32, device=device),
     )
 
 
