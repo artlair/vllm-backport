@@ -3872,7 +3872,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.kv_event_publisher = Mock()
     scheduler.finished_req_ids = set()
     scheduler.finished_req_ids_dict = None
-    scheduler.grammar_compile_error_reqs = set()
+    scheduler.admission_error_reqs = set()
     scheduler.vllm_config = Mock()
     scheduler.vllm_config.model_config.enable_return_routed_experts = False
     scheduler.enable_return_routed_experts = False
@@ -6894,3 +6894,121 @@ def test_async_image_prefill_survives_rejecting_every_draft():
     scheduler.update_from_output(verify, make_output(scheduler))
     assert req.num_computed_tokens >= req.num_prompt_tokens
     assert not scheduler.schedule().scheduled_encoder_inputs
+
+
+@pytest.mark.parametrize("offset,chunked", [(0, False), (256, False), (0, True)])
+def test_mm_prefill_threshold_allows_whole_image(offset, chunked):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=256,
+        disable_chunked_mm_input=not chunked,
+        max_model_len=2048,
+    )
+    (req,) = create_requests(
+        1, offset + 600, mm_positions=[[PlaceholderRange(offset=offset, length=576)]]
+    )
+    scheduler.add_request(req)
+    if offset:
+        assert scheduler.schedule().num_scheduled_tokens == {req.request_id: offset}
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {req.request_id: 256 if chunked else 576}
+    assert step.scheduled_encoder_inputs == {req.request_id: [0]}
+
+
+def test_mm_prefill_waits_for_temporary_batch_pressure():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        long_prefill_token_threshold=256,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+    )
+    (text,) = create_requests(1, 100, req_ids=["text"], max_tokens=1)
+    (image,) = create_requests(
+        1, 600, mm_positions=[[PlaceholderRange(offset=0, length=576)]]
+    )
+    scheduler.add_request(text)
+    scheduler.add_request(image)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"text": 100}
+    scheduler.update_from_output(first, make_output(scheduler))
+    assert image.status == RequestStatus.WAITING
+    assert scheduler.schedule().num_scheduled_tokens == {image.request_id: 576}
+
+
+@pytest.mark.parametrize(
+    "offset,capacity,accepted", [(0, 579, True), (576, 579, False), (576, 580, True)]
+)
+def test_mm_prefill_accounts_for_draft_slots_and_lookahead(offset, capacity, accepted):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=capacity,
+        num_speculative_tokens=4,
+        parallel_drafting=True,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+    )
+    scheduler.num_prefill_lookahead = 1
+    (req,) = create_requests(
+        1, offset + 600, mm_positions=[[PlaceholderRange(offset=offset, length=576)]]
+    )
+    scheduler.add_request(req)
+    first = scheduler.schedule()
+    if accepted:
+        if offset:
+            assert first.num_scheduled_tokens == {req.request_id: offset - 1}
+            first = scheduler.schedule()
+        assert first.num_scheduled_tokens == {req.request_id: 576 + int(bool(offset))}
+    else:
+        assert not first.num_scheduled_tokens
+        result = scheduler.update_from_output(first, make_output(scheduler))
+        assert result[0].outputs[0].finish_reason == FinishReason.ERROR
+        assert req.status == RequestStatus.FINISHED_ERROR
+
+
+def test_mm_prefill_cached_prefix_reduces_required_capacity():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=576,
+        max_model_len=2048,
+        long_prefill_token_threshold=128,
+        num_speculative_tokens=4,
+        parallel_drafting=True,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    (request,) = create_requests(
+        1, 1100, mm_positions=[[PlaceholderRange(offset=512, length=576)]]
+    )
+    request.num_computed_tokens = 640
+    scheduler.add_request(request)
+    assert scheduler.schedule().num_scheduled_tokens == {request.request_id: 448}
+
+
+def test_mm_prefill_adjacent_images_share_lookahead_boundary():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        max_model_len=2048,
+        long_prefill_token_threshold=128,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    (request,) = create_requests(
+        1,
+        610,
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=300),
+                PlaceholderRange(offset=300, length=300),
+            ]
+        ],
+    )
+    scheduler.add_request(request)
+    scheduler.max_num_encoder_input_tokens = 500
+    assert not scheduler.schedule().num_scheduled_tokens
+    scheduler.max_num_encoder_input_tokens = 600
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {request.request_id: 600}
+    assert step.scheduled_encoder_inputs == {request.request_id: [0, 1]}

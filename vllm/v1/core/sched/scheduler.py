@@ -3,7 +3,7 @@
 import itertools
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from typing import Any
 
@@ -223,9 +223,9 @@ class Scheduler(SchedulerInterface):
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
 
-        # Grammar compilation failures to finish as per-request errors in
+        # Grammar and prefill admission failures to finish as per-request errors in
         # update_from_output.
-        self.grammar_compile_error_reqs: set[str] = set()
+        self.admission_error_reqs: set[str] = set()
 
         # Encoder-related.
         # Calculate encoder cache size if applicable
@@ -562,6 +562,49 @@ class Scheduler(SchedulerInterface):
         )
         return blocks, num_local, shared_prefix_boundary, False
 
+    def _whole_mm_spans(
+        self, request: Request, computed: int
+    ) -> Iterator[tuple[int, int]]:
+        """Ranges that must fit in a single prefill when MM chunking is off.
+
+        A drafter reads ahead of the target. If the gap between images is
+        shorter than that read-ahead, no safe chunk boundary separates them.
+        Prefix hits may have completed some or all of the first image.
+        """
+        if computed >= request.num_prompt_tokens:
+            return
+        lookahead = self.num_prefill_lookahead
+        start = end = computed
+        for feature in request.mm_features:
+            pos = feature.mm_position
+            item_end = pos.offset + pos.length
+            if item_end <= computed:
+                continue
+            item_start = max(computed, pos.offset - lookahead)
+            if item_start >= end:
+                if end > start:
+                    yield start, end
+                start = item_start
+            end = item_end
+        if end > start:
+            # A trailing chunk shorter than the drafter read-ahead is invalid.
+            if request.num_tokens - end < lookahead:
+                end = request.num_tokens
+            yield start, end
+
+    def _mm_chunk_boundary(
+        self, request: Request, computed: int, count: int, *, extend: bool
+    ) -> int:
+        # Raise soft caps to the end of an image. Hard caps must instead
+        # retreat to the last boundary before the drafter would read it.
+        boundary = computed + count
+        for start, end in self._whole_mm_spans(request, computed):
+            if start >= boundary:
+                break
+            if boundary < end:
+                return (end if extend else start) - computed
+        return count
+
     def _reserve_prefill_lookahead(
         self,
         request: Request,
@@ -702,8 +745,17 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
-            if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
-                num_new_tokens = self.scheduler_config.long_prefill_token_threshold
+            threshold = self.scheduler_config.long_prefill_token_threshold
+            if 0 < threshold < num_new_tokens:
+                num_new_tokens = threshold
+                if (
+                    self.scheduler_config.disable_chunked_mm_input
+                    and request.has_encoder_inputs
+                    and not self.is_encoder_decoder
+                ):
+                    num_new_tokens = self._mm_chunk_boundary(
+                        request, request.num_computed_tokens, threshold, extend=True
+                    )
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
@@ -1077,6 +1129,35 @@ class Scheduler(SchedulerInterface):
                     break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
+                    whole_mm = (
+                        self.scheduler_config.disable_chunked_mm_input
+                        and request.has_encoder_inputs
+                        and not self.is_encoder_decoder
+                    )
+                    if whole_mm:
+                        # Reject only if even an otherwise empty step cannot
+                        # admit the image. Other requests consume temporary space.
+                        capacity = min(
+                            self.max_num_scheduled_tokens,
+                            self.scheduler_config.max_num_batched_tokens - draft_slots,
+                        )
+                        if any(
+                            end - start > capacity
+                            for start, end in self._whole_mm_spans(
+                                request, num_computed_tokens
+                            )
+                        ):
+                            logger.error(
+                                "Request %s has a multimodal span exceeding the "
+                                "per-step prefill capacity of %d tokens.",
+                                request_id,
+                                capacity,
+                            )
+                            self.admission_error_reqs.add(request_id)
+                            step_skipped_waiting.prepend_request(
+                                request_queue.pop_request()
+                            )
+                            continue
                     # Number of tokens to be scheduled.
                     # We use `request.num_tokens` instead of
                     # `request.num_prompt_tokens` to consider the resumed
@@ -1110,6 +1191,10 @@ class Scheduler(SchedulerInterface):
                     threshold = self.scheduler_config.long_prefill_token_threshold
                     if 0 < threshold < num_new_tokens:
                         num_new_tokens = threshold
+                        if whole_mm:
+                            num_new_tokens = self._mm_chunk_boundary(
+                                request, num_computed_tokens, threshold, extend=True
+                            )
 
                     # chunked prefill has to be enabled explicitly to allow
                     # pooling requests to be chunked
@@ -1774,6 +1859,18 @@ class Scheduler(SchedulerInterface):
         """
         if num_new_tokens == 0 or not request.has_encoder_inputs:
             return [], num_new_tokens, encoder_compute_budget, []
+        whole_mm = (
+            self.scheduler_config.disable_chunked_mm_input
+            and not self.is_encoder_decoder
+        )
+        if whole_mm:
+            num_new_tokens = self._mm_chunk_boundary(
+                request, num_computed_tokens, num_new_tokens, extend=False
+            )
+            if not num_new_tokens:
+                return [], 0, encoder_compute_budget, []
+
+        initial_encoder_budget = encoder_compute_budget
         encoder_inputs_to_schedule: list[int] = []
         mm_features = request.mm_features
         assert mm_features is not None
@@ -1834,22 +1931,23 @@ class Scheduler(SchedulerInterface):
                     # previous step.
                     continue
 
-            # If no encoder input chunking is allowed, we do not want to
-            # partially schedule a multimodal item. If the scheduled range would
-            # only cover part of the mm input, roll back to before the mm item.
-            if self.scheduler_config.disable_chunked_mm_input and (
-                num_computed_tokens + num_new_tokens
-            ) < (start_pos + num_encoder_tokens):
-                # A prefix hit can end on or inside the item. Wait for the
-                # entire remainder, including the drafter's read-ahead.
-                num_new_tokens = max(
-                    0, start_pos - (num_computed_tokens + shift_computed_tokens)
-                )
-                break
             if not self.encoder_cache_manager.can_allocate(
                 request, i, encoder_compute_budget, num_embeds_to_schedule
             ):
                 # The encoder cache is full or the encoder budget is exhausted.
+                if whole_mm and shift_computed_tokens:
+                    before = max(
+                        0, start_pos - num_computed_tokens - shift_computed_tokens
+                    )
+                    if (
+                        self._mm_chunk_boundary(
+                            request, num_computed_tokens, before, extend=False
+                        )
+                        < before
+                    ):
+                        # An adjacent image would be split by this rollback.
+                        # Retry the group when the encoder budget is available.
+                        return [], 0, initial_encoder_budget, []
                 # NOTE(woosuk): We assume that the encoder input tokens should
                 # be processed altogether, as the encoder usually uses
                 # bidirectional attention.
@@ -2271,8 +2369,8 @@ class Scheduler(SchedulerInterface):
             self.waiting.remove_requests(stopped_preempted_reqs)
             self.skipped_waiting.remove_requests(stopped_preempted_reqs)
 
-        error_req_ids = set(self.grammar_compile_error_reqs)
-        self.grammar_compile_error_reqs.clear()
+        error_req_ids = set(self.admission_error_reqs)
+        self.admission_error_reqs.clear()
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
             error_req_ids.update(failed_kv_load_req_ids)
         if self.ec_connector is not None:
@@ -3090,7 +3188,7 @@ class Scheduler(SchedulerInterface):
             if not structured_output_req or structured_output_req.grammar is None:
                 return False
             if isinstance(structured_output_req.grammar, Exception):
-                self.grammar_compile_error_reqs.add(request.request_id)
+                self.admission_error_reqs.add(request.request_id)
                 return False
             request.status = RequestStatus.WAITING
             return True
