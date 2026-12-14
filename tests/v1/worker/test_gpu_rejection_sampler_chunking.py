@@ -10,6 +10,8 @@ import torch
 
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.platforms import current_platform
+from vllm.sampling_params import SamplingParams
+from vllm.v1.worker.gpu.sample.logprob import LogprobTokenIdsState
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
     _iter_request_chunks,
@@ -28,7 +30,8 @@ def test_iter_request_chunks_preserves_request_boundaries():
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 @pytest.mark.parametrize("logprobs_mode", get_args(LogprobsMode))
-def test_chunked_scores_match_full_batch(logprobs_mode: str):
+@pytest.mark.parametrize("dims", [(2, 0), (0, 2), (1, 2)])
+def test_chunked_scores_match_full_batch(logprobs_mode: str, dims: tuple[int, int]):
     device = torch.device("cuda")
     cu_num_logits_np = np.array([0, 3, 4, 8, 10], dtype=np.int32)
     num_logits_per_req = np.diff(cu_num_logits_np)
@@ -49,7 +52,14 @@ def test_chunked_scores_match_full_batch(logprobs_mode: str):
         ).to(device),
     )
     rejection_sampler = object.__new__(RejectionSampler)
-    rejection_sampler.sampler = SimpleNamespace(logprobs_mode=logprobs_mode)
+    state = LogprobTokenIdsState(10, device)
+    for req_idx in idx_mapping_np:
+        ids = [int(req_idx), 11] if dims[1] else None
+        state.add_request(req_idx, SamplingParams(logprob_token_ids=ids))
+    state.apply_staged_writes()
+    rejection_sampler.sampler = SimpleNamespace(
+        logprobs_mode=logprobs_mode, logprob_token_ids_state=state
+    )
     rejection_sampler.num_speculative_steps = 3
     rejection_sampler.enable_adaptive_verification = False
 
@@ -79,7 +89,7 @@ def test_chunked_scores_match_full_batch(logprobs_mode: str):
         draft_sampled=torch.arange(10, device=device),
         pos=torch.arange(10, device=device),
         max_chunk_logits=5,
-        max_num_logprobs=2,
+        logprobs_dims=dims,
     )
     score_logits = logits + 1 if logprobs_mode in PROCESSED_LOGPROBS_MODES else logits
     full_logprobs = rejection_sampler._get_logprobs_tensors(
@@ -88,13 +98,18 @@ def test_chunked_scores_match_full_batch(logprobs_mode: str):
         score_logits,
         input_batch.cu_num_logits,
         input_batch.cu_num_logits_np,
-        max_num_logprobs=2,
+        input_batch.expanded_idx_mapping,
+        logprobs_dims=dims,
     )
 
     assert sampled[:, 0].tolist() == idx_mapping_np.tolist()
     assert num_sampled.tolist() == num_logits_per_req.tolist()
     assert chunked_logprobs is not None
     assert full_logprobs is not None
+    if dims[1]:
+        ids = chunked_logprobs.logprob_token_ids
+        assert torch.equal(ids[:, 1], input_batch.expanded_idx_mapping)
+        assert (ids[:, 2] == 11).all()
     assert torch.equal(
         chunked_logprobs.logprob_token_ids,
         full_logprobs.logprob_token_ids,
