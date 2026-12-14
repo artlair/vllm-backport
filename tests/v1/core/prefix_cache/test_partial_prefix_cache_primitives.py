@@ -464,3 +464,35 @@ def test_partial_block_promotes_to_direct_full_block_hash(dcp_world_size: int):
     )
     assert pool.get_cached_block(promoted_full_hash, [kv_cache_group_id]) == [blocks[1]]
     assert pool.get_cached_block(partial_hash, [kv_cache_group_id]) is None
+
+
+def test_promotion_and_recycling_remove_partial_hashes_in_order():
+    pool = BlockPool(2, True, hash_block_size=2, enable_kv_cache_events=True)
+    req = make_request("0", list(range(6)), 2, sha256)
+    blocks = pool.get_new_blocks(1)
+    partial, full = req.block_hashes[1:]
+    pool.cache_partial_block(req, blocks[0], 4, 0, 6)
+    (initial,) = pool.take_events()
+    assert isinstance(initial, BlockStored)
+
+    pool.cache_full_blocks(req, blocks, 0, 1, 6, 0)
+    removed, stored = pool.take_events()
+    assert isinstance(removed, BlockRemoved)
+    assert removed.block_hashes == initial.block_hashes
+    assert isinstance(stored, BlockStored)
+    assert stored.block_hashes == [kv_cache_utils.maybe_convert_block_hash(full)]
+    assert pool.get_cached_block(partial, [0]) is None
+
+    # Re-add the partial boundary as an alias of the now-full block.
+    pool.cache_partial_block(req, blocks[0], 4, 0, 6)
+    assert pool.get_cached_block(partial, [0]) == blocks
+    assert pool.get_cached_block(full, [0]) == blocks
+    pool.take_events()
+    pool.free_blocks(blocks)
+    pool.get_new_blocks(1)
+    primary, alias = pool.take_events()
+    assert isinstance(primary, BlockRemoved) and isinstance(alias, BlockRemoved)
+    assert primary.block_hashes == stored.block_hashes
+    assert alias.block_hashes == initial.block_hashes
+    assert pool.get_cached_block(full, [0]) is None
+    assert pool.get_cached_block(partial, [0]) is None

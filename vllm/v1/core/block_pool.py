@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from typing import Any
 
@@ -37,15 +38,17 @@ class BlockHashToBlockMap:
     Duplicate prefixes retain distinct block IDs so request block tables
     remain append-only. Keep the main index limited to bytes and integers
     so the cyclic GC can skip it even when many requests share a prefix.
+    Pool IDs must index the original blocks, so every inserted block
+    satisfies `blocks[block.block_id] is block`.
     """
 
     def __init__(self, blocks: list[KVCacheBlock]):
         self._blocks = blocks
         # Explicitly untrack even on Python versions that track atomic dicts.
         self._cache: dict[BlockHashWithGroupId, int] = gc_untrack({})
-        # All block ids, in insertion order, of keys cached by several blocks.
-        # Kept apart so that `_cache` holds no containers.
-        self._dup_ids: dict[BlockHashWithGroupId, dict[int, None]] = {}
+        # FIFO eviction needs the oldest surviving ID in constant time.
+        # Iterating a plain dict would scan the deleted entries on every pop.
+        self._dup_ids: dict[BlockHashWithGroupId, OrderedDict[int, None]] = {}
 
     def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
         """Gets any block with the given block hash key."""
@@ -66,9 +69,14 @@ class BlockHashToBlockMap:
 
     def insert(self, key: BlockHashWithGroupId, block: KVCacheBlock) -> None:
         """Inserts the KVCacheBlock to the cache."""
+        assert self._blocks[block.block_id] is block
         block_id = self._cache.setdefault(key, block.block_id)
         if block_id != block.block_id:
-            self._dup_ids.setdefault(key, {block_id: None})[block.block_id] = None
+            dup_ids = self._dup_ids.get(key)
+            if dup_ids is None:
+                dup_ids = self._dup_ids[key] = OrderedDict()
+                dup_ids[block_id] = None
+            dup_ids[block.block_id] = None
 
     def pop(self, key: BlockHashWithGroupId, block_id: int) -> KVCacheBlock | None:
         """Pops block_id from the blocks cached under key, if it is there."""
@@ -139,6 +147,8 @@ class BlockPool:
 
         # Cache for block lookup
         self.cached_block_hash_to_block = BlockHashToBlockMap(self.blocks)
+        # Only blocks with a primary hash can have secondary aliases.
+        # Remove both together before reuse, including during promotion.
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
 
         # To represent a placeholder block with block_id=0.

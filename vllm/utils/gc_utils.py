@@ -139,22 +139,20 @@ def freeze_gc_heap() -> None:
 
 _T = TypeVar("_T")
 
-# PyDLL call: holds the GIL. CPython never re-tracks an untracked list.
+# PyDLL holds the GIL on GIL-enabled builds. Only untrack unshared objects.
 _PyObject_GC_UnTrack = ctypes.pythonapi.PyObject_GC_UnTrack
 _PyObject_GC_UnTrack.argtypes = [ctypes.py_object]
 _PyObject_GC_UnTrack.restype = None
 
 
 def gc_untrack(obj: _T) -> _T:
-    """Hide a container from the cyclic GC, so that collections skip its
-    elements. Reference counting still frees it.
+    """Exclude a newly created, unshared container from cyclic GC.
 
-    Only for containers that can never be part of a reference cycle (e.g. a
-    list of atomic values, or of objects that never refer back to it): a cycle
-    through an untracked container is never collected. Dicts re-track
-    themselves if a tracked key or value is inserted, so dicts stay untracked
-    only while holding atomic keys and values (e.g. `bytes`, `int`).
-    A no-op for objects the GC does not track (e.g. arrays, empty tuples).
+    Reference counting still frees it, but any cycle through it will leak.
+    Elements must never refer back to the container. Keep dict keys and
+    values atomic for the entire lifetime of the dict. CPython 3.14 can
+    leave a dict untracked even after a tracked value is inserted.
+    Objects already outside cyclic GC are returned unchanged.
     """
     if gc.is_tracked(obj):
         _PyObject_GC_UnTrack(obj)

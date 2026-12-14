@@ -30,6 +30,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
+from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -2027,8 +2028,14 @@ def test_prefill_not_enough_free_blocks_with_computed_blocks():
     assert {block.ref_cnt for block in block_part1[3:]} == {0}
 
 
-def test_request_owned_lists_stay_untracked_as_prefix_grows():
-    prompt = list(range(15))
+class _SharedPrompt(list[int]):
+    def copy(self):
+        return self
+
+
+@pytest.mark.parametrize("prompt_type", [list, _SharedPrompt])
+def test_request_owned_lists_stay_untracked_as_prefix_grows(prompt_type):
+    prompt = prompt_type(range(15))
     request = make_request("0", prompt, 16, sha256)
     manager = make_kv_cache_manager(
         make_kv_cache_config(16, 4),
@@ -2041,6 +2048,7 @@ def test_request_owned_lists_stay_untracked_as_prefix_grows():
     assert manager.allocate_slots(request, 16) is not None
     assert list(request.all_token_ids) == list(range(16))
     assert len(request.block_hashes) == 1
+    assert prompt == list(range(15))
     assert gc.is_tracked(prompt)
     assert not gc.is_tracked(request._all_token_ids)
     assert not gc.is_tracked(request._output_token_ids)
@@ -2085,12 +2093,65 @@ def test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group():
 
     # The shortest cached prefix among participating groups limits the estimate.
     full_attention_blocks = manager.get_blocks(request.request_id).blocks[0]
+    manager.block_pool.evict_blocks({full_attention_blocks[1].block_id})
+    assert manager.estimate_cached_tokens(request) == 4 * block_size
     manager.block_pool.evict_blocks({full_attention_blocks[3].block_id})
     assert manager.estimate_cached_tokens(request) == 3 * block_size
 
     # Once any participating group has no cached blocks, the estimate drops to 0.
     manager.block_pool.evict_blocks({blk.block_id for blk in full_attention_blocks[:3]})
     assert manager.estimate_cached_tokens(request) == 0
+
+
+def test_estimate_cached_tokens_partial_tail_and_unknown_coverage():
+    config = make_kv_cache_config_hybrid_model(
+        16, num_blocks=12, sliding_window_blocks=2
+    )
+    manager = make_kv_cache_manager(config, max_model_len=64, hash_block_size=8)
+    request = make_request("0", list(range(32)), 8, sha256)
+    assert manager.allocate_slots(request, 32) is not None
+    tail = manager.get_blocks(request.request_id).blocks[0][-1]
+    manager.block_pool.evict_blocks({tail.block_id})
+    manager.block_pool.cache_partial_block(request, tail, 24, 0, 16)
+    assert manager.estimate_cached_tokens(request) == 24
+
+    # An entry with no known coverage cannot extend the estimate.
+    tail.block_hash_num_tokens = None
+    assert manager.estimate_cached_tokens(request) == 16
+
+
+def test_estimate_cached_tokens_scratch_only():
+    spec = CircularBufferSpec(
+        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["compressor"], spec)],
+    )
+    manager = make_kv_cache_manager(config, max_model_len=64, hash_block_size=16)
+    request = make_request("0", list(range(16)), 16, sha256)
+    assert manager.allocate_slots(request, 16) is not None
+    assert manager.estimate_cached_tokens(request) == 0
+
+
+@pytest.mark.parametrize("enable_caching", [True, False])
+def test_block_pool_metrics_on_reuse(enable_caching):
+    metrics = KVCacheMetricsCollector(sample_rate=1.0)
+    pool = BlockPool(3, enable_caching, hash_block_size=16, metrics_collector=metrics)
+    blocks = pool.get_new_blocks(2)
+    assert set(metrics.block_metrics) == {block.block_id for block in blocks}
+    assert not metrics.drain_events()
+    previous = metrics.block_metrics.copy()
+    if enable_caching:
+        # Reuse one hashed and one unhashed block. Both should emit metrics.
+        request = make_request("0", list(range(16)), 16, sha256)
+        pool.cache_full_blocks(request, blocks, 0, 1, 16, 0)
+    pool.free_blocks(blocks)
+    pool.get_new_blocks(2)
+    assert len(metrics.drain_events()) == (2 if enable_caching else 0)
+    for block_id, old_state in previous.items():
+        assert metrics.block_metrics[block_id] is not old_state
 
 
 def test_reset_prefix_cache():
