@@ -990,9 +990,8 @@ class TestTritonTopkTopp:
         p = p if use_p else None
         actual = apply_top_k_top_p_triton(source.clone(), k, p)
         # NaN is never kept, so the reference orders it as -inf.
-        source, actual = (
-            t.masked_fill(t.isnan(), float("-inf")) for t in (source, actual)
-        )
+        assert not actual.isnan().any()
+        source = source.masked_fill(source.isnan(), float("-inf"))
         _assert_exact_filter(source, actual, k, p)
 
     @pytest.mark.parametrize("k_below_finite", [-40, 0, 1, 10])
@@ -1005,9 +1004,8 @@ class TestTritonTopkTopp:
         source[:, ::640] = float("nan")
         k = torch.full((8,), vocab - 50 - k_below_finite, dtype=torch.int32)
         actual = apply_top_k_top_p_triton(source.clone(), k, None)
-        source, actual = (
-            t.masked_fill(t.isnan(), float("-inf")) for t in (source, actual)
-        )
+        assert not actual.isnan().any()
+        source = source.masked_fill(source.isnan(), float("-inf"))
         _assert_exact_filter(source, actual, k, None)
 
     def test_exact_nucleus_past_a_refined_pick(self):
@@ -1086,7 +1084,7 @@ class TestTritonTopkTopp:
         batch, vocab = 40, 65536
         logits = torch.randn(batch, vocab, generator=self.generator)
         k = torch.full((batch,), 20, dtype=torch.int32)
-        tt.reserve_workspace(logits.device, batch, vocab)
+        tt.reserve_workspace(torch.device("cuda"), batch, vocab)
         reserved = torch.accelerator.memory_allocated()
         tt.apply_top_k_top_p_triton(logits, k, None)
         assert torch.accelerator.memory_allocated() == reserved
@@ -1141,9 +1139,14 @@ class TestTritonTopkTopp:
         apply_top_k_top_p_triton(logits, k, None)
         _assert_exact_filter(source, logits, k, None)
 
+    @pytest.mark.parametrize("direct_hist", [True, False])
     @pytest.mark.parametrize("vocab", [65537, 129280])
-    def test_uniform_top_p_keeps_exact_prefix(self, vocab):
-        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+    def test_uniform_top_p_keeps_exact_prefix(self, vocab, direct_hist, monkeypatch):
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        monkeypatch.setattr(tt, "use_direct_histogram", lambda device: direct_hist)
+        # Each forced variant has its own resource usage.
+        monkeypatch.setattr(tt, "_CAPACITY", {})
 
         source = torch.zeros(4, vocab)
         source[1].fill_(1e9)
@@ -1151,8 +1154,64 @@ class TestTritonTopkTopp:
         source[2, -1] = 1e-8
         source[3, 0] = -float("inf")
         p = torch.tensor([0.95, 0.5, 0.0001, 0.99])
-        actual = apply_top_k_top_p_triton(source.clone(), None, p)
+        actual = tt.apply_top_k_top_p_triton(source.clone(), None, p)
         _assert_exact_filter(source, actual, None, p)
+
+    def test_tier_keeps_contiguous_prefix_across_calls(self):
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        source = torch.full((2, 65536), -torch.inf)
+        source[:, 16:23] = 100
+        k = torch.tensor([7, 10], dtype=torch.int32)
+        apply_top_k_top_p_triton(source, k, None)
+        source.fill_(-torch.inf)
+        source[0, :7] = torch.tensor([10, 10, 3, 2, -5, -8, -8])
+        source[1, :10] = 0
+        p = torch.tensor([0.9999999403953552, 0.1])
+        actual = apply_top_k_top_p_triton(source.clone(), k, p)
+        # FP32 0.1 is slightly greater than one tenth.
+        assert actual[1].isfinite().nonzero().flatten().tolist() == [0, 1]
+        assert actual[0].isfinite().nonzero().flatten().tolist() == [0, 1, 2, 3, 4]
+        _assert_exact_filter(source, actual, k, p)
+
+    def test_nonfinite_and_lowest_logits(self):
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        source = torch.zeros(4, 65537)
+        source[0, 23] = torch.nan
+        source[1, 23] = torch.nan
+        source[2, [14, 200, 4097, 65536]] = torch.inf
+        source[3] = torch.finfo(torch.float32).min
+        source[3, 9999] = -3.1e38
+        k = torch.tensor([65537, 20, 3, 65537], dtype=torch.int32)
+        p = torch.tensor([0.5, 1.0, 0.5, 0.5])
+        actual = apply_top_k_top_p_triton(source, k, p)
+        assert not actual.isnan().any()
+        assert actual[0].isfinite().sum().item() == 32768
+        assert actual[1].isfinite().sum().item() == 20
+        assert actual[2].isposinf().nonzero().flatten().tolist() == [14, 200]
+        assert actual[2].isneginf().sum().item() == 65535
+        assert actual[3].isfinite().nonzero().flatten().tolist() == [9999]
+
+    @pytest.mark.parametrize("param", ["k", "p"])
+    def test_invalid_filter_vector_length(self, param):
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        with pytest.raises(ValueError, match="one value per row"):
+            apply_top_k_top_p_triton(
+                torch.zeros(2, 32),
+                torch.ones(1, dtype=torch.int32) if param == "k" else None,
+                torch.ones(1) if param == "p" else None,
+            )
+
+    @pytest.mark.parametrize(
+        "device,dtype", [("cpu", torch.float32), ("cuda", torch.bfloat16)]
+    )
+    def test_unsupported_logits_use_torch(self, device, dtype):
+        logits = torch.tensor([[0, 1, 2, 3]], device=device, dtype=dtype)
+        k = torch.tensor([2], device=device)
+        actual = apply_top_k_top_p(logits, k, None)
+        assert actual.tolist() == [[-torch.inf, -torch.inf, 2, 3]]
 
     def test_single_token_vocab(self):
         """The kernel does not compile for a vocab of 1: PyTorch takes it."""

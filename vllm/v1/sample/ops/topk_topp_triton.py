@@ -22,6 +22,8 @@
       of the open bin's logits). A row left after the last round is cut by one
       program, by an exact radix select.
    c. Fill (rows x splits): -inf, then the kept logits of the rows cut by a tier.
+On SM86 the histogram uses direct atomic counts and flat top-p rows skip radix
+selection. Active rows mask NaNs. Positive infinities share all probability mass.
 Exactly k logits are kept, ties broken by the lowest index, then the smallest prefix
 whose mass reaches p. Runtime ints are not specialized, so one compiled variant serves
 every batch size and k/p mix.
@@ -36,7 +38,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 BLOCK = 4096  # elements per streaming step, a multiple of 256
 MAX_SPLITS = 32
-HIST_ITEMS = 4  # items per program of the histogram passes (each adds BINS atomics)
+HIST_ITEMS = 4  # target splits per program in each histogram pass
 FILL_SPLITS = 8  # at least this many splits per row for the fill (balances cut rows)
 # Per arch: histogram bins over the 16 nats below the row max, rounds of the histogram
 # path (each bins the rows' remaining spans anew), and warps of the persistent kernel
@@ -103,6 +105,9 @@ def apply_top_k_top_p_triton(
     assert logits.is_cuda
     assert logits.dtype == torch.float32
     assert logits.ndim == 2
+    for name, param in (("k", k), ("p", p)):
+        if param is not None and param.shape != (logits.shape[0],):
+            raise ValueError(f"{name} must have one value per row")
     if (k is None and p is None) or logits.shape[0] == 0:
         return logits
     if logits.stride(1) != 1:
@@ -136,6 +141,8 @@ def apply_top_k_top_p_triton(
 def reserve_workspace(device: torch.device, rows: int, vocab: int) -> None:
     """Allocate the workspace for rows rows now, e.g. while memory profiling counts
     it, so that serving does not grow it."""
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     buffers(device, min(rows, MAX_ROWS), vocab)
 
 
@@ -145,8 +152,8 @@ def reset_buffer_cache() -> None:
 
 @functools.cache
 def _supported_device() -> bool:
-    """Tested on SM80, SM90, SM100, SM120, gfx942 (MI325X) and gfx950 (MI355X), and
-    needs all programs of its grid resident at once."""
+    """Tested on SM80, SM86, SM90, SM100, SM120, gfx942 (MI325X) and gfx950 (MI355X).
+    All programs of the grid must be resident at once."""
     if current_platform.is_rocm():
         from vllm.platforms.rocm import get_cdna_version
 
@@ -179,6 +186,14 @@ WORKSPACE = [
     "queue",
     "sync",
 ]
+
+
+@functools.cache
+def use_direct_histogram(device: torch.device) -> bool:
+    return current_platform.is_cuda() and torch.cuda.get_device_capability(device) == (
+        8,
+        6,
+    )
 
 
 def kernel_args(
@@ -220,8 +235,7 @@ def kernel_args(
         fchunk=split_chunk(vocab, fill_splits),
         fsplits=fill_splits,
         HIST_ITEMS=HIST_ITEMS,
-        DIRECT_HIST=current_platform.is_cuda()
-        and torch.cuda.get_device_capability(logits.device) == (8, 6),
+        DIRECT_HIST=use_direct_histogram(logits.device),
         # At least 1024 supergroups (vocab up to 256k): common vocabs share a variant.
         SUPERGROUPS_P2=max(1024, triton.next_power_of_2(supergroups)),
         BINS=BINS,
@@ -284,8 +298,8 @@ def allocate(device: torch.device, rows: int, vocab: int) -> dict[str, torch.Ten
     keys, histograms, per-row gather scratch, windows, gather counts and masses, spans
     (top, floor, scale, flag) with the count and mass above (and mass below) them, the
     best logit in their open last bin and the lowest finite logit, the rows queued for
-    the histogram path, and the grid barrier (barrier count, exit
-    count, histogram rows per round from 2, rows to cut per round from 8), which is
+    the histogram path, and the grid barrier (barrier count, exit count, queue
+    length at 2, next rows at 3 + r, cut rows at 3 + ROUNDS + r), which is
     zeroed once and reset by each call."""
     empty = functools.partial(torch.empty, device=device)
     if device not in _SYNC:
@@ -355,11 +369,15 @@ def _levels_kernel(
     offs = tl.arange(0, BLOCK)
     lo = split * chunk
     hi = tl.minimum(lo + chunk, vocab)
-    row_max = -3.0e38
+    row_max = LOWEST
     row_sum = (lo * 0).to(tl.float64)
     for start in range(lo, hi, BLOCK):
         idx = start + offs
         x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
+        # Later phases reread the row, including when every finite logit fits.
+        nan = x != x
+        tl.store(row_ptr + idx, -float("inf"), mask=nan)
+        x = tl.where(nan, -float("inf"), x)
         group_max = tl.max(tl.reshape(x, [BLOCK // 16, 16]), 1)
         group = start // 16 + tl.arange(0, BLOCK // 16)
         tl.store(level1_row + group, group_max, mask=group < groups)
@@ -650,6 +668,10 @@ def _select_row(
             vocab,
             groups,
         )
+        if row_max == float("inf"):
+            _cut_infinities(args[0], vocab, k, p, 4096)
+            resolved = True
+            kept = SELF_C
         if DIRECT_HIST and no_k and row_sum == vocab:
             # A flat row would otherwise go through every histogram round
             # and the slow radix fallback. Verify it before breaking ties by ID.
@@ -680,6 +702,27 @@ def _select_row(
             slot = tl.atomic_add(sync_ptr + 2, 1, sem="relaxed", scope="gpu")
             tl.store(queue_ptr + slot, row)
     tl.store(state_ptr + row, tl.where(noop, NOOP_C, tl.where(resolved, kept, HIST_C)))
+
+
+@triton.jit(noinline=True)
+def _cut_infinities(row_ptr, vocab, k, p, BLOCK: tl.constexpr):
+    # In the limit, +inf logits split the probability mass equally. Select
+    # the prefix in token ID order without evaluating exp(inf - inf).
+    offs = tl.arange(0, BLOCK)
+    count = 0
+    for start in range(0, vocab, BLOCK):
+        idx = start + offs
+        x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
+        count += tl.sum((x == float("inf")).to(tl.int32))
+    limit = tl.maximum(1, tl.ceil(p.to(tl.float64) * tl.minimum(count, k)).to(tl.int32))
+    seen = 0
+    for start in range(0, vocab, BLOCK):
+        idx = start + offs
+        x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
+        hits = (x == float("inf")).to(tl.int32)
+        keep = (hits != 0) & (seen + tl.cumsum(hits, 0) <= limit)
+        tl.store(row_ptr + idx, -float("inf"), mask=(idx < vocab) & ~keep)
+        seen += tl.sum(hits)
 
 
 @triton.jit(noinline=True)
@@ -777,15 +820,15 @@ def _tier(
     keep = valid & (rank < k)
     if use_p:
         best = tl.max(tl.where(valid, value, -float("inf")))
-        weight = tl.where(keep, tl.exp(value - best), 0.0)
-        kept_mass = tl.sum(weight)
-        total = tl.where(
-            use_k, kept_mass, row_sum.to(tl.float32) * tl.exp(row_max - best)
-        )
-        keep = keep & (tl.cumsum(weight, 0) - weight < p * total)
+        weight = tl.where(keep, tl.exp(value - best), 0.0).to(tl.float64)
+        total = tl.where(use_k, tl.sum(weight), row_sum * tl.exp(row_max - best))
+        # _fill reads a contiguous prefix. A per-element subtraction near
+        # the cutoff can leave a hole containing a key from a previous call.
+        reached = keep & (tl.cumsum(weight, 0) >= p.to(tl.float64) * total)
+        last = tl.min(tl.where(reached, rank, C))
+        keep = keep & (rank <= last)
         # A refined pick is complete only for the best need logits.
-        nucleus = tl.sum(keep.to(tl.int32))
-        ok = ok & (use_k | ((kept_mass >= p * total) & (nucleus <= need)))
+        ok = ok & (use_k | (last < need))
     tl.store(kept_row + rank, top, mask=keep & ok)
     return ok, tl.sum(keep.to(tl.int32))
 
@@ -1700,7 +1743,7 @@ def _row_stats(stats_ptr, row, splits, MAX_SPLITS: tl.constexpr):
     """The row's max and sum of exp(logit - max), from the per-split partials."""
     split = tl.arange(0, MAX_SPLITS)
     program = row * MAX_SPLITS + split
-    split_max = tl.load(stats_ptr + 2 * program, mask=split < splits, other=-3.0e38).to(
+    split_max = tl.load(stats_ptr + 2 * program, mask=split < splits, other=LOWEST).to(
         tl.float32
     )
     split_sum = tl.load(stats_ptr + 2 * program + 1, mask=split < splits, other=0.0)

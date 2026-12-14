@@ -364,7 +364,12 @@ def apply_top_k_top_p(
     if p is None and k is None:
         return logits
 
-    if HAS_TRITON and topk_topp_triton.is_supported(logits.shape[-1]):
+    if (
+        HAS_TRITON
+        and logits.is_cuda
+        and logits.dtype == torch.float32
+        and topk_topp_triton.is_supported(logits.shape[-1])
+    ):
         return topk_topp_triton.apply_top_k_top_p_triton(logits, k, p)
 
     is_cpu = current_platform.is_cpu()
