@@ -580,6 +580,8 @@ def _get_embeds_data(
             }
             for item in data_items
         ]
+        for item in data_items:
+            mm_processor.info.data_parser.validate_embedding_item(modality, item)
         return _merge_embeds(data_items, mm_processor)
 
     raise NotImplementedError(type(data_items))

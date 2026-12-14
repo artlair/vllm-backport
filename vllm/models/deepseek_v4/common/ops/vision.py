@@ -175,6 +175,7 @@ def vision_spatial_merge(
     x: torch.Tensor, indices: torch.Tensor, mask: torch.Tensor
 ) -> torch.Tensor:
     rows, r2 = indices.shape
+    dim = x.shape[-1]
     if not (
         current_platform.is_cuda()
         and x.is_cuda
@@ -183,10 +184,9 @@ def vision_spatial_merge(
         and mask.is_contiguous()
         and rows
     ):
-        gathered = (x[indices] * mask).view(rows, r2, -1)
-        return gathered.permute(0, 2, 1).reshape(rows, -1)
+        gathered = (x[indices] * mask).view(rows, r2, dim)
+        return gathered.permute(0, 2, 1).reshape(rows, dim * r2)
 
-    dim = x.shape[-1]
     out = torch.empty((rows, dim * r2), device=x.device, dtype=x.dtype)
     _spatial_merge_kernel[(triton.cdiv(out.numel(), _POINTWISE_BLOCK),)](
         x,

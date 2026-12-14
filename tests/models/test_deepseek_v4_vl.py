@@ -10,6 +10,8 @@ import torch
 from PIL import Image
 from torch import nn
 
+from vllm.config import MultiModalConfig
+from vllm.entrypoints.chat_utils import _get_embeds_data
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.models.deepseek_v4.common.ops.vision import (
     apply_rotary,
@@ -34,6 +36,7 @@ from vllm.models.deepseek_v4_1.common.mm_preprocess import (
     image_token_types,
 )
 from vllm.models.deepseek_v4_1.nvidia.vl_model import DeepseekV41ForCausalLM
+from vllm.multimodal.processing.context import InputProcessingContext
 from vllm.platforms import current_platform
 from vllm.renderers.deepseek_v4 import DeepseekV41Renderer
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
@@ -236,6 +239,7 @@ def test_v41_tool_image_grids_and_embeddings_follow_rendered_order(with_embeddin
         SimpleNamespace(
             model_config=model_config,
             tokenizer=object(),
+            get_hf_config=lambda _: DeepseekV41Config(),
             get_mm_config=lambda: mm_config,
         )
     )
@@ -291,7 +295,7 @@ def test_packed_images_match_individual_attention(dist_init):
             if param.ndim == 1:
                 param.fill_(1.0)
             else:
-                param.normal_(std=0.02)
+                param.normal_(std=0.06)
         grids = [[3, 5], [7, 9]]
         patches = torch.randn(78, 3, 14, 14)
         packed = encode_images(tower, aligner, patches, grids)
@@ -300,3 +304,116 @@ def test_packed_images_match_individual_attention(dist_init):
         ):
             expected = aligner(tower(image, h, w), h, w)
             torch.testing.assert_close(rows, expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.parametrize("n", [0, 4])
+def test_vision_cpu_fallback_noncontiguous(n):
+    x = torch.arange(16 * n, dtype=torch.float32).reshape(n, 16)[:, ::2]
+    idx = torch.arange(n).view(n // 4, 4)
+    mask = torch.ones(n // 4, 4, 1)
+    expected = x.reshape(n // 4, 4, 8).transpose(1, 2).reshape(n // 4, 32)
+    torch.testing.assert_close(vision_spatial_merge(x, idx, mask), expected)
+    norm = DeepseekV4RMSNorm(8)
+    torch.testing.assert_close(
+        norm(x), torch.nn.functional.rms_norm(x, (8,), eps=norm.eps)
+    )
+    cos, sin = get_vision_cos_sin(n, 1, 4, 10000.0)
+    qkv = x.repeat(1, 3).repeat_interleave(2, dim=-1)[:, ::2]
+    q, k = vision_qk_rotary(qkv, cos, sin, 1, 8)
+    for actual in (q, k):
+        torch.testing.assert_close(actual, apply_rotary(x[:, None], cos, sin))
+
+
+class _ImageTokenizer:
+    def convert_tokens_to_ids(self, token):
+        return IMAGE_SENTINEL_BASE_ID
+
+
+@pytest.fixture
+def image_processor():
+    mm = MultiModalConfig(
+        limit_per_prompt={"image": 3},
+        mm_device_do_normalize=False,
+        enable_mm_embeds=True,
+        mm_processor_cache_gb=0,
+    )
+    model = SimpleNamespace(
+        model="test",
+        hf_config=DeepseekV41Config(
+            vision_config={"min_pixels": 0, "num_hidden_layers": 1}
+        ),
+        multimodal_config=mm,
+        get_multimodal_config=lambda: mm,
+        get_inputs_embeds_size=lambda: 8,
+        dtype=torch.bfloat16,
+        encoder_config=None,
+        max_model_len=4096,
+        skip_tokenizer_init=False,
+    )
+    info = DeepseekV4VLProcessingInfo(InputProcessingContext(model, _ImageTokenizer()))
+    return DeepseekV4VLMultiModalProcessor(info, DeepseekV4VLDummyInputsBuilder(info))
+
+
+def test_pad_free_image_spans_and_embedding_roundtrip(image_processor):
+    processor = image_processor
+    prompt = [42, 42, IMAGE_SENTINEL_BASE_ID, IMAGE_SENTINEL_BASE_ID]
+    images = [Image.new("RGB", (84, 42)), Image.new("RGB", (42, 42))]
+    output = processor(prompt, mm_items=processor.info.parse_mm_data({"image": images}))
+    assert output["prompt_token_ids"] == [42, 42] + [IMAGE_SENTINEL_BASE_ID] * 9
+    spans = output["mm_placeholders"]["image"]
+    assert [span.extract_embeds_range() for span in spans] == [[(2, 6)], [(7, 10)]]
+    data = {
+        "llm_grid": torch.tensor([[1, 2], [1, 1]]),
+        "image_embeds": torch.rand(9, 8),
+    }
+    supplied = processor(prompt, mm_items=processor.info.parse_mm_data({"image": data}))
+    assert supplied["mm_placeholders"] == output["mm_placeholders"]
+
+
+@pytest.mark.parametrize(
+    "grid,shape",
+    [
+        ([1], (5, 8)),
+        ([1.0, 2.0], (5, 8)),
+        ([1, 0], (3, 8)),
+        ([1, 1022], (1025, 8)),
+        ([1, 2], (5, 7)),
+        ([1, 2], (4, 8)),
+        ([1, 2], (1, 5, 8)),
+    ],
+)
+def test_image_grid_validation_before_slicing(image_processor, grid, shape):
+    data = {"llm_grid": torch.tensor([grid]), "image_embeds": torch.empty(shape)}
+    with pytest.raises(ValueError, match="llm_grid"):
+        image_processor.info.parse_mm_data({"image": data})
+
+
+def test_image_rows_cannot_cross_uuid_boundaries(image_processor):
+    items = [{"llm_grid": [1, 2], "image_embeds": torch.empty(n, 8)} for n in (4, 6)]
+    with pytest.raises(ValueError, match="image_embeds"):
+        _get_embeds_data("image", items, image_processor)
+
+
+def test_amd_image_rows_and_delimiters():
+    from vllm.models.deepseek_v4_1.amd.vl_model import DeepseekV41ForCausalLM as AmdVL
+
+    model = object.__new__(AmdVL)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(vision_patch_size=1)
+    model.use_data_parallel = False
+    model.image_start, model.image_newline, model.image_end = torch.arange(3.0).reshape(
+        3, 1
+    )
+    model.aligner = SimpleNamespace(w1=SimpleNamespace(weight=torch.empty(1)))
+    model._encode_image = lambda patches, h, w: patches[:, 0, 0, 0].view(-1, 1)
+    grid = torch.tensor([[1, 2], [1, 1]])
+    spans = model.embed_multimodal(
+        patches=torch.arange(3.0, 6.0).reshape(3, 1, 1, 1).expand(-1, 3, -1, -1),
+        llm_grid=grid,
+        vit_grid=grid,
+        types=torch.cat([image_token_types(1, 2), image_token_types(1, 1)]),
+    )
+    assert [s.flatten().tolist() for s in spans] == [[0, 3, 4, 1, 2], [0, 5, 1, 2]]
+    torch.testing.assert_close(
+        model.embed_multimodal(image_embeds=torch.cat(spans), llm_grid=grid), spans
+    )

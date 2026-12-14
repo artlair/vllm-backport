@@ -586,6 +586,12 @@ class MultiModalDataParser:
             if role == "metadata"
         }
 
+    def validate_embedding_item(
+        self, modality: str, item: Mapping[str, torch.Tensor]
+    ) -> None:
+        """Check one embedding before merging removes per-item boundaries."""
+        return
+
     def embedding_field_sets(self, modality: str) -> tuple[set[str], set[str]]:
         """`modality`'s (required, optional) fields for this deployment.
 
@@ -734,7 +740,7 @@ class MultiModalDataParser:
         ]
 
         data_items = [
-            np.ascontiguousarray(item)
+            item.copy(order="C")
             if isinstance(item, np.ndarray)
             and any(stride < 0 for stride in item.strides)
             else item

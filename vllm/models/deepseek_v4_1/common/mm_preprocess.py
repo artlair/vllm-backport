@@ -60,8 +60,7 @@ _NORMALIZE_LUT = (
 
 # The checkpoint tokenizer's id for IMAGE_PLACEHOLDER (the config's
 # ``image_token_id``). Every image-span position carries this id, exactly
-# like the reference; the MoE router detects image tokens as the range
-# [IMAGE_SENTINEL_BASE_ID, IMAGE_SENTINEL_BASE_ID + 5).
+# like the reference. Adjacent reserved ids use the text router.
 IMAGE_SENTINEL_BASE_ID = 129264
 
 
@@ -295,9 +294,11 @@ def _get_image_fields(
     llm_grid = inputs.get("llm_grid")
     empty = torch.empty(0, dtype=torch.long)
     patch_sizes = empty if vit_grid is None else vit_grid.prod(-1)
-    span_sizes = (
-        empty if llm_grid is None else llm_grid[:, 0] * (llm_grid[:, 1] + 1) + 2
-    )
+    if llm_grid is None:
+        span_sizes = empty
+    else:
+        heights, widths = llm_grid.long().unbind(-1)
+        span_sizes = heights * (widths + 1) + 2
     return {
         "patches": MultiModalFieldConfig.flat_from_sizes("image", patch_sizes),
         "vit_grid": MultiModalFieldConfig.batched("image", keep_on_cpu=True),
@@ -314,8 +315,56 @@ class DeepseekV4VLMultiModalDataParser(MultiModalDataParser):
         "image": {"image_embeds": "values", "llm_grid": "metadata"},
     }
 
+    def __init__(self, *, max_image_tokens: int, **kwargs):
+        super().__init__(**kwargs)
+        self.max_image_tokens = max_image_tokens
+
+    def validate_embedding_item(
+        self, modality: str, item: Mapping[str, torch.Tensor]
+    ) -> None:
+        if modality == "image":
+            self._validate_images(item, single=True)
+
+    def _validate_images(
+        self, data: Mapping[str, torch.Tensor], *, single: bool
+    ) -> None:
+        grid = data.get("llm_grid")
+        if (
+            not isinstance(grid, torch.Tensor)
+            or grid.dtype
+            not in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+            or grid.ndim != (1 if single else 2)
+            or grid.shape[-1] != 2
+            or grid.numel() == 0
+        ):
+            raise ValueError("llm_grid must contain one integer pair per image")
+        rows = 0
+        for height, width in grid.reshape(-1, 2).tolist():
+            size = num_image_tokens(height, width)
+            if height <= 0 or width <= 0 or size > self.max_image_tokens:
+                raise ValueError(
+                    "llm_grid must be positive and fit the image token budget"
+                )
+            rows += size
+        if "image_embeds" not in data and self.allow_missing_mm_embeddings:
+            return
+        embeds = data.get("image_embeds")
+        if (
+            not isinstance(embeds, torch.Tensor)
+            or embeds.ndim != 2
+            or embeds.shape[0] != rows
+            or (
+                self.expected_hidden_size is not None
+                and embeds.shape[1] != self.expected_hidden_size
+            )
+        ):
+            raise ValueError(
+                f"image_embeds must match llm_grid ({rows} rows) and hidden size"
+            )
+
     def _parse_image_data(self, data):
         if isinstance(data, dict):
+            self._validate_images(data, single=False)
             required, optional = self.embedding_field_sets("image")
             return DictEmbeddingItems(
                 data,
@@ -346,6 +395,7 @@ class DeepseekV4VLProcessingInfo(BaseProcessingInfo):
 
     def get_data_parser(self) -> DeepseekV4VLMultiModalDataParser:
         return DeepseekV4VLMultiModalDataParser(
+            max_image_tokens=self.get_hf_config().vision_max_n_token,
             expected_hidden_size=self._get_expected_hidden_size(),
             allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
         )

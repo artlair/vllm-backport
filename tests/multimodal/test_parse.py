@@ -38,11 +38,14 @@ def test_image_size_hwc_chw(image):
     assert items.get_image_size(0) == (W, H)
 
 
-@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize(
+    "axis,shape",
+    [(0, (H, W, 3)), (1, (H, W, 3)), (2, (H, W, 3)), (0, (1, W, 3)), (1, (H, 1, 3))],
+)
 @pytest.mark.skip_global_cleanup
-def test_parse_image_normalizes_negative_strides(axis):
+def test_parse_image_normalizes_negative_strides(axis, shape):
     """Flipped NumPy images are contiguous before reaching HF processors."""
-    image = np.arange(H * W * 3, dtype=np.uint8).reshape(H, W, 3)
+    image = np.arange(np.prod(shape), dtype=np.uint8).reshape(shape)
     flipped = np.flip(image, axis=axis)
 
     items = MultiModalDataParser().parse_mm_data({"image": flipped})["image"]
