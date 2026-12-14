@@ -173,7 +173,7 @@ def test_retained_gather_excludes_captured_scratch(monkeypatch) -> None:
         assert torch.all(reused == 42).item() == safe
 
 
-def test_empty_views_on_fresh_workspace():
+def test_empty_views_on_fresh_workspace() -> None:
     manager = workspace.WorkspaceManager(torch.device("cpu"), num_lanes=2)
     empty, intact = manager.get_retained("kv", (0, 16), torch.bfloat16)
     assert not intact and empty.shape == (0, 16)
@@ -183,7 +183,7 @@ def test_empty_views_on_fresh_workspace():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph required")
-def test_retained_view_written_during_capture_is_never_reused(monkeypatch):
+def test_retained_view_written_during_capture_is_never_reused(monkeypatch) -> None:
     monkeypatch.setattr(torch_utils, "_current_stream_tls", threading.local())
     manager = workspace.WorkspaceManager(torch.device("cuda"))
     manager.get_simultaneous(((1024,), torch.uint8))
