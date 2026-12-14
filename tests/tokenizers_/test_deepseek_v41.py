@@ -1057,3 +1057,36 @@ def test_scale_out_interleaved_tool_media(render_with_media):
         (255, 0, 0),
         (0, 0, 255),
     ]
+
+
+def test_inline_anthropic_tool_results_join_adjacent_text_only(render_with_media):
+    result = _anthropic_image_result("red")
+    result["content"] = [
+        {"type": "text", "text": "first"},
+        {"type": "text", "text": "caption"},
+        result["content"][2],
+        {"type": "text", "text": "second"},
+        {"type": "text", "text": ""},
+        {"type": "text", "text": "caption"},
+    ]
+    request = AnthropicMessagesRequest(
+        model="test",
+        max_tokens=128,
+        messages=[
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "red", "name": "chart", "input": {}}
+                ],
+            },
+            {"role": "user", "content": [result]},
+        ],
+    )
+    chat = AnthropicServingMessages.to_chat_completion_request(
+        request, inline_tool_images=True
+    )
+    _, text = render_with_media(chat.messages)
+    assert (
+        f"<tool_result>first\ncaption\n\n{IMAGE_PLACEHOLDER}"
+        "\n\nsecond\n\ncaption</tool_result>" in text
+    )

@@ -10,6 +10,8 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncGenerator
+from itertools import groupby
+from operator import itemgetter
 from typing import Any
 
 import jinja2
@@ -468,7 +470,16 @@ class AnthropicServingMessages(OpenAIServingChat):
         elif inline_tool_images:
             # V4.1 reorders results by call id. Keep references, captions and
             # images in their original order within the corresponding result.
-            tool_content = parts or ""
+            # Anthropic joins adjacent text with one newline. Leave media
+            # and references as separate parts for the V4.1 renderer.
+            inline_parts: list[dict[str, Any]] = []
+            for kind, group in groupby(parts, key=itemgetter("type")):
+                if kind == "text":
+                    text = "\n".join(part["text"] for part in group)
+                    inline_parts.append({"type": "text", "text": text})
+                else:
+                    inline_parts.extend(group)
+            tool_content = inline_parts or ""
         else:
             images = [part for part in parts if part["type"] == "image_url"]
             refs = [part for part in parts if part["type"] == "tool_reference"]
