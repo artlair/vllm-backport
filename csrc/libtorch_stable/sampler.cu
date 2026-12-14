@@ -331,7 +331,8 @@ __device__ bool processHistogramStep(
     const uint32_t threadExcl = interPrefix + (winc - packed);
 
     if (isDef) {
-      const int dstIdx = foundBase + defRun + static_cast<int>(threadExcl >> 16);
+      const int dstIdx =
+          foundBase + defRun + static_cast<int>(threadExcl >> 16);
       if constexpr (mergeBlocks) {
         smemOutput[dstIdx] = indices[procIdx];
       } else if constexpr (multipleBlocksPerRow) {
@@ -635,9 +636,9 @@ template <int kNumThreadsPerBlock, bool useRadixSort,
           bool multipleBlocksPerRow = false, bool mergeBlocks = false>
 static __global__ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecode(
     const float* logits, const int* seqLens, int* outIndices, int stride0,
-    int stride1, const int topK, int next_n, int seqLensIs2D = 0,
+    int stride1, const int topK, int next_n, int perRowLengths = 0,
     float* outLogits = nullptr, const int numBlocksToMerge = 0,
-    const int* indices = nullptr) {
+    const int* indices = nullptr, int* rowOutIndices = nullptr) {
   // The number of bins in the histogram.
   static constexpr int kNumBins = 2048;
 
@@ -648,27 +649,31 @@ static __global__ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecode(
   int rowStart = 0;
   int batch_idx = rowIdx / next_n;
   int next_n_idx = rowIdx % next_n;
-  // seqLensIs2D=0: 1D seqLens — all rows in a batch share the same seq_len;
-  //               kernel computes per-row effective length via offset.
-  // seqLensIs2D=1: 2D seqLens — each logit row has its own pre-computed
-  //               effective length (flat index rowIdx = b*next_n + j maps
-  //               directly to seqLens[b, j] in C-contiguous layout).
-  int seq_len = seqLensIs2D ? seqLens[rowIdx] : seqLens[batch_idx];
-  int rowEnd =
-      seqLensIs2D ? max(0, seq_len) : max(0, seq_len - next_n + next_n_idx + 1);
+  // One length per row, or one per request with offsets derived below.
+  int seq_len = perRowLengths ? seqLens[rowIdx] : seqLens[batch_idx];
+  int rowEnd = perRowLengths ? max(0, seq_len)
+                             : max(0, seq_len - next_n + next_n_idx + 1);
 
   // Local pointers to this block
   if constexpr (!multipleBlocksPerRow && !mergeBlocks) {
     outIndices += static_cast<int64_t>(rowIdx) * topK;
   } else if constexpr (multipleBlocksPerRow) {
-    const auto blockSize = rowEnd / gridDim.y;  // 16384 / 2 = 8192
-    rowStart = blockSize * blockIdx.y;          // 8192 * 1 = 8192
-    rowEnd = gridDim.y == blockIdx.y + 1 ? rowEnd : rowStart + blockSize;
-    outIndices +=
-        static_cast<int64_t>(rowIdx) * gridDim.y * topK + blockIdx.y * topK;
     outLogits +=
         static_cast<int64_t>(rowIdx) * gridDim.y * topK + blockIdx.y * topK;
+    if (rowEnd <= topK) {
+      // Split blocks would pad to k with -FLT_MAX, which serializes the merge.
+      // Block 0 writes the row's indices to the output instead.
+      if (blockIdx.y > 0) return;
+      outIndices = rowOutIndices + static_cast<int64_t>(rowIdx) * topK;
+    } else {
+      const auto blockSize = rowEnd / gridDim.y;  // 16384 / 2 = 8192
+      rowStart = blockSize * blockIdx.y;          // 8192 * 1 = 8192
+      rowEnd = gridDim.y == blockIdx.y + 1 ? rowEnd : rowStart + blockSize;
+      outIndices +=
+          static_cast<int64_t>(rowIdx) * gridDim.y * topK + blockIdx.y * topK;
+    }
   } else if constexpr (mergeBlocks) {
+    if (rowEnd <= topK) return;
     rowEnd = numBlocksToMerge * topK;
     indices += static_cast<int64_t>(rowIdx) * numBlocksToMerge * topK;
     outIndices += static_cast<int64_t>(rowIdx) * topK;
@@ -693,15 +698,15 @@ template <int kNumThreadsPerBlock, bool mergeBlocks = false>
 static __global__
 __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecodeDeviceLengthAware(
     const float* logits, const int* seqLens, int* outIndices, int stride0,
-    int stride1, const int topK, int next_n, int seqLensIs2D = 0,
+    int stride1, const int topK, int next_n, int perRowLengths = 0,
     float* outLogits = nullptr, const int* indices = nullptr) {
   static constexpr int kNumBins = 2048;
   int rowIdx = blockIdx.x;
   int batch_idx = rowIdx / next_n;
   int next_n_idx = rowIdx % next_n;
-  int seq_len = seqLensIs2D ? seqLens[rowIdx] : seqLens[batch_idx];
-  int rowEnd =
-      seqLensIs2D ? max(0, seq_len) : max(0, seq_len - next_n + next_n_idx + 1);
+  int seq_len = perRowLengths ? seqLens[rowIdx] : seqLens[batch_idx];
+  int rowEnd = perRowLengths ? max(0, seq_len)
+                             : max(0, seq_len - next_n + next_n_idx + 1);
   const int activeBlocks = rowEnd >= kGfx950C4ATwoSplitMinRowLength
                                ? kGfx950C4ALongRowNumBlocks
                                : kGfx950C4AShortRowNumBlocks;
@@ -780,6 +785,9 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
                           const torch::stable::Tensor& seqLens,
                           torch::stable::Tensor& indices, int64_t numRows,
                           int64_t stride0, int64_t stride1, int64_t topK) {
+  STD_TORCH_CHECK(topK > 0 && topK <= 8192,
+                  "top_k_per_row_decode: topK must be in [1, 8192], got ",
+                  topK);
   constexpr int kSortingAlgorithmThreshold = 12288;
   constexpr int kSplitWorkThreshold = 200 * 1000;
   constexpr int kNumThreadsPerBlock = 512;
@@ -788,10 +796,10 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
   const cudaStream_t stream = get_current_cuda_stream();
   const auto numColumns = logits.size(1);
 
-  // True if seqLens is 2D (B, next_n): each logit row has its own pre-computed
-  // effective seq_len. False if seqLens is 1D (B,): all rows in a batch share
-  // the same seq_len and the kernel computes the per-row offset itself.
-  int seqLensIs2D = seqLens.dim() == 2 ? 1 : 0;
+  // True if seqLens holds one effective length per logit row, false if it
+  // holds one per request and the kernel derives the per-row offsets. A
+  // (B, 1) tensor is per-request despite its rank, so count the elements.
+  int perRowLengths = seqLens.numel() == numRows ? 1 : 0;
 
   if (numColumns < kSortingAlgorithmThreshold) {
     // Use insertion sort
@@ -800,7 +808,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
             logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
             indices.mutable_data_ptr<int>(), static_cast<int>(stride0),
             static_cast<int>(stride1), static_cast<int>(topK),
-            static_cast<int>(next_n), seqLensIs2D);
+            static_cast<int>(next_n), perRowLengths);
   } else if (numColumns < kSplitWorkThreshold) {
     // From this threshold, use radix sort instead
     vllm::topKPerRowDecode<kNumThreadsPerBlock, true>
@@ -808,7 +816,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
             logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
             indices.mutable_data_ptr<int>(), static_cast<int>(stride0),
             static_cast<int>(stride1), static_cast<int>(topK),
-            static_cast<int>(next_n), seqLensIs2D);
+            static_cast<int>(next_n), perRowLengths);
   } else {
     // Long sequences are run in two steps
 #ifdef USE_ROCM
@@ -835,7 +843,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
               logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
               outIndicesAux.mutable_data_ptr<int>(), static_cast<int>(stride0),
               static_cast<int>(stride1), static_cast<int>(topK),
-              static_cast<int>(next_n), seqLensIs2D,
+              static_cast<int>(next_n), perRowLengths,
               outLogitsAux.mutable_data_ptr<float>());
       constexpr int kNumThreadsPerBlockMerge = 1024;
       vllm::topKPerRowDecodeDeviceLengthAware<kNumThreadsPerBlockMerge, true>
@@ -844,7 +852,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
               outLogitsAux.const_data_ptr<float>(),
               seqLens.const_data_ptr<int>(), indices.mutable_data_ptr<int>(),
               multipleBlocksPerRowConfig * topK, 1, static_cast<int>(topK),
-              static_cast<int>(next_n), seqLensIs2D, nullptr,
+              static_cast<int>(next_n), perRowLengths, nullptr,
               outIndicesAux.const_data_ptr<int>());
       return;
     }
@@ -881,8 +889,9 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
               logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
               outIndicesAux.mutable_data_ptr<int>(), static_cast<int>(stride0),
               static_cast<int>(stride1), static_cast<int>(topK),
-              static_cast<int>(next_n), seqLensIs2D,
-              outLogitsAux.mutable_data_ptr<float>());
+              static_cast<int>(next_n), perRowLengths,
+              outLogitsAux.mutable_data_ptr<float>(), 0, nullptr,
+              indices.mutable_data_ptr<int>());
     } else {
       vllm::topKPerRowDecode<kNumThreadsPerBlock, true, true>
           <<<dim3(numRows, multipleBlocksPerRowConfig), kNumThreadsPerBlock,
@@ -890,8 +899,9 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
               logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
               outIndicesAux.mutable_data_ptr<int>(), static_cast<int>(stride0),
               static_cast<int>(stride1), static_cast<int>(topK),
-              static_cast<int>(next_n), seqLensIs2D,
-              outLogitsAux.mutable_data_ptr<float>());
+              static_cast<int>(next_n), perRowLengths,
+              outLogitsAux.mutable_data_ptr<float>(), 0, nullptr,
+              indices.mutable_data_ptr<int>());
     }
 
     constexpr int kNumThreadsPerBlockMerge = 1024;
@@ -899,7 +909,7 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
         <<<numRows, kNumThreadsPerBlockMerge, topK * sizeof(int32_t), stream>>>(
             outLogitsAux.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
             indices.mutable_data_ptr<int>(), multipleBlocksPerRowConfig * topK,
-            1, static_cast<int>(topK), static_cast<int>(next_n), seqLensIs2D,
+            1, static_cast<int>(topK), static_cast<int>(next_n), perRowLengths,
             nullptr, multipleBlocksPerRowConfig,
             outIndicesAux.const_data_ptr<int>());
   }

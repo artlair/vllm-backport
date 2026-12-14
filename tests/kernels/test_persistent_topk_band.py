@@ -142,10 +142,13 @@ def _assert_matches_torch(logits, lengths, out, k):
 
 @requires_cuda
 @pytest.mark.parametrize("num_rows", [16, 48])
+@pytest.mark.parametrize("negative", [False, True])
+@pytest.mark.parametrize("topk", [512, 2048])
 @torch.inference_mode()
-def test_persistent_topk_positive_nan_ordering_matches_torch(num_rows: int) -> None:
+def test_persistent_topk_nan_ordering_matches_torch(
+    num_rows: int, negative: bool, topk: int
+) -> None:
     live_len = 65536
-    topk = 2048
     gen = torch.Generator(device="cuda").manual_seed(0)
     logits = torch.randn((num_rows, live_len), generator=gen, device="cuda")
     positions = (
@@ -155,6 +158,8 @@ def test_persistent_topk_positive_nan_ordering_matches_torch(num_rows: int) -> N
     )
     n_nan, n_big = topk // 4, topk // 8
     logits.scatter_(1, positions[:, :n_nan], float("nan"))
+    if negative:
+        logits.view(torch.int32).scatter_(1, positions[:, :n_nan], -1)
     logits.scatter_(1, positions[:, n_nan : n_nan + n_big], float("inf"))
     logits.scatter_(
         1,

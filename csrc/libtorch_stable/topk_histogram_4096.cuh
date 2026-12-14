@@ -73,7 +73,11 @@ __device__ __forceinline__ auto convert_to_uint32_v2(float x) -> uint32_t {
   // an FP expression that canonicalizes NaNs.
   uint32_t bits;
   asm("mov.b32 %0, %1;" : "=r"(bits) : "f"(x));
-  return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+  // CUDA FP16 conversion drops the NaN sign. Keep both NaN signs above
+  // +inf in the full key as well, matching the coarse histogram.
+  return static_cast<int32_t>(bits) > static_cast<int32_t>(0xFF800000u)
+             ? (bits | 0x80000000u)
+             : ~bits;
 }
 
 // Converts each score to a 12-bit bin (FP16 sign-magnitude -> top 12 bits ->
@@ -466,7 +470,7 @@ __device__ void histogram_4096_topk(const float* __restrict__ scores,
   const auto [thr_bin, num_above, num_equal] = smem->match;
   const bool need_tie = (num_equal + num_above > TopK);
 
-  uint32_t exact_thr = 0;  // full ordered key of the k-th value
+  uint32_t exact_thr = 0;                 // full ordered key of the k-th value
   uint32_t tie_slots = TopK - num_above;  // slots for key == exact_thr
 
   if (need_tie) {
@@ -587,9 +591,8 @@ __device__ void histogram_4096_topk(const float* __restrict__ scores,
       }
     }
 
-    const uint32_t packed =
-        (static_cast<uint32_t>(__popc(def_bits)) << 16) |
-        static_cast<uint32_t>(__popc(tie_bits));
+    const uint32_t packed = (static_cast<uint32_t>(__popc(def_bits)) << 16) |
+                            static_cast<uint32_t>(__popc(tie_bits));
     const uint32_t winc = warp_inclusive_sum(lane_id, packed);
     if (lane_id == kWarpSize - 1) smem->warp_sum[warp_id] = winc;
     __syncthreads();
