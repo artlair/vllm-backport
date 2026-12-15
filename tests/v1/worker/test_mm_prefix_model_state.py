@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""V2 multimodal attention on PP stages with and without an encoder."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from vllm.config.compilation import CUDAGraphMode
+from vllm.models.deepseek_v4_1.nvidia.model_state import DeepseekV41ModelState
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
+from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+
+WINDOW = 128
+BLOCK_SIZE = 64
+
+
+def _state(first_rank, *, vision=True, clamp=True, device="cpu", **hf_kwargs):
+    hf = SimpleNamespace(
+        sliding_window=WINDOW,
+        vision_n_layers=int(vision),
+        vision_max_n_token=1024,
+        mm_prefix_clamp_sliding_window=clamp,
+        **hf_kwargs,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=hf,
+            hf_text_config=hf,
+            max_model_len=1024,
+            get_inputs_embeds_size=Mock(return_value=4),
+            get_sliding_window=Mock(return_value=WINDOW),
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            uses_mrope=False,
+            enable_prompt_embeds=False,
+            is_mm_prefix_lm=vision,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=1024),
+        observability_config=None,
+        speculative_config=None,
+    )
+    model = SimpleNamespace(token_lookback_depth=0)
+    cache = EncoderCache() if first_rank and vision else None
+    return DeepseekV41ModelState(config, model, cache, torch.device(device))
+
+
+def _add(state, index, req_id, *positions):
+    features = [
+        MultiModalFeatureSpec(None, "image", str(i), pos)
+        for i, pos in enumerate(positions)
+    ]
+    if state.supports_mm_inputs:
+        state.encoder_cache.add_request(req_id, features)
+    state.add_request(index, SimpleNamespace(req_id=req_id, mm_features=features))
+
+
+def _prepare(state, req_ids, query_len, *, context=0, builder=None):
+    device = state.device
+    n = len(req_ids)
+    tokens = n * query_len
+    batch = InputBatch.make_dummy(n, tokens, InputBuffers(n, tokens, device))
+    batch.req_ids = req_ids
+    batch.is_prefilling_np.fill(True)
+    batch.seq_lens += context
+    batch.seq_lens_cpu_upper_bound += context
+    blocks = (context + query_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+    table = torch.arange(n * blocks, dtype=torch.int32, device=device).view(n, blocks)
+    slots = torch.arange(tokens, device=device).view(1, tokens) + context
+    group = Mock(layer_names=["swa"])
+    group.get_metadata_builder.return_value = builder or Mock()
+    metadata = state.prepare_attn(
+        batch,
+        CUDAGraphMode.NONE,
+        (table,),
+        slots,
+        [[group]],
+        SimpleNamespace(kv_cache_groups=[group]),
+    )
+    if builder is not None:
+        return metadata["swa"]
+    build = group.get_metadata_builder.return_value.build
+    return build.call_args.kwargs["common_attn_metadata"].mm_req_doc_ranges
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("first_rank", [True, False])
+def test_mm_ranges_follow_request_across_batches_and_reuse(first_rank):
+    state = _state(first_rank)
+    _add(state, 0, "images", PlaceholderRange(2, 274), PlaceholderRange(276, 274))
+    _add(state, 1, "text")
+    spans = [(2, 275), (276, 549)]
+    assert _prepare(state, ["text", "images"], 276) == {0: [], 1: spans}
+    assert _prepare(state, ["images"], 274, context=276) == {0: spans}
+
+    state.remove_request("images")
+    # Dummy batches may contain IDs without a live request.
+    assert _prepare(state, ["images"], 7) == {0: []}
+    _add(state, 0, "images", PlaceholderRange(2, 5))
+    assert _prepare(state, ["images"], 7) == {0: [(2, 6)]}
+    state.remove_request("images")
+    _add(state, 0, "images")
+    assert _prepare(state, ["images"], 7) == {0: []}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("hf_kwargs", "expected"),
+    [
+        ({"mm_prefix_span_leading_pad_modulus": 2}, [(3, 7)]),
+        ({}, [(4, 6)]),
+    ],
+)
+def test_aligned_image_block_or_embed_mask(hf_kwargs, expected):
+    state = _state(False, **hf_kwargs)
+    mask = torch.tensor([False, False, True, True, True, False], device="cpu")
+    _add(state, 0, "image", PlaceholderRange(2, 6, is_embed=mask))
+    assert _prepare(state, ["image"], 8) == {0: expected}
+
+
+@pytest.mark.cpu_test
+def test_unclamped_window_and_text_only_model():
+    state = _state(True, clamp=False)
+    _add(state, 0, "images", PlaceholderRange(0, 128), PlaceholderRange(128, 129))
+    assert _prepare(state, ["images"], 257) == {0: [(0, 127)]}
+
+    state = _state(False, vision=False)
+    _add(state, 0, "text")
+    assert _prepare(state, ["text"], 7) is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("first_rank", [True, False])
+@pytest.mark.parametrize("length", [5, 274])
+def test_v41_sparse_swa_sees_entire_image_on_each_pp_stage(first_rank, length):
+    state = _state(first_rank, device="cuda")
+    spec = SlidingWindowMLASpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.bfloat16,
+        sliding_window=WINDOW,
+        cache_dtype_str="auto",
+        model_version="deepseek_v4",
+    )
+    builder = DeepseekSparseSWAMetadataBuilder(
+        spec, ["swa"], state.vllm_config, state.device
+    )
+    _add(
+        state,
+        0,
+        "images",
+        PlaceholderRange(2, length),
+        PlaceholderRange(2 + length, length),
+    )
+    first = _prepare(state, ["images"], 2 + length, builder=builder)
+    assert first.prefill_swa_lens[:3].tolist() == [1, 2, 2 + length]
+    second = _prepare(state, ["images"], length, context=2 + length, builder=builder)
+    assert second.prefill_swa_lens[0].item() == min(WINDOW, 3 + length) + length - 1
