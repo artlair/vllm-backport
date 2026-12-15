@@ -7587,8 +7587,7 @@ def test_mm_prefill_replay_requires_full_prompt_fit(reverse):
     assert (a.num_preemptions, b.num_preemptions) == (1, 0)
 
 
-@pytest.mark.parametrize("rome", [False, True])
-def test_mm_prefill_no_replay_releases_one_covered_turn(monkeypatch, rome):
+def _create_turn_scheduler(monkeypatch, *, rome):
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
     monkeypatch.setattr(
         "vllm.config.parallel.current_platform.device_count", lambda: 24
@@ -7617,14 +7616,39 @@ def test_mm_prefill_no_replay_releases_one_covered_turn(monkeypatch, rome):
         scheduler.num_lookahead_tokens = scheduler.vllm_config.num_lookahead_tokens
         scheduler.skip_idle_steps = True
 
+    return scheduler
+
+
+@pytest.mark.parametrize(
+    "rome,history",
+    [
+        (False, "simple"),
+        (True, "simple"),
+        (True, "cold"),
+        (True, "primed"),
+        (True, "shared"),
+    ],
+)
+def test_mm_prefill_no_replay_releases_one_covered_turn(monkeypatch, rome, history):
+    scheduler = _create_turn_scheduler(monkeypatch, rome=rome)
     size = 274 if rome else 576
-    a = _image_turn("a", 0, "px", size=size)
-    b = _image_turn("b", 0, "xy", size=size)
+    if history in ("primed", "shared"):
+        prime = _image_turn("prime", 0, "xy", size=size, resumable=False)
+        scheduler.add_request(prime)
+        _drive_image_turns(scheduler, prime)
+    left, right = ("px", "xy") if history == "simple" else ("xpx", "yqy")
+    prior_tokens = len(left) * size
+    a = _image_turn("a", 0, left, size=size)
+    b = _image_turn("b", 0, right, size=size)
     for req in (a, b):
         scheduler.add_request(req)
         first = scheduler.schedule()
-        assert first.num_scheduled_tokens == {req.request_id: 2 * size}
+        assert req.num_computed_tokens == prior_tokens
         _model_output(scheduler, first, [[42]])
+    if history == "shared":
+        peer = _image_turn("peer", 0, "y", size=size)
+        scheduler.add_request(peer)
+        _model_output(scheduler, scheduler.schedule(), [[42]])
     _queue_final_turn(
         scheduler, _image_turn("a", 0, "123456" if rome else "z", size=size)
     )
@@ -7635,9 +7659,14 @@ def test_mm_prefill_no_replay_releases_one_covered_turn(monkeypatch, rome):
     # if one old image becomes reclaimable, with the prior KV intact.
     cache = scheduler.encoder_cache_manager
     kv = scheduler.kv_cache_manager
+    if history == "cold":
+        # Cold dedup only pins the first occurrence, which has expired.
+        assert not cache.request_cached_ids
+        _drive_image_turns(scheduler, a, b)
+        return
     before = {}
     for req in (a, b):
-        assert cache.get_cached_input_ids(req) == {1}
+        assert cache.get_cached_input_ids(req) == {len(left) - 1}
         assert req.num_prompt_tokens > scheduler.max_num_scheduled_tokens
         before[req] = (list(req.all_token_ids), kv.get_block_ids(req.request_id))
         assert all(before[req][1])
@@ -7651,13 +7680,64 @@ def test_mm_prefill_no_replay_releases_one_covered_turn(monkeypatch, rome):
     assert cache.num_freeable_slots == freeable + size
     assert sorted(len(cache.get_cached_input_ids(r)) for r in (a, b)) == [0, 1]
     assert len(cache.freeable.keys() & {"x", "y"}) == 1
+    if history == "shared":
+        assert cache.cached["y"] == {"b", "peer"}
+        assert "x" in cache.freeable
     for req in (a, b):
         prompt, blocks = before[req]
         assert req.status == RequestStatus.WAITING
-        assert req.num_computed_tokens == 2 * size
+        assert req.num_computed_tokens == prior_tokens
         assert req.prompt_token_ids == list(req.all_token_ids) == prompt
         assert kv.get_block_ids(req.request_id) == blocks
         assert req.num_preemptions == 0
+    _drive_image_turns(scheduler, a, b)
+    assert a.num_preemptions == b.num_preemptions == 0
+    if history == "shared":
+        assert cache.cached["y"] == {"peer"}
+        scheduler.add_request(_image_turn("peer", 1, resumable=False))
+    assert not cache.request_cached_ids
+
+
+@pytest.mark.parametrize("primed", [False, True])
+def test_mm_prefill_shared_prior_pin_does_not_reject_a_fitting_turn(
+    monkeypatch, primed
+):
+    scheduler = _create_turn_scheduler(monkeypatch, rome=True)
+    if primed:
+        prime = _image_turn("prime", 0, "xy", size=274, resumable=False)
+        scheduler.add_request(prime)
+        _drive_image_turns(scheduler, prime)
+    a = _image_turn("a", 0, "xpx", size=274)
+    b = _image_turn("b", 0, "zqx", size=274)
+    for req in (a, b):
+        scheduler.add_request(req)
+        _model_output(scheduler, scheduler.schedule(), [[42]])
+    cache = scheduler.encoder_cache_manager
+    assert cache.cached["x"] == ({"a", "b"} if primed else {"b"})
+    _queue_final_turn(scheduler, _image_turn("a", 0, "1234567", size=274))
+    _queue_final_turn(scheduler, _image_turn("b", 0, "abcdefg", size=274))
+    # Seven new images fit alone. Charging even one previous-turn X
+    # would make 2192 slots and cause a false admission error.
+    blocks = {r: scheduler.kv_cache_manager.get_block_ids(r.request_id) for r in (a, b)}
+    if primed:
+        # A's PP cadence opens one step before B's. Dropping A's reference
+        # must leave B's pin intact until B can resume.
+        for _ in range(8):
+            step = scheduler.schedule()
+            assert not step.num_scheduled_tokens
+            assert not scheduler.admission_error_reqs
+            _model_output(scheduler, step, [])
+            if cache.cached["x"] == {"b"}:
+                break
+        assert cache.cached["x"] == {"b"}
+        assert "x" not in cache.freeable
+        assert cache.get_cached_input_ids(b) == {2}
+        assert not cache.get_cached_input_ids(a)
+        for req in (a, b):
+            assert (
+                scheduler.kv_cache_manager.get_block_ids(req.request_id) == blocks[req]
+            )
+            assert req.num_computed_tokens == 822
     _drive_image_turns(scheduler, a, b)
     assert a.num_preemptions == b.num_preemptions == 0
     assert not cache.request_cached_ids
@@ -7679,6 +7759,7 @@ def test_mm_prefill_no_replay_releases_one_covered_turn(monkeypatch, rome):
         "shared",
         "repeated",
         "repeated_pins",
+        "queued_repeat",
         "not_ready",
     ],
 )
@@ -7697,7 +7778,11 @@ def test_mm_prefill_no_replay_preserves_unsafe_pins(guard):
     if guard == "unfinished_turn":
         stream.num_computed_tokens -= 1
     next_image = "y" if guard in ("repeated", "repeated_pins") else "z"
-    _queue_final_turn(scheduler, _image_turn("s", 0, next_image))
+    if guard == "queued_repeat":
+        scheduler.add_request(_image_turn("s", 0, next_image))
+        _queue_final_turn(scheduler, _image_turn("s", 0, "y"))
+    else:
+        _queue_final_turn(scheduler, _image_turn("s", 0, next_image))
     cache = scheduler.encoder_cache_manager
     assert cache.get_cached_input_ids(stream) == {1}
     if guard == "in_flight":

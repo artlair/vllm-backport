@@ -636,10 +636,25 @@ class Scheduler(SchedulerInterface):
         # at or beyond the completed turn. Yield only its encoder pins,
         # keeping the computed prefix and its KV in place for the next step.
         for req in reversed(blocked):
-            if self._release_completed_turn_pins(req):
+            pins = self._covered_turn_pins(req)
+            if pins and self._turn_drained(req):
+                for i in pins:
+                    self._free_encoder_input(req, i)
                 return
 
-    def _release_completed_turn_pins(self, req: Request) -> bool:
+    def _turn_drained(self, req: Request) -> bool:
+        return (
+            not req.num_in_flight_tokens
+            and not req.num_output_placeholders
+            and not req.num_stale_output_tokens
+            and req.last_sched_seq <= self.processed_step_seq
+            and req.next_decode_eligible_step <= self.current_step
+        )
+
+    def _covered_turn_pins(
+        self, req: Request, *, allow_shared: bool = False
+    ) -> list[int]:
+        """Return the holder's pins only if every use is in the completed turn."""
         boundary = req.streaming_turn_start
         if (
             not req.resumable
@@ -649,36 +664,32 @@ class Scheduler(SchedulerInterface):
             or boundary is None
             or req.num_computed_tokens != boundary
             or boundary >= req.num_prompt_tokens
-            or req.num_in_flight_tokens
-            or req.num_output_placeholders
-            or req.num_stale_output_tokens
-            or req.last_sched_seq > self.processed_step_seq
-            or req.next_decode_eligible_step > self.current_step
         ):
-            return False
+            return []
 
         cache = self.encoder_cache_manager
         pins = cache.get_cached_input_ids(req)
         if not pins:
-            return False
-        # Validate the entire holder before dropping any reference. A shared
-        # identifier may still be needed at another position or by a peer.
+            return []
         keys = {req.mm_features[i].identifier for i in pins}
-        if len(keys) != len(pins):
-            return False
-        for i, feature in enumerate(req.mm_features):
-            if feature.identifier not in keys:
-                continue
-            pos = feature.mm_position
+        for key in keys:
+            refs = cache.cached.get(key)
             if (
-                i not in pins
-                or pos.offset + pos.length > boundary
-                or cache.cached.get(feature.identifier) != {req.request_id}
+                not refs
+                or req.request_id not in refs
+                or (not allow_shared and len(refs) > 1)
             ):
-                return False
-        for i in sorted(pins):
-            self._free_encoder_input(req, i)
-        return True
+                return []
+        # Earlier occurrences may have unpinned already. Check their
+        # positions and any future uses, including queued streaming input.
+        for feature in req.mm_features:
+            pos = feature.mm_position
+            if feature.identifier in keys and pos.offset + pos.length > boundary:
+                return []
+        for update in req.streaming_queue or ():
+            if update and any(f.identifier in keys for f in update.mm_features or ()):
+                return []
+        return sorted(pins)
 
     def _whole_mm_spans(
         self, request: Request, computed: int, plan: _EncoderReservation | None = None
@@ -715,14 +726,26 @@ class Scheduler(SchedulerInterface):
             yield start, end
 
     def _plan_whole_mm_prefill(
-        self, request: Request, computed: int, target_capacity: int
+        self,
+        request: Request,
+        computed: int,
+        target_capacity: int,
+        *,
+        release_prior_pins: bool = False,
     ) -> _EncoderReservation | None:
         """Plan whole images against an otherwise empty batch."""
+        pins = (
+            set()
+            if release_prior_pins
+            else self.encoder_cache_manager.get_cached_input_ids(request)
+        )
         # Joining a group can require an earlier group to release its pin
         # sooner. Each changed pass removes at least one split boundary.
         plan = _EncoderReservation(0, {}, {})
         while True:
-            updated = self._plan_encoder_steps(request, computed, target_capacity, plan)
+            updated = self._plan_encoder_steps(
+                request, computed, target_capacity, plan, pins
+            )
             if updated is None or updated.groups == plan.groups:
                 return updated
             plan = updated
@@ -733,6 +756,7 @@ class Scheduler(SchedulerInterface):
         computed: int,
         target_capacity: int,
         plan: _EncoderReservation,
+        pins: set[int],
     ) -> _EncoderReservation | None:
         """Simulate the current grouping without changing the live cache.
 
@@ -749,7 +773,7 @@ class Scheduler(SchedulerInterface):
         }
         # Identifier -> last pinned end position.
         pinned: dict[str, int] = {}
-        for i in cache.get_cached_input_ids(request):
+        for i in pins:
             key = features[i].identifier
             pos = features[i].mm_position
             pinned[key] = max(pinned.get(key, 0), pos.offset + pos.length)
@@ -1539,6 +1563,28 @@ class Scheduler(SchedulerInterface):
                         encoder_plan = self._plan_whole_mm_prefill(
                             request, num_computed_tokens, target_capacity
                         )
+                        if encoder_plan is None and request.resumable:
+                            # An old lookahead pin can make this turn appear
+                            # impossible. Retry without this request's pins
+                            # before rejecting. Peers keep their own references.
+                            covered = self._covered_turn_pins(
+                                request, allow_shared=True
+                            )
+                            if covered:
+                                encoder_plan = self._plan_whole_mm_prefill(
+                                    request,
+                                    num_computed_tokens,
+                                    target_capacity,
+                                    release_prior_pins=True,
+                                )
+                                if encoder_plan is not None:
+                                    if not self._turn_drained(request):
+                                        step_skipped_waiting.prepend_request(
+                                            request_queue.pop_request()
+                                        )
+                                        continue
+                                    for i in covered:
+                                        self._free_encoder_input(request, i)
                         if encoder_plan is None:
                             logger.error(
                                 "Request %s has an indivisible multimodal span "
