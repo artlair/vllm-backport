@@ -1943,6 +1943,87 @@ def test_mm_prefix_cache_revalidates_mixed_windows(split, evict, expected):
     assert long_ids[-4:] == original[2][end - 4 : end]
 
 
+@pytest.mark.parametrize("second_spec_type", ["sliding_window", "mamba"])
+def test_mm_prefix_cache_sparse_retention_boundaries(second_spec_type):
+    """Sparse retention keeps both resend and extension boundaries outside
+    partial images, and clamps shared-prefix junctions out of split images."""
+    config = make_kv_cache_config_hybrid_model(
+        block_size=64,
+        num_blocks=128,
+        sliding_window_blocks=2,
+        second_spec_type=second_spec_type,
+    )
+    config.disable_chunked_mm_input = True
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        hash_block_size=64,
+        retention_interval=0,
+    )
+
+    # Block-aligned prompt ending with an image: resend backs up to 256 while
+    # an extension reuses the entire image up to 512.
+    positions = [PlaceholderRange(256, 256)]
+    prompt = list(range(512))
+    seed = make_request("seed_aligned", prompt, 64, sha256, positions)
+    assert manager.allocate_slots(seed, len(prompt)) is not None
+    manager.free(seed)
+
+    resend = make_request("resend", prompt, 64, sha256, positions)
+    _, resend_hit, resend_boundary = manager.get_computed_blocks(resend)
+    assert (resend_hit, resend_boundary) == (256, 0)
+
+    extended = make_request(
+        "extended", prompt + list(range(512, 550)), 64, sha256, positions
+    )
+    _, ext_hit, ext_boundary = manager.get_computed_blocks(extended)
+    assert (ext_hit, ext_boundary) == (512, 0)
+
+    # When a sparse group only retained a later boundary, a sibling whose full
+    # attention hit lands inside an image clamps shared_prefix_boundary out of
+    # that image so subsequent replays can hit it.
+    split_positions = [PlaceholderRange(277, 274)]
+    long_tokens = list(range(1000, 1640))
+    long_seed = make_request("seed_long", long_tokens, 64, sha256, split_positions)
+    assert manager.allocate_slots(long_seed, len(long_tokens)) is not None
+    manager.free(long_seed)
+
+    sibling = make_request("sibling", long_tokens[:551], 64, sha256, split_positions)
+    _, sib_hit, sib_boundary = manager.get_computed_blocks(sibling)
+    assert (sib_hit, sib_boundary) == (0, 256)
+    sibling.shared_prefix_boundary = sib_boundary
+    assert manager.allocate_slots(sibling, len(sibling.prompt_token_ids)) is not None
+    manager.free(sibling)
+
+    follow_up = make_request(
+        "follow_up", long_tokens[:551], 64, sha256, split_positions
+    )
+    _, follow_hit, follow_boundary = manager.get_computed_blocks(follow_up)
+    assert (follow_hit, follow_boundary) == (256, 0)
+
+
+def test_mm_prefix_cache_backs_up_past_intervening_placeholder():
+    """Rounding down past an image must still check earlier items that straddle
+    the new boundary even if another image sits entirely in between."""
+    config = make_kv_cache_config(block_size=64, num_blocks=16)
+    config.disable_chunked_mm_input = True
+    manager = make_kv_cache_manager(config, max_model_len=2048, hash_block_size=64)
+    positions = [
+        PlaceholderRange(50, 20),
+        PlaceholderRange(70, 20),
+        PlaceholderRange(90, 100),
+    ]
+    tokens = list(range(190))
+    seed = make_request("seed", tokens, 64, sha256, positions)
+    assert manager.allocate_slots(seed, len(tokens)) is not None
+    manager.free(seed)
+
+    replay = make_request("replay", tokens, 64, sha256, positions)
+    blocks, hit, boundary = manager.get_computed_blocks(replay)
+    assert (hit, boundary) == (0, 0)
+    assert len(blocks.blocks[0]) == 0
+
+
 def test_cache_key_salting():
     """
     This tests that cache salts are applied during hashing and the cache

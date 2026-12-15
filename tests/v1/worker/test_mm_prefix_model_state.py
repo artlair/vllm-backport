@@ -97,15 +97,18 @@ def _prepare(state, req_ids, query_len, *, context=0, builder=None, block_ids=No
     batch.is_prefilling_np.fill(True)
     batch.seq_lens += context
     batch.seq_lens_cpu_upper_bound += context
-    blocks = (context + query_len + BLOCK_SIZE - 1) // BLOCK_SIZE
-    table = torch.arange(num_reqs * blocks, dtype=torch.int32, device=device).view(
-        num_reqs, blocks
-    )
-    slots = torch.arange(num_tokens, device=device).view(1, num_tokens) + context
+    positions = torch.arange(num_tokens, device=device).view(1, num_tokens) + context
     if block_ids is not None:
+        assert num_reqs == 1
         table = torch.tensor([block_ids], dtype=torch.int32, device=device)
-        size = builder.block_size
-        slots = table[0, slots // size] * size + slots % size
+        block_size = builder.block_size if builder is not None else BLOCK_SIZE
+        slots = table[0, positions // block_size] * block_size + positions % block_size
+    else:
+        blocks = (context + query_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+        table = torch.arange(num_reqs * blocks, dtype=torch.int32, device=device).view(
+            num_reqs, blocks
+        )
+        slots = positions
     group = Mock(layer_names=["swa"])
     group.get_metadata_builder.return_value = (
         builder if builder is not None else _RangeBuilder()
@@ -230,24 +233,29 @@ def _swa_builder(state, block_size=BLOCK_SIZE):
 @pytest.mark.parametrize("start, retention", [(277, 0), (239, None)])
 def test_v41_replayed_image_has_all_swa_slots(start, retention):
     """A hit at 512 would leave 39 image queries, or one decode query."""
+    full_block_size = 64
+    swa_block_size = 32
     init_none_hash(sha256)
     state = _state(False, device="cuda")
-    builder = _swa_builder(state, block_size=32)
-    config = make_kv_cache_config(block_size=64, num_blocks=128)
+    builder = _swa_builder(state, block_size=swa_block_size)
+    config = make_kv_cache_config(block_size=full_block_size, num_blocks=128)
     config.disable_chunked_mm_input = True
     config.kv_cache_groups.append(KVCacheGroupSpec(["swa"], builder.kv_cache_spec))
     manager = make_kv_cache_manager(
-        config, max_model_len=2048, hash_block_size=32, retention_interval=retention
+        config,
+        max_model_len=2048,
+        hash_block_size=swa_block_size,
+        retention_interval=retention,
     )
     position = PlaceholderRange(start, 274)
     tokens = list(range(start + position.length))
-    seed = make_request("seed", tokens, 32, sha256, [position])
+    seed = make_request("seed", tokens, swa_block_size, sha256, [position])
     assert manager.allocate_slots(seed, len(tokens)) is not None
     manager.free(seed)
 
-    replay = make_request("replay", tokens, 32, sha256, [position])
+    replay = make_request("replay", tokens, swa_block_size, sha256, [position])
     blocks, hit, boundary = manager.get_computed_blocks(replay)
-    assert hit == start // 64 * 64
+    assert hit == start // full_block_size * full_block_size
     assert boundary == 0
     query_len = len(tokens) - hit
     assert manager.allocate_slots(replay, query_len, hit, blocks) is not None
@@ -264,8 +272,11 @@ def test_v41_replayed_image_has_all_swa_slots(start, retention):
     assert md.num_decode_tokens == 0
     first_key = start - WINDOW + 1
     assert len(tokens) - md.prefill_gather_lens.item() <= first_key
-    slots = [pages[p // 32] * 32 + p % 32 for p in range(first_key, len(tokens))]
-    assert min(slots) >= 32  # The null block occupies slots 0..31.
+    slots = [
+        pages[p // swa_block_size] * swa_block_size + p % swa_block_size
+        for p in range(first_key, len(tokens))
+    ]
+    assert min(slots) >= swa_block_size  # The null block occupies slots 0..31.
     for row, expected in [(start - hit, slots), (-1, slots[-position.length :])]:
         assert md.prefill_swa_lens[row].item() == len(expected)
         assert md.prefill_swa_indices[row, 0, : len(expected)].tolist() == expected

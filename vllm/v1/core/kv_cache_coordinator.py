@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 from vllm.logger import init_logger
+from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -30,6 +31,29 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+
+def _mm_feature_offset(feature: MultiModalFeatureSpec) -> int:
+    return feature.mm_position.offset
+
+
+def align_mm_cache_hit(
+    mm_features: Sequence[MultiModalFeatureSpec],
+    hit_length: int,
+    alignment_tokens: int,
+) -> int:
+    """Back up to an aligned boundary outside any atomic placeholder."""
+    index = bisect_left(mm_features, hit_length, key=_mm_feature_offset)
+    # Rounding down can split the preceding item in a run of images.
+    for i in range(index - 1, -1, -1):
+        pos = mm_features[i].mm_position
+        if pos.offset + pos.length <= hit_length:
+            break
+        if pos.offset < hit_length:
+            hit_length = round_down(pos.offset, alignment_tokens)
+            if hit_length == 0:
+                break
+    return hit_length
 
 
 def _validate_prefix_cache_retention_interval(
@@ -312,18 +336,10 @@ class KVCacheCoordinator(ABC):
     def _cache_hit_alignment_tokens(self) -> int:
         return self.scheduler_block_size
 
-    def align_mm_cache_hit(self, request: Request, hit: int) -> int:
-        """Back up to an aligned boundary outside any atomic placeholder."""
-        features = request.mm_features
-        index = bisect_left(features, hit, key=lambda f: f.mm_position.offset)
-        # Rounding down can split the preceding item in a run of images.
-        for i in range(index - 1, -1, -1):
-            pos = features[i].mm_position
-            if pos.offset + pos.length <= hit:
-                break
-            if pos.offset < hit:
-                hit = round_down(pos.offset, self._cache_hit_alignment_tokens)
-        return hit
+    def _uses_atomic_mm_prefix_cache(self, request: Request) -> bool:
+        return bool(
+            self.kv_cache_config.disable_chunked_mm_input and request.mm_features
+        )
 
     def get_replay_boundaries(self, request: Request) -> tuple[int, ...]:
         """Positions a later request replaying this prompt can resume at.
@@ -337,11 +353,11 @@ class KVCacheCoordinator(ABC):
         longer sibling matches the final aligned block. They differ only on a
         block-aligned prompt, where retaining just the higher one collapses the
         resend's hit to 0. The alignment is the scheduler block size, not the
-        finer hash granularity, which would over-estimate the reach.
+        finer hash granularity, which would over-estimate the reach. When
+        atomic multimodal input is enabled, each candidate is backed up outside
+        any partial placeholder so sparse groups retain usable windows.
         """
-        atomic_mm = (
-            self.kv_cache_config.disable_chunked_mm_input and request.mm_features
-        )
+        atomic_mm = self._uses_atomic_mm_prefix_cache(request)
         if not self.eagle_group_ids and not atomic_mm:
             return (request.num_prompt_tokens - 1,)
         block = self.scheduler_block_size
@@ -349,9 +365,15 @@ class KVCacheCoordinator(ABC):
         resend = max(round_down(request.num_prompt_tokens - 1, block) - drop, 0)
         extension = max(round_down(request.num_prompt_tokens, block) - drop, 0)
         boundaries = {resend, extension}
-        if atomic_mm and self.retention_interval is not None:
-            # Sparse groups must save the window at the actual resume point.
-            boundaries = {self.align_mm_cache_hit(request, b) for b in boundaries}
+        if atomic_mm:
+            boundaries = {
+                align_mm_cache_hit(
+                    request.mm_features,
+                    boundary,
+                    self._cache_hit_alignment_tokens,
+                )
+                for boundary in boundaries
+            }
         return tuple(sorted(boundaries))
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
@@ -364,7 +386,11 @@ class KVCacheCoordinator(ABC):
                 that need to be cached
                 (including tokens that are already cached).
         """
-        boundaries = self.get_replay_boundaries(request)
+        boundaries = (
+            self.get_replay_boundaries(request)
+            if self.retention_interval is not None
+            else ()
+        )
         for manager in self.single_type_managers:
             # Only cache tokens with finalized KV. The last num_reprefillable_tokens
             # tokens can be re-prefilled during multi-module MTP.
@@ -472,6 +498,52 @@ class KVCacheCoordinator(ABC):
         draft groups can still verify the block just beyond that boundary.
         """
         pass
+
+    def find_longest_cache_hit_for_request(
+        self,
+        request: Request,
+        max_cache_hit_length: int,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        """Find the longest local cache hit for ``request``.
+
+        When atomic multimodal input is enabled, trims hits that split a
+        placeholder and re-validates all groups against the tightened bound so
+        sparse groups retain a valid window or checkpoint.
+        """
+        computed_blocks, num_computed_tokens, num_uncached = (
+            self.find_longest_cache_hit(request.block_hashes, max_cache_hit_length)
+        )
+        if not self._uses_atomic_mm_prefix_cache(request):
+            return computed_blocks, num_computed_tokens, num_uncached
+
+        mm_features = request.mm_features
+        alignment = self._cache_hit_alignment_tokens
+        while num_computed_tokens:
+            limit = align_mm_cache_hit(mm_features, num_computed_tokens, alignment)
+            if limit == num_computed_tokens:
+                break
+            if limit == 0:
+                empty_blocks: tuple[list[KVCacheBlock], ...] = tuple(
+                    [] for _ in self.single_type_managers
+                )
+                return empty_blocks, 0, 0
+            # A shorter hit needs its own SWA window or Mamba checkpoint.
+            # Eviction can push that hit into yet another placeholder.
+            computed_blocks, num_computed_tokens, num_uncached = (
+                self.find_longest_cache_hit(
+                    request.block_hashes,
+                    max_cache_hit_length,
+                    hit_length_limit=limit,
+                )
+            )
+        if num_uncached:
+            # A sparse group may already stop at the adjusted boundary while
+            # full attention still reports a junction inside the image.
+            junction = align_mm_cache_hit(
+                mm_features, num_computed_tokens + num_uncached, alignment
+            )
+            num_uncached = junction - num_computed_tokens
+        return computed_blocks, num_computed_tokens, num_uncached
 
     def new_step_starts(self) -> None:
         """Notify each manager that a new step is starting."""
@@ -592,13 +664,17 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         hit_length_limit: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         drop_eagle_block = 0 in self.eagle_group_ids
+        max_length = max_cache_hit_length
         if hit_length_limit is not None:
-            if drop_eagle_block and not isinstance(self.kv_cache_spec, MambaSpec):
-                hit_length_limit += self.block_size
-            max_cache_hit_length = min(max_cache_hit_length, hit_length_limit)
+            eagle_margin = (
+                self.block_size
+                if drop_eagle_block and not isinstance(self.kv_cache_spec, MambaSpec)
+                else 0
+            )
+            max_length = min(max_cache_hit_length, hit_length_limit + eagle_margin)
         hit_blocks, hit_length = self.single_type_managers[0].find_longest_cache_hit(
             block_hashes=block_hashes,
-            max_length=max_cache_hit_length,
+            max_length=max_length,
             kv_cache_group_ids=[0],
             block_pool=self.block_pool,
             kv_cache_spec=self.kv_cache_spec,
@@ -815,7 +891,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         cached_num_computed_tokens = self._align_cacheable(num_computed_tokens)
-        boundaries = self.get_replay_boundaries(request)
+        boundaries = (
+            self.get_replay_boundaries(request)
+            if self.retention_interval is not None
+            else ()
+        )
         for manager in self.single_type_managers:
             num_tokens_to_cache = cached_num_computed_tokens
             # EAGLE groups match one block past each aligned boundary and drop
