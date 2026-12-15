@@ -210,6 +210,16 @@ class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
     type: Literal["function"] = "function"
 
 
+def _normalize_function_arguments(call: Any) -> Any:
+    """Represent an assistant function call with no arguments as an empty object."""
+    if not isinstance(call, dict) or call.get("type") != "function":
+        return call
+    function = call.get("function")
+    if not isinstance(function, dict) or function.get("arguments") is not None:
+        return call
+    return {**call, "function": {**function, "arguments": "{}"}}
+
+
 class ChatCompletionRequest(OpenAIBaseModel):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -534,9 +544,10 @@ class ChatCompletionRequest(OpenAIBaseModel):
     def _normalize_messages_before(cls, data: Any) -> Any:
         """Pre-process message dicts before Pydantic field validation.
 
-        Performs two normalizations in a single pass:
+        Performs three normalizations in a single pass:
         - Converts tool_calls generators/iterators to lists so one-shot
           generators are not consumed during union type matching.
+        - Supplies "{}" for missing or null assistant function arguments.
         - Renames the deprecated ``reasoning_content`` field to
           ``reasoning`` so downstream code only needs to check one field.
         """
@@ -545,16 +556,26 @@ class ChatCompletionRequest(OpenAIBaseModel):
         messages = data.get("messages")
         if not isinstance(messages, list):
             return data
-        for msg in messages:
+        normalized = messages.copy()
+        for index, msg in enumerate(messages):
             if not isinstance(msg, dict):
                 continue
             tool_calls = msg.get("tool_calls")
-            if tool_calls is not None and not isinstance(tool_calls, list):
-                msg["tool_calls"] = list(tool_calls)
+            if tool_calls is None and "reasoning_content" not in msg:
+                continue
+            msg = msg.copy()
+            normalized[index] = msg
+            if tool_calls is not None:
+                if msg.get("role") == "assistant":
+                    msg["tool_calls"] = [
+                        _normalize_function_arguments(call) for call in tool_calls
+                    ]
+                elif not isinstance(tool_calls, list):
+                    msg["tool_calls"] = list(tool_calls)
             reasoning_content = msg.pop("reasoning_content", None)
             if reasoning_content is not None and msg.get("reasoning") is None:
                 msg["reasoning"] = reasoning_content
-        return data
+        return {**data, "messages": normalized}
 
     @model_validator(mode="after")
     def _materialize_tool_calls_after(self) -> "ChatCompletionRequest":
@@ -926,7 +947,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
         # if "tool_choice" is not specified but tools are provided,
         # default to "auto" tool_choice
         if "tool_choice" not in data and data.get("tools"):
-            data["tool_choice"] = "auto"
+            data = {**data, "tool_choice": "auto"}
 
         # if "tool_choice" is "none" -- no validation is needed for tools
         if "tool_choice" in data and data["tool_choice"] == "none":

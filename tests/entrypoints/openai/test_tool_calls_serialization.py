@@ -148,3 +148,59 @@ def test_multiple_tool_calls_materialised(num_tool_calls: int):
     # Verify after model_dump_json too
     _ = req.model_dump_json()
     assert len(assistant_msg.get("tool_calls", [])) == num_tool_calls
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"arguments": None},
+        {"arguments": ""},
+        {"arguments": "null"},
+        {"arguments": '""'},
+        {"arguments": ' { "x": 1.20e3 } '},
+    ],
+)
+def test_assistant_tool_arguments_before_validation(fields):
+    import copy
+    import json
+
+    call = {"type": "function", "id": "id", "function": {"name": "time", **fields}}
+    body = {
+        "model": "test-model",
+        "tools": [{"type": "function", "function": {"name": "time"}}],
+        "messages": [
+            {"role": "assistant", "tool_calls": [call], "reasoning_content": "plan"}
+        ],
+    }
+    original = copy.deepcopy(body)
+    expected = fields.get("arguments")
+    for request in (
+        ChatCompletionRequest.model_validate(body),
+        ChatCompletionRequest.model_validate_json(json.dumps(original)),
+    ):
+        msg = request.messages[0]
+        assert msg["tool_calls"][0]["function"]["arguments"] == (
+            "{}" if expected is None else expected
+        )
+        assert msg["reasoning"] == "plan"
+        assert request.tool_choice == "auto"
+    assert body == original
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"id": "call", "type": "function", "function": {"arguments": None}},
+        {"id": "call", "type": "function", "function": None},
+        {
+            "id": "call",
+            "type": "function",
+            "function": {"name": "stub", "arguments": []},
+        },
+        {"id": "call", "type": "invalid", "function": {"name": "stub"}},
+    ],
+)
+def test_invalid_tool_calls_still_fail_validation(call):
+    with pytest.raises(ValueError):
+        _make_request([{"role": "assistant", "tool_calls": [call]}])
