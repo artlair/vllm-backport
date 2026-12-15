@@ -284,20 +284,17 @@ def parse_tool_call_arguments(arguments: Any) -> Dict[str, Any]:
     if not isinstance(arguments, str):
         validate_tool_arguments(arguments)
         return arguments if isinstance(arguments, dict) else {"arguments": arguments}
-    parsed = arguments
-    for attempt in range(2):
-        # Only an object can be unwrapped on the second decode. Leave JSON
-        # strings such as '"1e400"' alone.
-        if attempt and not (
-            isinstance(parsed, str) and parsed.lstrip().startswith("{")
-        ):
-            break
-        try:
-            parsed = decode_tool_arguments(parsed)
-        except json.JSONDecodeError:
-            break
-    if isinstance(parsed, dict):
-        return parsed
+    # Only an object (possibly double encoded) is materialized. Arrays
+    # and scalars are rendered as the original text, even for huge numbers.
+    candidate = arguments.lstrip()
+    try:
+        if candidate.startswith('"'):
+            decoded = json.loads(candidate)
+            candidate = decoded.lstrip()
+        if candidate.startswith("{"):
+            return decode_tool_arguments(candidate)
+    except json.JSONDecodeError:
+        pass
     return {"arguments": arguments}
 
 

@@ -447,6 +447,10 @@ class OpenAIServingChat(GenerateBaseServing):
         """
         return message
 
+    def _tool_call_finish_reason(self, finish_reason: str | None) -> str:
+        """How this API reports the end of an auto or required tool call."""
+        return "tool_calls"
+
     async def chat_completion_stream_generator(
         self,
         request: ChatCompletionRequest,
@@ -757,7 +761,9 @@ class OpenAIServingChat(GenerateBaseServing):
                         # "tool_calls" for "auto" or "required" tool calls,
                         # and "stop" for named tool calls.
                         if tools_streamed[i] and not tool_choice_function_name:
-                            finish_reason_ = "tool_calls"
+                            finish_reason_ = self._tool_call_finish_reason(
+                                output.finish_reason
+                            )
                         else:
                             finish_reason_ = (
                                 output.finish_reason if output.finish_reason else "stop"
@@ -1085,7 +1091,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 index=output.index,
                 message=message,
                 logprobs=logprobs,
-                finish_reason="tool_calls"
+                finish_reason=self._tool_call_finish_reason(output.finish_reason)
                 if is_finish_reason_tool_calls
                 else output.finish_reason
                 if output.finish_reason

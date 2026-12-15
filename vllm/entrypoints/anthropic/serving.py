@@ -150,6 +150,13 @@ class AnthropicServingMessages(OpenAIServingChat):
         }
         self._merge_inline_system = self._detect_merge_inline_system(chat_template)
 
+    def _tool_call_finish_reason(self, finish_reason: str | None) -> str:
+        # Truncated tool input is incomplete. Report max_tokens even when
+        # the parser has already emitted a tool call.
+        if finish_reason == "length":
+            return finish_reason
+        return super()._tool_call_finish_reason(finish_reason)
+
     @staticmethod
     def _detect_merge_inline_system(chat_template: str | None) -> bool:
         """Auto-detect whether the chat template requires system-first ordering.
@@ -224,6 +231,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             merge_inline_system=merge_inline_system,
         )
         req = cls._build_base_request(anthropic_request, openai_messages)
+        cls._handle_output_config(req, anthropic_request)
         if inline_tool_images:
             # V4.1 accepts either alias. Pin both so effort and server defaults
             # cannot opt an Anthropic request into extended thinking.
@@ -232,16 +240,22 @@ class AnthropicServingMessages(OpenAIServingChat):
             flags = (controls.get("thinking"), controls.get("enable_thinking"))
             enabled = any(flags) and all(flag for flag in flags if flag is not None)
             controls["thinking"] = controls["enable_thinking"] = enabled
+            # A nonempty defaults map would otherwise silently discard
+            # "auto" during the merge, bypassing V4.1 effort validation.
+            if (
+                req.reasoning_effort is None
+                and controls.get("reasoning_effort") == "auto"
+            ):
+                raise ValueError("DeepSeek V4.1 reasoning_effort cannot be 'auto'")
             # Only a server default of "none" would disable explicit thinking.
             defaults = default_chat_template_kwargs or {}
             if (
                 enabled
-                and controls.get("reasoning_effort") in (None, "auto")
+                and controls.get("reasoning_effort") is None
                 and defaults.get("reasoning_effort") == "none"
             ):
                 controls["reasoning_effort"] = "high"
         cls._handle_streaming_options(req, anthropic_request)
-        cls._handle_output_config(req, anthropic_request)
         cls._convert_tool_choice(anthropic_request, req)
         cls._convert_tools(anthropic_request, req)
         return req
@@ -823,15 +837,10 @@ class AnthropicServingMessages(OpenAIServingChat):
                     data = chunk.model_dump_json(exclude_unset=True)
                     events.append(wrap_data_with_event(data, "content_block_delta"))
                     state.signature_emitted = True
-                if state.tool_arguments:
-                    # Keep deltas incremental and validate once, before
-                    # reporting a successfully completed tool block.
-                    try:
-                        _decode_tool_input("".join(state.tool_arguments))
-                    except json.JSONDecodeError:
-                        # An interrupted generation can end mid-argument.
-                        if finish_reason != "length":
-                            raise
+                if state.tool_arguments and finish_reason != "length":
+                    # Only complete inputs are materialized. Truncated
+                    # fragments remain partial JSON and end with max_tokens.
+                    _decode_tool_input("".join(state.tool_arguments))
                 stop_chunk = AnthropicStreamEvent(
                     index=state.block_index,
                     type="content_block_stop",

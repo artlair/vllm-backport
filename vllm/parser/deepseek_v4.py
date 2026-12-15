@@ -18,7 +18,6 @@ DeepSeek V4 output format::
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import json
 from dataclasses import dataclass
@@ -35,6 +34,7 @@ from vllm.parser.engine.parser_engine_config import (
     Transition,
 )
 from vllm.tool_parsers.utils import find_tool_properties
+from vllm.utils.jsontree import decode_tool_arguments
 
 if TYPE_CHECKING:
     from vllm.tokenizers import TokenizerLike
@@ -183,32 +183,22 @@ def _dsml_arg_converter(
             params[name] = value
         else:
             try:
-                params[name] = json.loads(value)
-            except (json.JSONDecodeError, ValueError):
+                params[name] = decode_tool_arguments(value)
+            except ValueError:
                 params[name] = value
 
     if partial:
         open_param = _match_open_param(raw_args, last_end, dialect)
-        if open_param is not None and open_param.name not in params:
-            if open_param.is_str == "true":
-                params[open_param.name] = open_param.value
-            else:
-                with contextlib.suppress(ValueError, RecursionError):
-                    decoded = json.loads(open_param.value)
-                    # A later suffix can turn a quoted JSON string back into
-                    # literal text, including its quotes. Wait for the tag.
-                    if not isinstance(decoded, str):
-                        params[open_param.name] = decoded
+        # Only literal strings have a stable prefix. Even a valid JSON
+        # number can change its spelling under schema coercion as it grows.
+        if (
+            open_param is not None
+            and open_param.name not in params
+            and open_param.is_str == "true"
+        ):
+            params[open_param.name] = open_param.value
 
     return json.dumps(params, ensure_ascii=False)
-
-
-_JSON_VALUE_START = frozenset('{["-0123456789tfnNI')
-
-
-def _cannot_start_json(value: str) -> bool:
-    stripped = value.lstrip(" \t\r\n")
-    return bool(stripped) and stripped[0] not in _JSON_VALUE_START
 
 
 @dataclass(slots=True)
@@ -237,11 +227,8 @@ def _dsml_arg_value_extender(
 ) -> ArgValueExtender | None:
     # ``arg_structural_chars`` skips every delta without ``>``, so a long
     # string value would wait for its closing tag. Extend the open trailing
-    # value instead. A non-string value that cannot start JSON never parses,
-    # so the converter already drops it until its tag closes: extend it with
-    # no output rather than reconverting on every ``>``. The lexer can flush
-    # a held partial tag as text, so keep a tail to catch a tag split across
-    # deltas.
+    # value instead. Hold every nonliteral until the closing tag. Keep a
+    # tail because the lexer can flush a partial tag as text across deltas.
     names = set()
     last_end = 0
     for m in dialect.param_re.finditer(raw_args):
@@ -252,11 +239,7 @@ def _dsml_arg_value_extender(
         return None
     if open_param.name in names or open_param.held_back:
         return None
-    streams = open_param.is_str == "true"
-    if not streams and not _cannot_start_json(open_param.value):
-        return None
-
-    return _DsmlValueExtender(dialect=dialect, streams=streams)
+    return _DsmlValueExtender(dialect=dialect, streams=open_param.is_str == "true")
 
 
 def _unwrap_wrapper_args(
@@ -288,8 +271,8 @@ def _unwrap_wrapper_args(
         inner = args[wrapper]
         if isinstance(inner, str):
             try:
-                inner = json.loads(inner)
-            except (ValueError, RecursionError):
+                inner = decode_tool_arguments(inner)
+            except ValueError:
                 return args_json
         if isinstance(inner, dict) and set(inner.keys()).issubset(allowed):
             return json.dumps(inner, ensure_ascii=False)

@@ -1109,7 +1109,22 @@ def test_renderer_parameterless_tool_history(render_with_media, fields):
 
 
 @pytest.mark.parametrize(
-    "argument", ["[1]", '"hello"', '""', "false", "null", "123", "1.250e+2", '"1e400"']
+    "argument",
+    [
+        "[1]",
+        '"hello"',
+        '""',
+        "false",
+        "null",
+        "123",
+        "1.250e+2",
+        '"1e400"',
+        "1e400",
+        "NaN",
+        "Infinity",
+        "[1e400]",
+        pytest.param("9" * 4400, id="long-int"),
+    ],
 )
 def test_renderer_preserves_openai_json_argument_history(render_with_media, argument):
     messages = _tool_turn(tool_call("stub", argument))
@@ -1218,3 +1233,30 @@ def test_renderer_rejects_unsupported_json_arguments(render_with_media, value):
     with pytest.raises(ValueError, match="Tool arguments"):
         render_with_media(messages, check_expected=False)
     assert messages[1]["tool_calls"][0]["function"]["arguments"] == arguments
+
+
+@pytest.mark.parametrize("arguments", [r'{"x":"\ud800"}', r'{"\udc00":0}'])
+def test_renderer_rejects_surrogate_in_tool_object(render_with_media, arguments):
+    messages = _tool_turn(tool_call("stub", arguments))
+    with pytest.raises(ValueError, match="valid UTF-8"):
+        render_with_media(messages, check_expected=False)
+
+
+def test_renderer_accepts_paired_surrogates_in_tool_object():
+    messages = _tool_turn(tool_call("stub", r'{"x":"\ud83d\ude00"}'))
+    assert 'name="x" string="true">😀</｜DSML｜ parameter>' in render(messages)
+
+
+@pytest.mark.parametrize("defaults", [{}, {"reasoning_effort": "none"}])
+def test_anthropic_explicit_auto_effort_has_consistent_validation(defaults):
+    request = AnthropicMessagesRequest(
+        model="test",
+        messages=[_USER],
+        max_tokens=128,
+        thinking={"type": "enabled"},
+        chat_template_kwargs={"reasoning_effort": "auto"},
+    )
+    with pytest.raises(ValueError, match="reasoning_effort"):
+        AnthropicServingMessages.to_chat_completion_request(
+            request, inline_tool_images=True, default_chat_template_kwargs=defaults
+        )

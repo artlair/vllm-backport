@@ -781,8 +781,10 @@ def test_unparsable_wrapper_retains_original_string(key, value):
     wrapper = '{"x":' + value + "}"
     chunks = [
         '<｜DSML｜ calls>\n<｜DSML｜ invoke name="stub">\n',
-        f'<｜DSML｜ parameter name="{key}" string="true">'
-        f"{wrapper}</｜DSML｜ parameter>",
+        (
+            f'<｜DSML｜ parameter name="{key}" string="true">'
+            f"{wrapper}</｜DSML｜ parameter>"
+        ),
         "\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
     ]
     _check_dsml_chunks(chunks, [_string_tool("stub", "x")], [{key: wrapper}])
@@ -811,3 +813,41 @@ def test_parallel_identical_dsml_arguments_use_each_slots_schema():
         )
     chunks.append("</｜DSML｜ calls>")
     _check_dsml_chunks(chunks, tools, [{"x": "a"}, {"arguments": value}])
+
+
+@pytest.mark.parametrize("attr", [' string="false"', "", ' string="unknown"'])
+@pytest.mark.parametrize(
+    "prefix,suffix,expected",
+    [
+        (" 1", " + 2", " 1 + 2"),
+        ("1", "e-2", "0.01"),
+        ("1e2", "0", "1e+20"),
+        ("-0", "abc", "-0abc"),
+    ],
+)
+def test_nonliteral_dsml_waits_for_complete_value(attr, prefix, suffix, expected):
+    chunks = [
+        '<｜DSML｜ calls>\n<｜DSML｜ invoke name="stub">\n',
+        f'<｜DSML｜ parameter name="x"{attr}>{prefix}',
+        f"{suffix}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+    ]
+    _check_dsml_chunks(chunks, [_string_tool("stub", "x")], [{"x": expected}])
+
+
+@pytest.mark.parametrize(
+    "key,attr,value",
+    [
+        pytest.param(
+            "x", ' string="false"', "[" * 10000 + "0" + "]" * 10000, id="deep"
+        ),
+        pytest.param("x", "", r'"\ud800"', id="surrogate"),
+        pytest.param("arguments", ' string="true"', r'{"x":"\ud800"}', id="wrapper"),
+    ],
+)
+def test_unsupported_dsml_json_stays_literal(key, attr, value):
+    chunks = [
+        '<｜DSML｜ calls>\n<｜DSML｜ invoke name="stub">\n',
+        f'<｜DSML｜ parameter name="{key}"{attr}>{value}',
+        "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+    ]
+    _check_dsml_chunks(chunks, [_string_tool("stub", "x")], [{key: value}])

@@ -1787,6 +1787,8 @@ class TestThinkingConfigMapping:
 
 _TOOL_VALUES = [
     pytest.param("1e400", id="overflow"),
+    pytest.param(r'"\ud800"', id="surrogate"),
+    pytest.param(r'{"\udc00":1}', id="surrogate-key"),
     pytest.param("9" * 4400, id="integer"),
     pytest.param("[" * 1100 + "0" + "]" * 1100, id="depth"),
 ]
@@ -1835,19 +1837,23 @@ def test_tool_input_limits_at_anthropic_api(value):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("value", _TOOL_VALUES + ["1.250e+2"])
-async def test_tool_input_limits_at_anthropic_stream_end(value):
+@pytest.mark.parametrize("finish_reason", ["length", "tool_calls"])
+async def test_tool_input_limits_at_anthropic_stream_end(value, finish_reason):
     async def sse_input():
         yield _make_stream_chunk(delta=DeltaMessage(role="assistant"))
         yield _make_stream_chunk(
             delta=DeltaMessage(tool_calls=[_tc(id="call", name="stub", args='{"x":')])
         )
         yield _make_stream_chunk(delta=DeltaMessage(tool_calls=[_tc(args=value + "}")]))
-        yield _make_stream_chunk(finish_reason="tool_calls")
+        yield _make_stream_chunk(finish_reason=finish_reason)
         yield "data: [DONE]"
 
     stream = _make_stream_converter().message_stream_converter(sse_input())
     events = _parse_sse_events([event async for event in stream])
-    if value == "1.250e+2":
+    if finish_reason == "length":
+        assert events[-2][0] == "content_block_stop"
+        assert events[-1][0] == "message_stop"
+    elif value == "1.250e+2":
         assert events[-1][0] == "message_stop"
         assert (
             "".join(
@@ -1861,3 +1867,104 @@ async def test_tool_input_limits_at_anthropic_stream_end(value):
         assert events[-1][0] == "error"
         assert "Tool arguments" in events[-1][1]["error"]["message"]
         assert not any(event == "content_block_stop" for event, _ in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk_size", [1, 10000])
+async def test_truncated_chat_tool_call_reports_max_tokens(chunk_size):
+    from tests.parser.engine.test_deepseek_v41 import tokenizer_for
+    from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
+    from vllm.outputs import CompletionOutput, RequestOutput
+
+    text = (
+        '<｜DSML｜ calls>\n<｜DSML｜ invoke name="stub">\n'
+        '<｜DSML｜ parameter name="x" string="true">hello'
+    )
+    tokenizer, tokens = tokenizer_for(text, False)
+    engine = MagicMock()
+    engine.model_config.hf_config.model_type = "deepseek_v41"
+    engine.model_config.model = "test"
+    engine.model_config.get_diff_sampling_param.return_value = {}
+    serving = AnthropicServingMessages(
+        engine,
+        MagicMock(),
+        "assistant",
+        online_renderer=MagicMock(),
+        request_logger=None,
+        chat_template=None,
+        chat_template_content_format="auto",
+        reasoning_parser="deepseek_v41",
+        tool_parser="deepseek_v41",
+        enable_auto_tools=True,
+    )
+    request = _make_request(
+        [{"role": "user", "content": "go"}],
+        stream=True,
+        tools=[
+            {
+                "name": "stub",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"x": {"type": "string"}},
+                },
+            }
+        ],
+    )
+    chat = serving.to_chat_completion_request(request, inline_tool_images=True)
+
+    async def outputs(size):
+        for pos in range(0, len(tokens), size):
+            chunk = tokens[pos : pos + size]
+            done = pos + size >= len(tokens)
+            yield RequestOutput(
+                request_id="req",
+                prompt="go",
+                prompt_token_ids=[55, 51],
+                prompt_logprobs=None,
+                finished=done,
+                outputs=[
+                    CompletionOutput(
+                        index=0,
+                        text="".join(t for _, t in chunk),
+                        token_ids=[i for i, _ in chunk],
+                        cumulative_logprob=None,
+                        logprobs=None,
+                        finish_reason="length" if done else None,
+                    )
+                ],
+            )
+
+    kwargs = dict(
+        request=chat,
+        request_id="req",
+        model_name="test",
+        conversation=chat.messages,
+        tokenizer=tokenizer,
+        request_metadata=RequestResponseMetadata(request_id="req"),
+    )
+    stream = serving.chat_completion_stream_generator(
+        result_generator=outputs(chunk_size),
+        chat_template_kwargs=chat.chat_template_kwargs,
+        **kwargs,
+    )
+    events = _parse_sse_events(
+        [e async for e in serving.message_stream_converter(stream)]
+    )
+    assert any(
+        data.get("content_block", {}).get("type") == "tool_use" for _, data in events
+    )
+    assert any(data.get("delta", {}).get("partial_json") for _, data in events)
+    assert events[-1][0] == "message_stop"
+    assert events[-2][1]["delta"]["stop_reason"] == "max_tokens"
+
+    parser = serving.parser_cls(
+        tokenizer, chat.tools, chat_template_kwargs=chat.chat_template_kwargs
+    )
+    full = await serving.chat_completion_full_generator(
+        result_generator=outputs(len(tokens)),
+        parser=parser,
+        **kwargs,
+    )
+    result = serving.messages_full_converter(full)
+    assert result.stop_reason == "max_tokens"
+    assert result.content[0].type == "tool_use"

@@ -44,8 +44,17 @@ def validate_tool_arguments(value: Any, *, depth: int = 0) -> None:
     if isinstance(value, (dict, list, tuple)):
         if depth >= 128:
             raise ValueError("Tool arguments exceed 128 levels of nesting")
-        for child in value.values() if isinstance(value, dict) else value:
+        if isinstance(value, dict):
+            for key in value:
+                validate_tool_arguments(key, depth=depth + 1)
+            value = value.values()
+        for child in value:
             validate_tool_arguments(child, depth=depth + 1)
+    elif isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("Tool arguments must be valid UTF-8") from exc
     elif isinstance(value, float) and not math.isfinite(value):
         raise ValueError("Tool arguments must contain only finite numbers")
 
