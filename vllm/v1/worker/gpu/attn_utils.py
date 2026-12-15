@@ -351,24 +351,28 @@ def build_attn_metadata(
 
 
 def compute_mm_prefix_ranges(
-    req_ids: list[str],
-    mm_features: dict[str, list[MultiModalFeatureSpec]],
-    sliding_window: int | None = None,
-) -> dict[int, list[tuple[int, int]]]:
-    """Compute PrefixLM bidirectional ranges for multimodal tokens.
-
-    Ranges exceeding sliding_window are skipped to prevent early tokens
-    from attending across the entire image span.
-    """
-    req_doc_ranges: dict[int, list[tuple[int, int]]] = {}
-    for req_idx, req_id in enumerate(req_ids):
-        image_doc_ranges = []
-        for mm_feature in mm_features.get(req_id, ()):
-            if mm_feature.modality not in ("image", "video"):
+    mm_features: Sequence[MultiModalFeatureSpec],
+    max_span_len: int | None = None,
+    leading_pad_modulus: int = 0,
+) -> list[tuple[int, int]]:
+    """Inclusive bidirectional ranges in one request's prompt coordinates."""
+    ranges: list[tuple[int, int]] = []
+    for feature in mm_features:
+        if feature.modality not in ("image", "video"):
+            continue
+        pos = feature.mm_position
+        if not pos.length:
+            continue
+        # V4.1 embeds the end sentinel, so its mask describes the exact
+        # block even after a streaming append shifts the placeholder.
+        # V4 masks the sentinels and needs alignment to recover the block.
+        if leading_pad_modulus and (pos.is_embed is None or not pos.is_embed[-1]):
+            pad = leading_pad_modulus - 1 - pos.offset % leading_pad_modulus
+            spans = [(pos.offset + pad, pos.offset + pos.length - 1)]
+        else:
+            spans = pos.extract_embeds_range()
+        for start, end in spans:
+            if max_span_len is not None and end - start + 1 > max_span_len:
                 continue
-            for r in mm_feature.mm_position.extract_embeds_range():
-                if sliding_window is not None and (r[1] - r[0] + 1) > sliding_window:
-                    continue
-                image_doc_ranges.append(r)
-        req_doc_ranges[req_idx] = image_doc_ranges
-    return req_doc_ranges
+            ranges.append((start, end))
+    return ranges

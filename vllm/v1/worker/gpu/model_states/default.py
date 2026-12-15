@@ -61,7 +61,32 @@ class DefaultModelState(ModelState):
             self.model_config, model, self.rope_state, encoder_cache
         )
 
+        # Every PP stage builds attention metadata. Only the first owns
+        # the encoder cache, so keep the ranges with the request instead.
+        self.mm_prefix_ranges: dict[str, list[tuple[int, int]]] | None = None
+        self.mm_prefix_max_span_len: int | None = None
+        self.mm_prefix_pad_modulus: int = 0
+        if self.model_config.is_mm_prefix_lm:
+            self.mm_prefix_ranges = {}
+            hf_text_config = self.model_config.hf_text_config
+            # Models that bound visibility in-kernel need the entire span.
+            clamp_in_kernel = getattr(
+                model, "mm_prefix_clamp_sliding_window", False
+            ) or getattr(hf_text_config, "mm_prefix_clamp_sliding_window", False)
+            self.mm_prefix_max_span_len = (
+                None if clamp_in_kernel else self.model_config.get_sliding_window()
+            )
+            self.mm_prefix_pad_modulus = (
+                getattr(hf_text_config, "mm_prefix_span_leading_pad_modulus", 0) or 0
+            )
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        if self.mm_prefix_ranges is not None:
+            self.mm_prefix_ranges[new_req_data.req_id] = compute_mm_prefix_ranges(
+                new_req_data.mm_features,
+                max_span_len=self.mm_prefix_max_span_len,
+                leading_pad_modulus=self.mm_prefix_pad_modulus,
+            )
         if self.rope_state is not None:
             assert new_req_data.prefill_token_ids is not None
             # `prompt_embeds` is a passthrough modality with no grid info, but
@@ -79,6 +104,8 @@ class DefaultModelState(ModelState):
             self.prompt_embeds_state.add_request(req_index, new_req_data)
 
     def remove_request(self, req_id: str) -> None:
+        if self.mm_prefix_ranges is not None:
+            self.mm_prefix_ranges.pop(req_id, None)
         if self.prompt_embeds_state is not None:
             self.prompt_embeds_state.remove_request(req_id)
 
@@ -196,16 +223,26 @@ class DefaultModelState(ModelState):
         else:
             max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
         req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
-        if (
-            self.supports_mm_inputs
-            and self.encoder_cache is not None
-            and self.model_config.is_mm_prefix_lm
-        ):
-            req_doc_ranges = compute_mm_prefix_ranges(
-                req_ids=input_batch.req_ids,
-                mm_features=self.encoder_cache.mm_features,
-                sliding_window=self.model_config.get_sliding_window(),
-            )
+        if self.mm_prefix_ranges is not None:
+            req_doc_ranges = {}
+            for req_idx, req_id in enumerate(input_batch.req_ids):
+                spans = self.mm_prefix_ranges.get(req_id)
+                num_scheduled = (
+                    int(input_batch.num_scheduled_tokens[req_idx]) if spans else 0
+                )
+                if not spans or not num_scheduled:
+                    req_doc_ranges[req_idx] = []
+                    continue
+                # Sparse SWA budgets one span per scheduled token. Select
+                # intersecting spans but preserve their absolute endpoints.
+                # The CPU upper bound is exact for prefill, even in a ubatch.
+                stop = int(seq_lens_cpu_upper_bound[req_idx])
+                start = stop - num_scheduled
+                req_doc_ranges[req_idx] = [
+                    (span_start, span_end)
+                    for span_start, span_end in spans
+                    if span_start < stop and span_end >= start
+                ]
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
