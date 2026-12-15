@@ -158,7 +158,7 @@ def _combine_topk_swa_indices_kernel(
                 pos - tl.maximum(WINDOW_SIZE - 1, left), gather_start
             )
             swa_end = tl.minimum(visible + right, seq_len)
-            swa_len = tl.minimum(swa_end - swa_start, SWA_WIDTH)
+            swa_len = tl.maximum(tl.minimum(swa_end - swa_start, SWA_WIDTH), 0)
         else:
             swa_len = tl.minimum(visible, WINDOW_SIZE)
             swa_start = visible - swa_len
@@ -226,11 +226,9 @@ def _combine_topk_swa_indices_torch(
     )
     positions = seq_lens[req_ids] - query_lens[req_ids] + token_offsets
 
+    visible = (positions + 1).clamp_min(0)
     if logical_topk_width > 0:
-        topk_lens = torch.minimum(
-            (positions + 1) // compress_ratio,
-            torch.full_like(positions, logical_topk_width),
-        ).clamp_min(0)
+        topk_lens = (visible // compress_ratio).clamp_max(logical_topk_width)
         topk_offsets = torch.arange(logical_topk_width, device=seq_lens.device)
         topk_mask = topk_offsets[None, :] < topk_lens[:, None]
         topk_values = topk_indices[:, :logical_topk_width].to(torch.int32)
@@ -250,12 +248,12 @@ def _combine_topk_swa_indices_torch(
         swa_starts = torch.maximum(
             positions - left_visible.clamp_min(window_size - 1), gather_starts
         )
-        swa_ends = torch.minimum(positions + 1 + right_visible, seq_lens[req_ids])
-        swa_lens = (swa_ends - swa_starts).clamp_max(swa_width)
+        swa_ends = torch.minimum(visible + right_visible, seq_lens[req_ids])
+        swa_lens = (swa_ends - swa_starts).clamp(0, swa_width)
     else:
         swa_width = window_size
-        swa_lens = (positions + 1).clamp(0, window_size)
-        swa_starts = positions + 1 - swa_lens
+        swa_lens = visible.clamp_max(window_size)
+        swa_starts = visible - swa_lens
     swa_offsets = torch.arange(swa_width, device=seq_lens.device)
     swa_mask = swa_offsets[None, :] < swa_lens[:, None]
     swa_columns = topk_lens[:, None] + swa_offsets[None, :]
@@ -298,8 +296,15 @@ def combine_topk_swa_indices(
     """
     topk_indices = topk_indices.flatten(1).contiguous()
     num_tokens = topk_indices.shape[0]
-    assert (left_visible is None) == (right_visible is None)
-    swa_width = window_size + (max_image_tokens if left_visible is not None else 0)
+    swa_width = window_size
+    if left_visible is not None:
+        assert right_visible is not None and max_image_tokens > 0
+        assert left_visible.shape == right_visible.shape == (num_tokens,)
+        left_visible = left_visible.contiguous()
+        right_visible = right_visible.contiguous()
+        swa_width += max_image_tokens
+    else:
+        assert right_visible is None
     combined_topk = round_up(topk + swa_width, _SPARSE_PREFILL_TOPK_ALIGNMENT)
     combined_indices = torch.full(
         (num_tokens, combined_topk),
@@ -925,8 +930,14 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         # Local indices filled by the index source; SWA-only layers pass
         # top_k=0 and never read them.
         assert self.topk_indices_buffer is not None
-        topk_indices = self.topk_indices_buffer[num_decode_tokens:]
-        topk_indices = topk_indices[:num_prefill_tokens]
+        # Top-k and visibility use absolute offsets in the decode-first batch.
+        prefill = slice(num_decode_tokens, num_decode_tokens + num_prefill_tokens)
+        topk_indices = self.topk_indices_buffer[prefill]
+        left = swa_metadata.prefill_left_visible
+        right = swa_metadata.prefill_right_visible
+        if left is not None:
+            assert right is not None
+            left, right = left[prefill], right[prefill]
         top_k = 0 if swa_only else topk_indices.shape[-1]
         chunk_plan = swa_metadata.get_prefill_chunk_plan(
             compress_ratio=self.compress_ratio,
@@ -986,17 +997,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 query_start_loc_cpu[num_decodes + chunk_end] - prefill_token_base
             )
 
-            # Visibility is indexed over the whole decode-first batch.
-            left = swa_metadata.prefill_left_visible
-            right = swa_metadata.prefill_right_visible
-            if left is not None:
-                assert right is not None
-                tokens = slice(
-                    num_decode_tokens + query_start, num_decode_tokens + query_end
-                )
-                left, right = left[tokens], right[tokens]
+            tokens = slice(query_start, query_end)
             combined_indices, combined_lens = combine_topk_swa_indices(
-                topk_indices[query_start:query_end],
+                topk_indices[tokens],
                 query_start_loc[
                     num_decodes + chunk_start : num_decodes + chunk_end + 1
                 ],
@@ -1007,12 +1010,12 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 top_k,
                 M,
                 N,
-                left_visible=left,
-                right_visible=right,
+                left_visible=left[tokens] if left is not None else None,
+                right_visible=right[tokens] if right is not None else None,
                 max_image_tokens=self.max_image_tokens,
             )
             rocm_sparse_attn_prefill(
-                q=q[query_start:query_end],
+                q=q[tokens],
                 kv=kv.view(-1, 1, q.shape[-1]),
                 indices=combined_indices,
                 topk_length=combined_lens,
@@ -1021,5 +1024,5 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 nope_head_dim=self.nope_head_dim,
                 rope_head_dim=self.rope_head_dim,
                 attn_sink=self.attn_sink,
-                output=output[query_start:query_end],
+                output=output[tokens],
             )

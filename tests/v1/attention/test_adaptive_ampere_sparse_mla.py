@@ -1016,27 +1016,23 @@ def test_captured_decode_replay_matches_per_request_reference(bucket, monkeypatc
 
 @GPU
 @pytest.mark.parametrize("ratio", [0, 1, 2])
-@pytest.mark.parametrize("images", [False, True])
-def test_mixed_prefill_indices_match_cached_window(ratio, images):
+@pytest.mark.parametrize("image_gather", [None, 4, 0])
+def test_mixed_prefill_indices_match_cached_window(ratio, image_gather):
+    images = image_gather is not None
+    last_gather = image_gather if images else 4
     # Slice off a decode request, leaving unaligned pointers and a nonzero base.
     starts = torch.tensor([0, 5, 8, 10], device="cuda", dtype=torch.int32)
     seq = torch.tensor([5, 3, 16], device="cuda", dtype=torch.int32)
-    gather = torch.tensor([5, 3, 4], device="cuda", dtype=torch.int32)
+    gather = torch.tensor([5, 3, last_gather], device="cuda", dtype=torch.int32)
     topk = torch.tensor([[0, -1, 9, 3]] * 5, device="cuda", dtype=torch.int32)
     n = 8 if ratio else 0
     m = n + 4
-    # Both image spans run to the end of their request. The second starts
-    # at the first gathered KV row, two positions before the first query.
-    left = (
-        torch.tensor([0, 1, 2, 2, 3], device="cuda", dtype=torch.int32)
-        if images
-        else None
-    )
-    right = (
-        torch.tensor([2, 1, 0, 1, 0], device="cuda", dtype=torch.int32)
-        if images
-        else None
-    )
+    # The second span [10, 17] extends past both ends of its gather.
+    # Even an empty gather must leave compressed counts intact.
+    left = right = None
+    if images:
+        left = torch.tensor([0, 1, 2, 4, 5], device="cuda", dtype=torch.int32)
+        right = torch.tensor([2, 1, 0, 3, 2], device="cuda", dtype=torch.int32)
     indices, lens = combine_topk_swa_indices(
         topk,
         starts[1:],
@@ -1060,7 +1056,7 @@ def test_mixed_prefill_indices_match_cached_window(ratio, images):
         k = min(4, (pos + 1) // ratio) if ratio else 0
         entries = [base, -1, -1, base + 3][:k]
         if images:
-            entries.extend(base + n + j for j in range(4 if row >= 3 else 3))
+            entries.extend(base + n + j for j in range(last_gather if row >= 3 else 3))
         else:
             entries.extend(
                 base + n + j - prefix for j in range(max(0, pos - 2), pos + 1)
@@ -1190,6 +1186,7 @@ def test_mixed_image_prefill_output_across_chunks(monkeypatch, ratio):
         swa = builder.build(0, common)
         assert swa.num_decode_tokens == 5
         assert len(swa.get_prefill_chunk_plan(ratio, 1, bool(ratio))) == 2
+        out.fill_(float("nan"))
         DeepseekV41AmpereMLAAttention._forward_prefill(
             layer, q, positions[5:], cache, swa_cache, out, metadata, swa
         )
