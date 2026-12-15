@@ -244,7 +244,8 @@ class KVCacheManager:
 
     def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int, int]:
         """Get the computed (cached) blocks for the request.
-        Note that the computed blocks must be full.
+        Local prefix hits respect atomic multimodal placeholders. External
+        matches added later by a KV connector are outside this lookup.
 
         Args:
             request: The request to get the computed blocks.
@@ -278,6 +279,29 @@ class KVCacheManager:
                 request.block_hashes, max_cache_hit_length
             )
         )
+        if self.kv_cache_config.disable_chunked_mm_input and request.mm_features:
+            while num_new_computed_tokens:
+                limit = self.coordinator.align_mm_cache_hit(
+                    request, num_new_computed_tokens
+                )
+                if limit == num_new_computed_tokens:
+                    break
+                # A shorter hit needs its own SWA window or Mamba checkpoint.
+                # Eviction can push that hit into yet another placeholder.
+                computed_blocks, num_new_computed_tokens, num_uncached = (
+                    self.coordinator.find_longest_cache_hit(
+                        request.block_hashes,
+                        max_cache_hit_length,
+                        hit_length_limit=limit,
+                    )
+                )
+            if num_uncached:
+                # A sparse group may already stop at the adjusted boundary
+                # while full attention still reports a junction inside the image.
+                junction = self.coordinator.align_mm_cache_hit(
+                    request, num_new_computed_tokens + num_uncached
+                )
+                num_uncached = junction - num_new_computed_tokens
 
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers

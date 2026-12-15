@@ -1869,6 +1869,80 @@ def test_mm_prefix_caching():
     assert num_computed_tokens == 3 * 16
 
 
+@pytest.mark.parametrize(
+    "start, length, atomic, expected",
+    [
+        (64, 65, True, 64),  # EAGLE can verify the block after the image start.
+        (0, 129, True, 0),
+        (17, 79, True, 96),  # Exactly the end of a fully cached image.
+        (64, 65, False, 96),
+    ],
+)
+def test_mm_prefix_cache_eagle_boundary(start, length, atomic, expected):
+    config = make_kv_cache_config(block_size=32, num_blocks=16)
+    config.disable_chunked_mm_input = atomic
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        hash_block_size=32,
+        use_eagle=True,
+        num_prefill_lookahead=4,
+    )
+    positions = [PlaceholderRange(start, length)]
+    tokens = list(range(140))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    assert manager.allocate_slots(seed, len(tokens)) is not None
+    manager.free(seed)
+    replay = make_request("replay", tokens, 32, sha256, positions)
+    blocks, hit, _ = manager.get_computed_blocks(replay)
+    assert hit == expected
+    assert len(blocks.blocks[0]) == hit // 32
+
+
+@pytest.mark.parametrize(
+    "split, evict, expected",
+    [(256, False, 256), (256, True, 128), (277, False, 128)],
+)
+def test_mm_prefix_cache_revalidates_mixed_windows(split, evict, expected):
+    """A missing SWA page can move the retry into an earlier image."""
+    config = make_kv_cache_config_three_types(32, 128, "sliding_window")
+    config.disable_chunked_mm_input = True
+    full = config.kv_cache_groups[0]
+    full.kv_cache_spec = replace(full.kv_cache_spec, block_size=64)
+    full.is_eagle_group = True
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        hash_block_size=32,
+        use_eagle=True,
+        num_prefill_lookahead=4,
+    )
+    # The hit at 448 splits image two. The retry at 256 is safe only
+    # if image one has ended and the long window still has its last page.
+    positions = [
+        PlaceholderRange(133, split - 133),
+        PlaceholderRange(split, 551 - split),
+    ]
+    tokens = list(range(551))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    assert manager.allocate_slots(seed, len(tokens)) is not None
+    original = manager.get_block_ids(seed.request_id)
+    manager.free(seed)
+    if evict:
+        manager.evict_blocks({original[2][7]})
+
+    replay = make_request("replay", tokens, 32, sha256, positions)
+    blocks, hit, boundary = manager.get_computed_blocks(replay)
+    assert hit == expected
+    assert boundary == 0
+    full_ids, short_ids, long_ids = blocks.get_block_ids()
+    assert full_ids == original[0][: hit // 64]
+    end = hit // 32
+    assert len(short_ids) == len(long_ids) == end
+    assert short_ids[-2:] == original[1][end - 2 : end]
+    assert long_ids[-4:] == original[2][end - 4 : end]
+
+
 def test_cache_key_salting():
     """
     This tests that cache salts are applied during hashing and the cache

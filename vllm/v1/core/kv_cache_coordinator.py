@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
+from bisect import bisect_left
 from collections.abc import Sequence
 from typing import NamedTuple
 
@@ -307,6 +308,23 @@ class KVCacheCoordinator(ABC):
             for manager in self.single_type_managers
         )
 
+    @property
+    def _cache_hit_alignment_tokens(self) -> int:
+        return self.scheduler_block_size
+
+    def align_mm_cache_hit(self, request: Request, hit: int) -> int:
+        """Back up to an aligned boundary outside any atomic placeholder."""
+        features = request.mm_features
+        index = bisect_left(features, hit, key=lambda f: f.mm_position.offset)
+        # Rounding down can split the preceding item in a run of images.
+        for i in range(index - 1, -1, -1):
+            pos = features[i].mm_position
+            if pos.offset + pos.length <= hit:
+                break
+            if pos.offset < hit:
+                hit = round_down(pos.offset, self._cache_hit_alignment_tokens)
+        return hit
+
     def get_replay_boundaries(self, request: Request) -> tuple[int, ...]:
         """Positions a later request replaying this prompt can resume at.
 
@@ -321,12 +339,20 @@ class KVCacheCoordinator(ABC):
         resend's hit to 0. The alignment is the scheduler block size, not the
         finer hash granularity, which would over-estimate the reach.
         """
-        if not self.eagle_group_ids:
+        atomic_mm = (
+            self.kv_cache_config.disable_chunked_mm_input and request.mm_features
+        )
+        if not self.eagle_group_ids and not atomic_mm:
             return (request.num_prompt_tokens - 1,)
         block = self.scheduler_block_size
-        resend = (request.num_prompt_tokens - 1) // block * block
-        extension = request.num_prompt_tokens // block * block
-        return tuple(sorted({max(resend - block, 0), max(extension - block, 0)}))
+        drop = block if self.eagle_group_ids else 0
+        resend = max(round_down(request.num_prompt_tokens - 1, block) - drop, 0)
+        extension = max(round_down(request.num_prompt_tokens, block) - drop, 0)
+        boundaries = {resend, extension}
+        if atomic_mm and self.retention_interval is not None:
+            # Sparse groups must save the window at the actual resume point.
+            boundaries = {self.align_mm_cache_hit(request, b) for b in boundaries}
+        return tuple(sorted(boundaries))
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         """
@@ -435,10 +461,16 @@ class KVCacheCoordinator(ABC):
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
+        *,
+        hit_length_limit: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         """Returns the per-group hit blocks, the hit length, and the number of
         ``num_uncached_common_prefix_tokens`` (a shared prefix that a
-        sparse-retention group has not cached yet; 0 unless hybrid)."""
+        sparse-retention group has not cached yet; 0 unless hybrid).
+
+        A lower hit_length_limit caps the result after the EAGLE drop, so
+        draft groups can still verify the block just beyond that boundary.
+        """
         pass
 
     def new_step_starts(self) -> None:
@@ -492,6 +524,8 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
+        *,
+        hit_length_limit: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [] for _ in range(self.num_single_type_manager)
@@ -554,14 +588,21 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
+        *,
+        hit_length_limit: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        drop_eagle_block = 0 in self.eagle_group_ids
+        if hit_length_limit is not None:
+            if drop_eagle_block and not isinstance(self.kv_cache_spec, MambaSpec):
+                hit_length_limit += self.block_size
+            max_cache_hit_length = min(max_cache_hit_length, hit_length_limit)
         hit_blocks, hit_length = self.single_type_managers[0].find_longest_cache_hit(
             block_hashes=block_hashes,
             max_length=max_cache_hit_length,
             kv_cache_group_ids=[0],
             block_pool=self.block_pool,
             kv_cache_spec=self.kv_cache_spec,
-            drop_eagle_block=0 in self.eagle_group_ids,
+            drop_eagle_block=drop_eagle_block,
             alignment_tokens=self.block_size,
             dcp_world_size=self.dcp_world_size,
             pcp_world_size=self.pcp_world_size,
@@ -808,6 +849,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
+        *,
+        hit_length_limit: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         """
         Find the longest cache hit using an iterative fixed-point algorithm.
@@ -820,6 +863,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         Args:
             block_hashes: The block hashes of the request.
             max_cache_hit_length: The maximum length of the cache hit.
+            hit_length_limit: Optional tighter bound after the EAGLE drop.
 
         Returns:
             A tuple containing:
@@ -831,6 +875,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
 
         num_groups = len(self.kv_cache_config.kv_cache_groups)
         hit_length = max_cache_hit_length
+        if hit_length_limit is not None:
+            hit_length = min(hit_length, hit_length_limit)
         longest_hit_length = 0
         hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * num_groups
         hit_length_by_group: list[int] = [0] * num_groups

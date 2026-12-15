@@ -1235,6 +1235,7 @@ def test_get_kv_cache_configs_multiple_workers():
 def test_get_kv_cache_configs_pp_sharding(asymmetric_memory):
     model_config = ModelConfig(max_model_len=512)
     vllm_config = VllmConfig(model_config=model_config)
+    vllm_config.scheduler_config.disable_chunked_mm_input = True
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     vllm_config.cache_config.prefix_cache_retention_interval = None
 
@@ -1262,6 +1263,7 @@ def test_get_kv_cache_configs_pp_sharding(asymmetric_memory):
     assert kv_cache_configs == [
         KVCacheConfig(
             num_blocks=expected_num_blocks,
+            disable_chunked_mm_input=True,
             kv_cache_tensors=[
                 KVCacheTensor(
                     size=ref_kv_cache_spec.page_size_bytes * expected_num_blocks,
@@ -1275,6 +1277,7 @@ def test_get_kv_cache_configs_pp_sharding(asymmetric_memory):
         ),
         KVCacheConfig(
             num_blocks=expected_num_blocks,
+            disable_chunked_mm_input=True,
             kv_cache_tensors=[
                 KVCacheTensor(
                     size=ref_kv_cache_spec.page_size_bytes * expected_num_blocks,
