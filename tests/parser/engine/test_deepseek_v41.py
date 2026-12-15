@@ -739,13 +739,66 @@ def test_tool_choice_none_expires_after_stream(batch):
         ]
 
 
-def test_delegating_late_prompt_enables_tool_parsing():
+@pytest.mark.parametrize("split", [0, 14, 30, 60, 120])
+def test_delegating_late_prompt_keeps_partial_dsml(split):
     tokenizer, _ = tokenizer_for("OK" + CALLS, False)
     parser = parser_for(tokenizer, {"thinking": False})
     request = _test_request(tools=DUMMY_TOOLS)
-    parser.parse_delta("OK", [100, 101], request, None, finished=False)
-    delta = parser.parse_delta(CALLS, [], request, [55, 51], finished=True)
-    assert [call.function.name for call in delta.tool_calls] == ["get_weather", "add"]
+    output = collect_output(
+        [
+            parser.parse_delta("OK" + CALLS[:split], [], request, None, finished=False),
+            parser.parse_delta(CALLS[split:], [], request, [55, 51], finished=True),
+        ]
+    )
+    assert output.content.strip() == "OK"
+    assert [tc["name"] for tc in output.tool_calls] == ["get_weather", "add"]
+    assert json.loads(output.tool_calls[0]["arguments"]) == {
+        "city": "杭州",
+        "count": 42,
+    }
+
+
+@pytest.mark.parametrize("late_prompt", [[55, 50], [55, 51]])
+def test_delegating_late_prompt_keeps_split_reasoning(late_prompt):
+    tokenizer, _ = tokenizer_for("Plan.</think>Hello", False)
+    parser = parser_for(tokenizer, {"thinking": True})
+    request = _test_request()
+    output = collect_output(
+        [
+            parser.parse_delta("Plan.</th", [], request, None, finished=False),
+            parser.parse_delta("ink>Hello", [], request, late_prompt, finished=True),
+        ]
+    )
+    assert output.reasoning == "Plan."
+    assert output.content == "Hello"
+
+
+def test_late_prompt_keeps_reasoning_token_count():
+    tokenizer, _ = tokenizer_for("12", False)
+    parser = parser_for(tokenizer, {"thinking": True})
+    request = _test_request()
+    parser.parse_delta("1", [100], request, None, finished=False)
+    parser.parse_delta("2", [101], request, [55, 51], finished=True)
+    assert parser.count_reasoning_tokens([100, 101]) == 2
+
+
+def test_late_prompt_after_held_back_text_keeps_initial_phase():
+    tokenizer, _ = tokenizer_for("12", False)
+    parser = parser_for(tokenizer, {"thinking": True})
+    request = _test_request()
+    parser.parse_delta("", [100], request, None, finished=False)
+    delta = parser.parse_delta("12", [101], request, [55, 51], finished=True)
+    assert delta.reasoning == "12" and not delta.content
+
+
+def test_delegating_prompt_during_empty_prefill_changes_initial_phase():
+    tokenizer, _ = tokenizer_for("Hello", False)
+    parser = parser_for(tokenizer, {"thinking": True})
+    request = _test_request()
+    assert parser.parse_delta("", [], request, None, finished=False) is None
+    assert parser.parse_delta("", [], request, [55, 51], finished=False) is None
+    delta = parser.parse_delta("Hello", [100], request, None, finished=True)
+    assert delta.content == "Hello" and not delta.reasoning
 
 
 def _string_tool(name, key):

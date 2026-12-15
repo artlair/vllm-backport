@@ -451,6 +451,9 @@ class DelegatingParser(Parser):
                 tool_call_id_type=self._stream_state.tool_call_id_type,
                 engine_based=self._engine_based,
             )
+        elif self._stream_state.prompt_reasoning_checked:
+            # Applying a prompt to a running engine discards buffered deltas.
+            return
         self._stream_state.prompt_token_ids = prompt_token_ids
         super().set_prompt_token_ids(prompt_token_ids)
 
@@ -887,13 +890,21 @@ class DelegatingParser(Parser):
             and prompt_token_ids is not None
         ):
             self.set_prompt_token_ids(prompt_token_ids)
-        self._initialize_history_tool_call_cnt(request)
         state = self._stream_state
         if not state.prompt_reasoning_checked:
+            # Empty prefill can carry prompt IDs before generation starts.
+            # The first output (including held-back token IDs) fixes the phase.
+            if not delta_text and not delta_token_ids and not finished:
+                return None
+            state.prompt_reasoning_checked = True
             prompt = state.prompt_token_ids
-            state.prompt_reasoning_checked = (
-                self._reasoning_parser is None or prompt is not None
-            )
+            if (
+                prompt is None
+                and self._reasoning_parser is not None
+                and self._reasoning_parser.engine_based_streaming
+            ):
+                # Ask the engine for its configured initial phase.
+                prompt = []
             if self._reasoning_parser is None or (
                 prompt is not None and self.is_reasoning_end(prompt)
             ):
@@ -904,6 +915,7 @@ class DelegatingParser(Parser):
                 # first generated tokens are classified correctly.
                 self._reasoning_parser.adjust_initial_state_from_prompt(prompt)
 
+        self._initialize_history_tool_call_cnt(request)
         current_text, current_token_ids = state.advance(delta_text, delta_token_ids)
         delta_message: DeltaMessage | None = None
         reasoning_transitioned = False
