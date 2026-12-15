@@ -1156,6 +1156,9 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.peek_request()
                 request_id = request.request_id
                 if resume_ids is not None:
+                    # Keep strict priority even if no holder can run this
+                    # step. A text bypass could take the last KV block a
+                    # continuation needs, so leave that allowance unused.
                     if not resume_ids:
                         break
                     if request_id not in resume_ids:
@@ -1553,6 +1556,12 @@ class Scheduler(SchedulerInterface):
                     # Encoder-decoder inputs are allocated only after admission.
                     if prior_encoder_pins is not None:
                         self._rollback_encoder_pins(request, prior_encoder_pins)
+                    if resume_ids is None and not load_kv_async and whole_mm:
+                        # An image hit still needs KV blocks. A continuation
+                        # behind it can finish and return those blocks.
+                        holders = self._ready_encoder_pin_holders() - {request_id}
+                        if holders:
+                            resume_ids = holders
                     if resume_ids is not None:
                         step_skipped_waiting.prepend_request(
                             request_queue.pop_request()
@@ -2026,6 +2035,11 @@ class Scheduler(SchedulerInterface):
         session.sampling_params = update.sampling_params
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
+        if self.use_v2_model_runner:
+            # WAITING no longer counts against the worker slot limit. Retire
+            # the previous turn before any other request can reuse its slot.
+            # The scheduler keeps the prompt and KV for the full re-add.
+            self.reset_preempted_req_ids.add(session.request_id)
         session.status = RequestStatus.WAITING
 
         if self.log_stats:

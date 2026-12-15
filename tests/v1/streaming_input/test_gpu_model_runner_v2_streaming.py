@@ -21,12 +21,12 @@ from vllm.v1.worker.gpu.states import RequestState
 
 
 @pytest.fixture
-def mock_model_runner_with_req_states():
+def mock_model_runner_with_req_states(request):
     """Create a mock MRv2 GPUModelRunner with a real RequestState."""
 
     runner = Mock(spec=GPUModelRunner)
     runner.req_states = RequestState(
-        max_num_reqs=10,
+        max_num_reqs=getattr(request, "param", 10),
         max_model_len=1024,
         max_num_batched_tokens=1024,
         num_speculative_steps=0,
@@ -208,3 +208,47 @@ def test_e2e_streaming_with_multimodal_features(
 
     # Verify updated prefill length
     assert req_states.prefill_len.np[new_idx] == 21
+
+
+@pytest.mark.parametrize("mock_model_runner_with_req_states", [1], indirect=True)
+@pytest.mark.parametrize("queued", [True, False])
+def test_streaming_transition_retires_slot_before_other_admission(
+    mock_model_runner_with_req_states, queued
+):
+    from tests.v1.core.test_scheduler import _model_output
+    from tests.v1.core.utils import create_requests, create_scheduler
+
+    runner = mock_model_runner_with_req_states
+    scheduler = create_scheduler(max_num_seqs=1, use_v2_model_runner=True)
+    (stream,) = create_requests(1, 16, req_ids=["stream"], max_tokens=1)
+    stream.resumable = True
+    scheduler.add_request(stream)
+    first = scheduler.schedule()
+    runner.add_requests(first)
+    assert runner.req_states.req_id_to_index == {"stream": 0}
+    (other,) = create_requests(1, 24, req_ids=["other"], max_tokens=1)
+    (update,) = create_requests(1, 8, req_ids=["stream"], max_tokens=1)
+    update.resumable = True
+    scheduler.add_request(other)
+    if queued:
+        scheduler.add_request(update)
+    _model_output(scheduler, first, [[42]])
+    if not queued:
+        scheduler.add_request(update)
+
+    # With a queued update the other request is first. A parked stream is
+    # first in skipped_waiting. In either order, only one slot is available.
+    for req_id in ["other", "stream"] if queued else ["stream", "other"]:
+        step = scheduler.schedule()
+        GPUModelRunner.finish_requests(runner, step)
+        runner.add_requests(step)
+        assert runner.req_states.req_id_to_index == {req_id: 0}
+        assert step.num_scheduled_tokens == {req_id: 8 if req_id == "stream" else 24}
+        if req_id == "stream":
+            assert runner.req_states.num_computed_tokens_np[0] == 16
+            assert runner.req_states.prefill_len.np[0] == 24
+            assert step.scheduled_new_reqs[
+                0
+            ].block_ids == scheduler.kv_cache_manager.get_block_ids("stream")
+            scheduler.add_request(create_requests(1, 1, req_ids=["stream"])[0])
+        _model_output(scheduler, step, [[42]])

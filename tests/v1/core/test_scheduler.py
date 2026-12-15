@@ -7547,6 +7547,41 @@ def test_mm_prefill_waiting_head_allows_pin_holder_to_resume(
     assert scheduler.schedule().num_scheduled_tokens == {"1": 576}
 
 
+def test_mm_prefill_kv_blocked_head_allows_holder_to_finish():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        max_model_len=1024,
+        disable_chunked_mm_input=True,
+        num_blocks=38,
+        block_size=16,
+    )
+    scheduler.num_prefill_lookahead = 1
+    stream, head = create_requests(
+        2,
+        576,
+        max_tokens=1,
+        mm_hashes_list=[["a"], ["a"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=576)] for _ in range(2)],
+    )
+    stream.resumable = True
+    scheduler.add_request(stream)
+    first = scheduler.schedule()
+    scheduler.add_request(head)
+    (update,) = create_requests(1, 8, req_ids=["0"], max_tokens=1)
+    update.resumable = True
+    scheduler.add_request(update)
+    scheduler.add_request(create_requests(1, 1, req_ids=["0"])[0])
+    _model_output(scheduler, first, [[42]])
+    # The head hits the encoder cache but cannot get 36 KV blocks until
+    # the continuation uses the last free block and finishes.
+    resumed = scheduler.schedule()
+    assert resumed.num_scheduled_tokens == {"0": 8}
+    _model_output(scheduler, resumed, [[42]])
+    assert stream.is_finished()
+    assert scheduler.schedule().num_scheduled_tokens == {"1": 576}
+
+
 @pytest.mark.parametrize("fail_kv", [False, True])
 def test_mm_prefill_failed_resume_keeps_pins_and_tries_next_holder(
     monkeypatch, fail_kv
