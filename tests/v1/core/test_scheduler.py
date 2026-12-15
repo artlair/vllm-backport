@@ -7547,6 +7547,116 @@ def test_mm_prefill_waiting_head_allows_pin_holder_to_resume(
     assert scheduler.schedule().num_scheduled_tokens == {"1": 576}
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_mm_prefill_stream_releases_pin_before_reserving_next_image(async_scheduling):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        max_model_len=2048,
+        disable_chunked_mm_input=True,
+        async_scheduling=async_scheduling,
+        use_v2_model_runner=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    (stream,) = create_requests(
+        1,
+        576,
+        max_tokens=1,
+        req_ids=["s"],
+        mm_hashes_list=[["a"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=576)]],
+    )
+    (blocked,) = create_requests(
+        1,
+        601,
+        max_tokens=1,
+        req_ids=["b"],
+        mm_hashes_list=[["b"]],
+        mm_positions=[[PlaceholderRange(offset=25, length=576)]],
+    )
+    stream.resumable = True
+    scheduler.add_request(stream)
+    scheduler.add_request(blocked)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"s": 576, "b": 24}
+    _model_output(scheduler, first, [[42], []])
+    (update,) = create_requests(
+        1,
+        584,
+        max_tokens=1,
+        req_ids=["s"],
+        mm_hashes_list=[["next"]],
+        mm_positions=[[PlaceholderRange(offset=8, length=576)]],
+    )
+    update.resumable = True
+    scheduler.add_request(update)
+    scheduler.add_request(create_requests(1, 1, req_ids=["s"])[0])
+    # Seven text tokens release A without touching the next image. The
+    # waiting continuation must not take B's reservation to do that.
+    for expected, output in [
+        ({"s": 7}, [[]]),
+        ({"b": 577}, [[42]]),
+        ({"s": 577}, [[42]]),
+    ]:
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == expected
+        _model_output(scheduler, step, output)
+    assert stream.is_finished() and blocked.is_finished()
+    assert stream.num_preemptions == 0
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_mm_prefill_stream_pin_cycle_replays_one_holder(async_scheduling):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1200,
+        max_model_len=2048,
+        disable_chunked_mm_input=True,
+        async_scheduling=async_scheduling,
+        use_v2_model_runner=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    streams = create_requests(
+        2,
+        576,
+        max_tokens=1,
+        mm_positions=[[PlaceholderRange(offset=0, length=576)] for _ in range(2)],
+    )
+    for stream in streams:
+        stream.resumable = True
+        scheduler.add_request(stream)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"0": 576, "1": 576}
+    _model_output(scheduler, first, [[42], [42]])
+    # No text-only boundary before the new images. Neither can advance
+    # until one previous turn releases its pin by replaying the prompt.
+    for update in create_requests(
+        2,
+        577,
+        max_tokens=1,
+        mm_hashes_list=[["new0"], ["new1"]],
+        mm_positions=[[PlaceholderRange(offset=1, length=576)] for _ in range(2)],
+    ):
+        update.resumable = True
+        scheduler.add_request(update)
+        scheduler.add_request(create_requests(1, 1, req_ids=[update.request_id])[0])
+    for _ in range(5):
+        step = scheduler.schedule()
+        _model_output(
+            scheduler,
+            step,
+            [
+                [] if scheduler.requests[rid].is_prefill_chunk else [42]
+                for rid in step.num_scheduled_tokens
+            ],
+        )
+        if all(s.is_finished() for s in streams):
+            break
+    assert [list(s.output_token_ids) for s in streams] == [[42], [42]]
+    assert sum(s.num_preemptions for s in streams) == 1
+    assert all(s.num_prompt_tokens == 1153 for s in streams)
+
+
 def test_mm_prefill_kv_blocked_head_allows_holder_to_finish():
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
@@ -7616,15 +7726,15 @@ def test_mm_prefill_failed_resume_keeps_pins_and_tries_next_holder(
     first = scheduler.schedule()
     assert first.num_scheduled_tokens == {"s1": 576, "s2": 576, "0": 48}
     _model_output(scheduler, first, [[42], [42], []])
-    # s1 needs more encoder space or fails KV admission. Neither failure
-    # should drop its first pin or stop s2 from releasing its own.
+    # With no safe prefix, s1 needs more encoder space or fails KV
+    # admission. Neither failure should drop its first pin or stop s2.
     (update,) = create_requests(
         1,
-        584,
+        577,
         max_tokens=1,
         req_ids=["s1"],
         mm_hashes_list=[[s2.mm_features[0].identifier if fail_kv else "next"]],
-        mm_positions=[[PlaceholderRange(offset=8, length=576)]],
+        mm_positions=[[PlaceholderRange(offset=1, length=576)]],
     )
     (text,) = create_requests(1, 8, max_tokens=1, req_ids=["s2"])
     for req in (update, text):
@@ -7644,6 +7754,58 @@ def test_mm_prefill_failed_resume_keeps_pins_and_tries_next_holder(
     assert resumed.num_scheduled_tokens == {"s2": 8}
     _model_output(scheduler, resumed, [[42]])
     assert not cache.get_cached_input_ids(s2)
+
+
+def test_mm_prefill_stall_replaces_reservation_after_eviction():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1200,
+        max_model_len=4096,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    cache = EncoderCacheManager(cache_size=1800)
+    scheduler.encoder_cache_manager = cache
+    (request,) = create_requests(
+        1,
+        2352,
+        max_tokens=1,
+        req_ids=["images"],
+        mm_hashes_list=[list("abcc")],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=o, length=n)
+                for o, n in [(0, 576), (576, 576), (1154, 599), (1753, 599)]
+            ]
+        ],
+    )
+    cache.allocate(request, 2)
+    cache.free(request)
+    for text in create_requests(2, 1, max_tokens=2):
+        scheduler.add_request(text)
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens["images"] == 1153
+    _model_output(scheduler, first, [[42], [42], []])
+    assert scheduler._mm_encoder_reservations[request].slots == 1152
+
+    # Displace C while two live decodes leave one row too few to start
+    # the last span. The refreshed plan should no longer reserve A+B.
+    (other,) = create_requests(
+        1,
+        576,
+        req_ids=["other"],
+        mm_positions=[[PlaceholderRange(offset=0, length=576)]],
+    )
+    assert cache.can_allocate(other, 0, 1200, 0)
+    cache.allocate(other, 0)
+    cache.free(other)
+    assert "c" not in cache.cached
+    busy = scheduler.schedule()
+    assert busy.num_scheduled_tokens == {"0": 1, "1": 1}
+    assert scheduler._mm_encoder_reservations[request].slots == 599
+    _model_output(scheduler, busy, [[42], [42]])
+    assert scheduler.schedule().scheduled_encoder_inputs == {"images": [2]}
 
 
 def test_mm_prefill_self_warmed_image_needs_no_second_compute():

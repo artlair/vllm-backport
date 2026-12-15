@@ -79,6 +79,7 @@ logger = init_logger(__name__)
 
 
 class _EncoderReservation(NamedTuple):
+    # Zero while a resuming stream advances through pin-releasing text.
     slots: int
     # Start -> end of spans that must share one cold encoder allocation.
     groups: dict[int, int]
@@ -947,6 +948,26 @@ class Scheduler(SchedulerInterface):
             external_load_encoder_input: list[int] = []
             new_encoder_compute_budget = encoder_compute_budget
             if request.has_encoder_inputs:
+                reservation = self._mm_encoder_reservations.get(request)
+                if reservation is not None and not reservation.slots:
+                    # The previous turn released its pin. Reserve the new
+                    # images only once earlier prefills have made room.
+                    plan = self._plan_whole_mm_prefill(
+                        request, request.num_computed_tokens, target_capacity
+                    )
+                    if plan is None:
+                        self.admission_error_reqs.add(request.request_id)
+                        req_index += 1
+                        continue
+                    if (
+                        sum(r.slots for r in self._mm_encoder_reservations.values())
+                        + plan.slots
+                        > self.encoder_cache_manager.cache_size
+                    ):
+                        hold_admission = True
+                        req_index += 1
+                        continue
+                    self._mm_encoder_reservations[request] = plan
                 (
                     encoder_inputs_to_schedule,
                     num_new_tokens,
@@ -986,6 +1007,8 @@ class Scheduler(SchedulerInterface):
                         )
                         self.admission_error_reqs.add(request.request_id)
                     else:
+                        if request in self._mm_encoder_reservations:
+                            self._mm_encoder_reservations[request] = plan
                         # Let existing decodes drain before adding more work.
                         hold_admission = True
                 # The request cannot be scheduled because one of the following
@@ -1137,6 +1160,7 @@ class Scheduler(SchedulerInterface):
             bypassed: Request | None = None
             step_skipped_waiting = create_request_queue(self.policy)
             resume_ids = self._ready_encoder_pin_holders() if hold_admission else None
+            replay_holder: Request | None = None
 
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
                 if (
@@ -1480,9 +1504,28 @@ class Scheduler(SchedulerInterface):
                         + encoder_plan.slots
                         > self.encoder_cache_manager.cache_size
                     ):
-                        # Two individually feasible prefills must not pin
-                        # each other's remaining encoder working space.
-                        num_new_tokens = 0
+                        # Never acquire a competing pin. A continuation may
+                        # still advance to the next image's safe boundary to
+                        # release the pin that is blocking the running batch.
+                        prefix = 0
+                        if prior_encoder_pins and request.resumable:
+                            start, _ = next(
+                                self._whole_mm_spans(
+                                    request, num_computed_tokens, encoder_plan
+                                )
+                            )
+                            prefix = min(num_new_tokens, start - num_computed_tokens)
+                            # A shorter prefix can leave a lookahead pin
+                            # live while the continuation waits for space.
+                            if prefix < self.num_prefill_lookahead:
+                                prefix = 0
+                            else:
+                                self._rollback_encoder_pins(request, prior_encoder_pins)
+                                encoder_inputs_to_schedule = []
+                                external_load_encoder_input = []
+                                new_encoder_compute_budget = encoder_compute_budget
+                                encoder_plan = _EncoderReservation(0, {})
+                        num_new_tokens = prefix
                     if num_new_tokens == 0:
                         if prior_encoder_pins is not None:
                             self._rollback_encoder_pins(request, prior_encoder_pins)
@@ -1494,6 +1537,13 @@ class Scheduler(SchedulerInterface):
                             if holders:
                                 resume_ids = holders
                         if resume_ids is not None:
+                            if (
+                                prior_encoder_pins
+                                and request.resumable
+                                and not request.num_in_flight_tokens
+                                and whole_mm
+                            ):
+                                replay_holder = request
                             step_skipped_waiting.prepend_request(
                                 request_queue.pop_request()
                             )
@@ -1667,11 +1717,7 @@ class Scheduler(SchedulerInterface):
                 # Only track requests that will still be prefilling after this chunk.
                 if num_computed_tokens + num_new_tokens < request.num_tokens:
                     self._inflight_prefills.add(request)
-                    if (
-                        encoder_plan is not None
-                        and encoder_plan.slots
-                        and self.num_prefill_lookahead
-                    ):
+                    if encoder_plan is not None and self.num_prefill_lookahead:
                         self._mm_encoder_reservations[request] = encoder_plan
                 # Encoder-related.
                 if encoder_inputs_to_schedule:
@@ -1693,6 +1739,13 @@ class Scheduler(SchedulerInterface):
                     # A single trailing text admission per blocked request.
                     self._mm_text_bypass_used.add(bypassed)
                     break
+
+            # With no safe prefix and no other progress, two continuations
+            # can each need the other's pin. Replay at most one per idle
+            # step. A replay has no pins, so cannot be picked again.
+            if replay_holder is not None and not num_scheduled_tokens:
+                step_skipped_waiting.remove_request(replay_holder)
+                self._preempt_request(replay_holder, scheduled_timestamp)
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_waiting:
@@ -1906,14 +1959,21 @@ class Scheduler(SchedulerInterface):
         tokens out of order, and for connectors with a pending KV hand-off,
         which the preemption's block free would leave without valid KV.
         """
-        assert request.status == RequestStatus.RUNNING, (
-            "Only running requests can be preempted"
+        replay_stream = request.resumable and request.status == RequestStatus.WAITING
+        assert request.status == RequestStatus.RUNNING or (
+            replay_stream and not request.num_in_flight_tokens
         )
         self._free_request_blocks(request)
-        self.encoder_cache_manager.free(request)
+        if replay_stream and self.ec_connector is not None:
+            for i in list(self.encoder_cache_manager.get_cached_input_ids(request)):
+                self._free_encoder_input(request, i)
+        else:
+            self.encoder_cache_manager.free(request)
         self._inflight_prefills.discard(request)
         self._mm_encoder_reservations.pop(request, None)
-        request.status = RequestStatus.PREEMPTED
+        # A continuation carries a new prompt and must be re-added in full.
+        if not replay_stream:
+            request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
