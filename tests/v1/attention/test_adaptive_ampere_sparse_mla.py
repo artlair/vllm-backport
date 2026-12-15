@@ -1018,7 +1018,10 @@ def test_captured_decode_replay_matches_per_request_reference(bucket, monkeypatc
 @GPU
 @pytest.mark.parametrize("ratio", [0, 1, 2])
 @pytest.mark.parametrize("max_image_tokens", [0, 1024])
-def test_prefill_warmup_covers_text_and_image_widths(ratio, max_image_tokens):
+@patch.object(rocm, "_combine_topk_swa_indices_torch", side_effect=AssertionError)
+def test_prefill_warmup_covers_text_and_image_widths(
+    _fallback, ratio, max_image_tokens
+):
     topk = 512 if ratio else 0
     warmup = rocm._COMBINE_TOPK_SWA_WARMUP
     keys = warmup.get_warmup_keys(
@@ -1061,7 +1064,8 @@ def test_prefill_warmup_covers_text_and_image_widths(ratio, max_image_tokens):
 
 
 @GPU
-def test_full_image_keeps_the_last_swa_tile():
+@patch.object(rocm, "_combine_topk_swa_indices_torch", side_effect=AssertionError)
+def test_full_image_keeps_the_last_swa_tile(_fallback):
     # 127 cached text positions and a full image occupy all but one column.
     left = torch.arange(1024, device="cuda", dtype=torch.int32)
     starts = torch.tensor([0, 1024], device="cuda", dtype=torch.int32)
