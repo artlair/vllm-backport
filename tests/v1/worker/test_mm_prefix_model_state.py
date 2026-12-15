@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """V2 multimodal attention on PP stages with and without an encoder."""
 
+from copy import copy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -24,18 +25,13 @@ WINDOW = 128
 BLOCK_SIZE = 64
 
 
-def _state(
-    first_rank, *, vision=True, clamp=True, model_clamp=False, device="cpu", **hf_kwargs
-):
+def _state(first_rank, *, vision=True, model_clamp=False, device="cpu", **hf_kwargs):
     hf = DeepseekV41Config(
         text_config={"sliding_window": WINDOW},
         vision_config={"num_hidden_layers": int(vision)},
     )
-    text = SimpleNamespace(
-        sliding_window=WINDOW,
-        mm_prefix_clamp_sliding_window=clamp,
-        **hf_kwargs,
-    )
+    text = copy(hf)
+    text.update(hf_kwargs)
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             hf_config=hf,
@@ -72,7 +68,12 @@ def _add(state, index, req_id, *positions):
 
 class _RangeBuilder:
     def build(self, common_prefix_len, common_attn_metadata):
-        return common_attn_metadata.mm_req_doc_ranges
+        ranges = common_attn_metadata.mm_req_doc_ranges
+        if ranges is not None:
+            assert (
+                sum(map(len, ranges.values())) <= common_attn_metadata.num_actual_tokens
+            )
+        return ranges
 
 
 def _prepare(state, req_ids, query_len, *, context=0, builder=None):
@@ -103,7 +104,7 @@ def _prepare(state, req_ids, query_len, *, context=0, builder=None):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("first_rank", [True, False])
 def test_mm_ranges_follow_request_across_batches_and_reuse(first_rank):
-    state = _state(first_rank)
+    state = _state(first_rank, mm_prefix_span_leading_pad_modulus=0)
     _add(state, 0, "images", PlaceholderRange(2, 274), PlaceholderRange(276, 274))
     _add(state, 1, "text")
     assert _prepare(state, ["text", "images"], 276) == {0: [], 1: [(2, 275)]}
@@ -127,7 +128,7 @@ def test_mm_ranges_follow_request_across_batches_and_reuse(first_rank):
     [
         ({"mm_prefix_span_leading_pad_modulus": 2}, [(3, 7), (9, 13)]),
         ({"mm_prefix_span_leading_pad_modulus": None}, [(4, 6), (10, 12)]),
-        ({}, [(4, 6), (10, 12)]),
+        ({"mm_prefix_span_leading_pad_modulus": 0}, [(4, 6), (10, 12)]),
     ],
 )
 def test_aligned_image_block_or_embed_mask(hf_kwargs, expected):
@@ -156,14 +157,21 @@ def test_v41_streaming_append_preserves_emitted_padding(first_rank, pad):
 
 @pytest.mark.cpu_test
 def test_unclamped_window_filters_only_oversized_spans():
-    state = _state(True, clamp=False)
+    state = _state(
+        True, mm_prefix_clamp_sliding_window=False, mm_prefix_span_leading_pad_modulus=0
+    )
     _add(state, 0, "images", PlaceholderRange(0, 128), PlaceholderRange(128, 129))
     assert _prepare(state, ["images"], 257) == {0: [(0, 127)]}
 
 
 @pytest.mark.cpu_test
 def test_model_level_clamp_retains_only_visual_ranges():
-    state = _state(False, clamp=False, model_clamp=True)
+    state = _state(
+        False,
+        mm_prefix_clamp_sliding_window=False,
+        model_clamp=True,
+        mm_prefix_span_leading_pad_modulus=0,
+    )
     features = [
         MultiModalFeatureSpec(None, modality, modality, PlaceholderRange(i * 129, 129))
         for i, modality in enumerate(("image", "audio", "video", "prompt_embeds"))
@@ -197,26 +205,52 @@ def _swa_builder(state):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("first_rank", [True, False])
 @pytest.mark.parametrize("length", [5, 274])
-def test_v41_sparse_swa_sees_entire_image_on_each_pp_stage(first_rank, length):
-    state = _state(first_rank, device="cuda")
+@pytest.mark.parametrize("hf_kwargs", [{}, {"mm_prefix_span_leading_pad_modulus": 0}])
+def test_v41_sparse_swa_sees_entire_image_on_each_pp_stage(
+    first_rank, length, hf_kwargs
+):
+    state = _state(first_rank, device="cuda", **hf_kwargs)
     builder = _swa_builder(state)
+    modulus = getattr(
+        state.model_config.hf_text_config, "mm_prefix_span_leading_pad_modulus", 0
+    )
+    start = 3 if modulus else 2
+    second_offset = start + length
+    pad = int(bool(modulus) and second_offset % 2 == 0)
     _add(
         state,
         0,
         "images",
-        PlaceholderRange(2, length),
-        PlaceholderRange(2 + length, length),
+        PlaceholderRange(2, second_offset - 2),
+        PlaceholderRange(second_offset, length + pad),
     )
-    first = _prepare(state, ["images"], 2 + length, builder=builder)
-    assert first.prefill_swa_lens[:3].tolist() == [1, 2, 2 + length]
-    second = _prepare(state, ["images"], length, context=2 + length, builder=builder)
-    assert second.prefill_swa_lens[0].item() == min(WINDOW, 3 + length) + length - 1
+    first = _prepare(state, ["images"], second_offset, builder=builder)
+    assert first.prefill_swa_lens[:start].tolist() == list(range(1, start + 1))
+    assert first.prefill_swa_lens[start].item() == second_offset
+    second = _prepare(
+        state, ["images"], length + pad, context=second_offset, builder=builder
+    )
+    assert (
+        second.prefill_swa_lens[pad].item()
+        == min(WINDOW, second_offset + pad + 1) + length - 1
+    )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param("cpu", marks=pytest.mark.cpu_test),
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize("first_rank", [True, False])
-def test_swa_span_buffer_only_receives_scheduled_images(first_rank):
-    state = _state(first_rank, device="cuda", mm_prefix_span_leading_pad_modulus=2)
+def test_swa_span_buffer_only_receives_scheduled_images(first_rank, device):
+    state = _state(first_rank, device=device, mm_prefix_span_leading_pad_modulus=2)
     # 1050 images exceed the 1024-token step budget. Each request schedules
     # just one image with a leading pad at position zero.
     req_ids = ["a", "b", "c"]
@@ -224,5 +258,8 @@ def test_swa_span_buffer_only_receives_scheduled_images(first_rank):
     positions.extend(PlaceholderRange(1 + i * 274, 274) for i in range(1, 350))
     for i, req_id in enumerate(req_ids):
         _add(state, i, req_id, *positions)
+    if device == "cpu":
+        assert _prepare(state, req_ids, 275) == {i: [(1, 274)] for i in range(3)}
+        return
     md = _prepare(state, req_ids, 275, builder=_swa_builder(state))
     assert md.prefill_swa_lens.view(3, 275)[:, :2].tolist() == [[1, 275]] * 3
