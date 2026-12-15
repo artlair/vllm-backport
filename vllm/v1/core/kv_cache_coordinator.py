@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from bisect import bisect_left
 from collections.abc import Sequence
+from math import lcm
 from typing import NamedTuple
 
 from vllm.logger import init_logger
@@ -883,6 +884,47 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             return num_tokens
         return round_down(num_tokens, self.scheduler_block_size)
 
+    def _atomic_page_boundaries(
+        self, request: Request, boundaries: tuple[int, ...]
+    ) -> tuple[int, ...]:
+        """Include whole-page fallbacks alongside fine-grained replay points."""
+        reachable = set(boundaries)
+        # Full attention registers only the final partial hash. If the
+        # logits cap excludes it, a resend needs the preceding full page.
+        if request.num_prompt_tokens % self.hash_block_size == 0:
+            for group in self.attention_groups:
+                if not isinstance(group.spec, FullAttentionSpec):
+                    continue
+                page = self.single_type_managers[group.group_ids[0]].block_size
+                proof = round_down(request.num_prompt_tokens - 1, page)
+                drop = self.hash_block_size if group.use_eagle else 0
+                reachable.add(
+                    align_mm_cache_hit(
+                        request.mm_features, max(0, proof - drop), self.hash_block_size
+                    )
+                )
+
+        # A physical Mamba checkpoint may precede the fine hit by several
+        # images. SWA needs its window at that checkpoint as well.
+        pages = {
+            group.spec.block_size
+            for group in self.attention_groups
+            if isinstance(group.spec, MambaSpec)
+            and group.spec.block_size > self.hash_block_size
+        }
+        if len(pages) > 1:
+            # Also cover the last checkpoint all Mamba groups can share.
+            pages.add(lcm(*pages))
+        fine_boundaries = tuple(reachable)
+        for page in pages:
+            reachable.update(
+                align_mm_cache_hit(
+                    request.mm_features, round_down(boundary, page), page
+                )
+                for boundary in fine_boundaries
+            )
+        return tuple(sorted(reachable))
+
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         cached_num_computed_tokens = self._align_cacheable(num_computed_tokens)
         boundaries = (
@@ -895,6 +937,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             and self.retention_interval is not None
             and self._uses_atomic_mm_prefix_cache(request)
         )
+        if atomic_fine_hits:
+            boundaries = self._atomic_page_boundaries(request, boundaries)
         for manager in self.single_type_managers:
             num_tokens_to_cache = cached_num_computed_tokens
             # EAGLE groups match one block past each aligned boundary and drop
@@ -919,15 +963,12 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 and isinstance(manager, MambaManager)
                 and manager.block_size > self.hash_block_size
             ):
-                # The retention mask can pin only whole Mamba pages. Flooring
-                # a fine hit to such a page can land in an earlier image.
+                # Partial states are registered separately. Letting the
+                # mask floor a fine hit could pin a state inside an image.
                 group_boundaries = tuple(
-                    align_mm_cache_hit(
-                        request.mm_features,
-                        round_down(boundary, manager.block_size),
-                        manager.block_size,
-                    )
+                    boundary
                     for boundary in boundaries
+                    if boundary % manager.block_size == 0
                 )
             manager.cache_blocks(
                 request,
@@ -1049,11 +1090,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 )
                 if hit_length_limit is not None:
                     _new_hit_length = min(_new_hit_length, curr_hit_length)
-                if drop_eagle_block:
-                    eagle_verified.add(idx)
-                elif _new_hit_length < curr_hit_length:
+                if _new_hit_length < curr_hit_length:
                     # length shrunk; invalidate previous eagle verifications
                     eagle_verified.clear()
+                if drop_eagle_block:
+                    eagle_verified.add(idx)
                 curr_hit_length = _new_hit_length
                 for group_id, blocks in zip(group_ids, hit_blocks):
                     hit_blocks_by_group[group_id] = blocks

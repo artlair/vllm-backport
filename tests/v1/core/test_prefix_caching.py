@@ -2084,6 +2084,61 @@ def test_mm_prefix_cache_retry_preserves_later_junction(start):
     assert (hit, boundary) == (0, 448)
 
 
+def test_atomic_mm_swa_retains_mamba_fallback_and_fine_extension():
+    config = make_kv_cache_config_three_types(32, 64)
+    full, swa, mamba = config.kv_cache_groups
+    full.kv_cache_spec = replace(full.kv_cache_spec, block_size=64)
+    swa.kv_cache_spec = replace(swa.kv_cache_spec, sliding_window=128)
+    mamba.kv_cache_spec = replace(
+        mamba.kv_cache_spec, block_size=128, mamba_cache_mode="align"
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        hash_block_size=32,
+        retention_interval=0,
+        disable_chunked_mm_input=True,
+    )
+    positions = [PlaceholderRange(100, 28), PlaceholderRange(160, 64)]
+    tokens = list(range(224))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    assert manager.allocate_slots(seed, 128) is not None
+    seed.num_computed_tokens = 128
+    assert manager.allocate_slots(seed, 96) is not None
+    manager.free(seed)
+    manager.new_step_starts()
+
+    replay = make_request("replay", tokens, 32, sha256, positions)
+    blocks, hit, junction = manager.get_computed_blocks(replay)
+    # The fine boundary at 160 has no Mamba state. SWA also needs the
+    # four pages ending at the last whole Mamba checkpoint.
+    assert (hit, junction) == (128, 160)
+    assert all(not page.is_null for page in blocks.blocks[1])
+    extension = make_request("extension", tokens + [999], 32, sha256, positions)
+    _, hit, _ = manager.get_computed_blocks(extension)
+    assert hit == 224
+
+
+def test_eagle_rechecks_window_proof_when_another_draft_group_shrinks():
+    config = make_kv_cache_config_three_types(32, 64, "sliding_window")
+    full = config.kv_cache_groups[0]
+    full.kv_cache_spec = replace(full.kv_cache_spec, block_size=64)
+    manager = make_kv_cache_manager(
+        config, max_model_len=2048, hash_block_size=32, use_eagle=True
+    )
+    tokens = list(range(400))
+    seed = make_request("seed", tokens, 32, sha256)
+    assert manager.allocate_slots(seed, len(tokens)) is not None
+    _, short, long = manager.get_block_ids(seed.request_id)
+    manager.free(seed)
+    # The long window falls back to 128. The short window has the data
+    # for that hit but has lost the proof page that follows it.
+    manager.evict_blocks({long[6], long[8], short[4]})
+    replay = make_request("replay", tokens, 32, sha256)
+    _, hit, _ = manager.get_computed_blocks(replay)
+    assert hit == 64
+
+
 def test_cache_key_salting():
     """
     This tests that cache salts are applied during hashing and the cache

@@ -143,8 +143,9 @@ def make_full_mamba_manager(
     )
 
 
+@pytest.mark.parametrize("length", [274, 65])
 @pytest.mark.parametrize("use_eagle", [False, True])
-def test_atomic_mm_retry_uses_enclosing_dcp_page(use_eagle):
+def test_atomic_mm_retry_uses_enclosing_dcp_page(use_eagle, length):
     manager = make_full_mamba_manager(
         dcp_world_size=4,
         hash_block_size=32,
@@ -154,12 +155,14 @@ def test_atomic_mm_retry_uses_enclosing_dcp_page(use_eagle):
         use_eagle=use_eagle,
         disable_chunked_mm_input=True,
     )
-    positions = [PlaceholderRange(192, 274)]
-    tokens = list(range(466))
+    # At length 65 the enclosing page also contains a later checkpoint.
+    # The page proves the hit, but the Mamba state must still be from 192.
+    positions = [PlaceholderRange(192, length)]
+    tokens = list(range(192 + length))
     seed = make_request("seed", tokens, 32, sha256, positions)
     assert manager.allocate_slots(seed, 192) is not None
     seed.num_computed_tokens = 192
-    assert manager.allocate_slots(seed, 274) is not None
+    assert manager.allocate_slots(seed, length) is not None
     original = manager.get_block_ids(seed.request_id)
     manager.free(seed)
     manager.new_step_starts()
@@ -172,7 +175,8 @@ def test_atomic_mm_retry_uses_enclosing_dcp_page(use_eagle):
     assert mamba[-1] == original[1][5] != 0
 
 
-def test_atomic_mm_retains_complete_image_inside_dcp_page():
+@pytest.mark.parametrize("prompt_len, image_end", [(193, 192), (192, 128), (256, 128)])
+def test_atomic_mm_retains_dcp_resend_and_extension(prompt_len, image_end):
     manager = make_full_mamba_manager(
         dcp_world_size=4,
         hash_block_size=32,
@@ -181,17 +185,21 @@ def test_atomic_mm_retains_complete_image_inside_dcp_page():
         disable_chunked_mm_input=True,
     )
     manager.coordinator.retention_interval = 0
-    positions = [PlaceholderRange(2, 190)]
-    tokens = list(range(193))
+    positions = [PlaceholderRange(2, image_end - 2)]
+    tokens = list(range(prompt_len))
     seed = make_request("seed", tokens, 32, sha256, positions)
-    assert manager.allocate_slots(seed, 192) is not None
-    seed.num_computed_tokens = 192
-    assert manager.allocate_slots(seed, 1) is not None
+    assert manager.allocate_slots(seed, image_end) is not None
+    seed.num_computed_tokens = image_end
+    assert manager.allocate_slots(seed, prompt_len - image_end) is not None
     manager.free(seed)
     manager.new_step_starts()
     replay = make_request("replay", tokens, 32, sha256, positions)
     _, hit, _ = manager.get_computed_blocks(replay)
-    assert hit == 192
+    # A resend can use a registered partial tail only below the logits cap.
+    assert hit == image_end
+    extension = make_request("extension", tokens + [999], 32, sha256, positions)
+    _, hit, _ = manager.get_computed_blocks(extension)
+    assert hit == prompt_len // 32 * 32
 
 
 @pytest.mark.parametrize("first_end", [128, 140])
