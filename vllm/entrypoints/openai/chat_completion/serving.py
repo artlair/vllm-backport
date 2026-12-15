@@ -516,11 +516,15 @@ class OpenAIServingChat(GenerateBaseServing):
         )
 
         last_res: RequestOutput | None = None
+        # Parallel sampling can return only a subset of choices in prefill.
+        # Every choice shares the same prompt, even if its first delta is late.
+        prompt_ids: list[int] | None = None
         try:
             async for res in result_generator:
                 last_res = res
                 if res.prompt_token_ids is not None:
-                    num_prompt_tokens = len(res.prompt_token_ids)
+                    prompt_ids = res.prompt_token_ids
+                    num_prompt_tokens = len(prompt_ids)
                     if res.encoder_prompt_token_ids is not None:
                         num_prompt_tokens += len(res.encoder_prompt_token_ids)
 
@@ -651,9 +655,6 @@ class OpenAIServingChat(GenerateBaseServing):
                         and not output.token_ids
                         and not previous_num_tokens[i]
                     ):
-                        # Chunked prefill may be the only chunk with prompt IDs.
-                        if parser is not None and res.prompt_token_ids is not None:
-                            parser.set_prompt_token_ids(res.prompt_token_ids)
                         continue
 
                     delta_message: DeltaMessage | None
@@ -663,7 +664,7 @@ class OpenAIServingChat(GenerateBaseServing):
                             delta_text=delta_text,
                             delta_token_ids=as_list(output.token_ids),
                             request=request,
-                            prompt_token_ids=res.prompt_token_ids,
+                            prompt_token_ids=prompt_ids,
                             finished=output.finish_reason is not None,
                         )
                         if delta_message is not None and delta_message.tool_calls:
