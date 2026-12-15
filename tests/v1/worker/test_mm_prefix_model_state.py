@@ -20,7 +20,9 @@ WINDOW = 128
 BLOCK_SIZE = 64
 
 
-def _state(first_rank, *, vision=True, clamp=True, device="cpu", **hf_kwargs):
+def _state(
+    first_rank, *, vision=True, clamp=True, model_clamp=False, device="cpu", **hf_kwargs
+):
     hf = SimpleNamespace(
         sliding_window=WINDOW,
         vision_n_layers=int(vision),
@@ -45,7 +47,9 @@ def _state(first_rank, *, vision=True, clamp=True, device="cpu", **hf_kwargs):
         observability_config=None,
         speculative_config=None,
     )
-    model = SimpleNamespace(token_lookback_depth=0)
+    model = SimpleNamespace(
+        token_lookback_depth=0, mm_prefix_clamp_sliding_window=model_clamp
+    )
     cache = EncoderCache() if first_rank and vision else None
     return DeepseekV41ModelState(config, model, cache, torch.device(device))
 
@@ -58,6 +62,11 @@ def _add(state, index, req_id, *positions):
     if state.supports_mm_inputs:
         state.encoder_cache.add_request(req_id, features)
     state.add_request(index, SimpleNamespace(req_id=req_id, mm_features=features))
+
+
+class _RangeBuilder:
+    def build(self, common_prefix_len, common_attn_metadata):
+        return common_attn_metadata.mm_req_doc_ranges
 
 
 def _prepare(state, req_ids, query_len, *, context=0, builder=None):
@@ -73,7 +82,7 @@ def _prepare(state, req_ids, query_len, *, context=0, builder=None):
     table = torch.arange(n * blocks, dtype=torch.int32, device=device).view(n, blocks)
     slots = torch.arange(tokens, device=device).view(1, tokens) + context
     group = Mock(layer_names=["swa"])
-    group.get_metadata_builder.return_value = builder or Mock()
+    group.get_metadata_builder.return_value = builder or _RangeBuilder()
     metadata = state.prepare_attn(
         batch,
         CUDAGraphMode.NONE,
@@ -82,10 +91,7 @@ def _prepare(state, req_ids, query_len, *, context=0, builder=None):
         [[group]],
         SimpleNamespace(kv_cache_groups=[group]),
     )
-    if builder is not None:
-        return metadata["swa"]
-    build = group.get_metadata_builder.return_value.build
-    return build.call_args.kwargs["common_attn_metadata"].mm_req_doc_ranges
+    return metadata["swa"]
 
 
 @pytest.mark.cpu_test
@@ -112,23 +118,43 @@ def test_mm_ranges_follow_request_across_batches_and_reuse(first_rank):
 @pytest.mark.parametrize(
     ("hf_kwargs", "expected"),
     [
-        ({"mm_prefix_span_leading_pad_modulus": 2}, [(3, 7)]),
-        ({}, [(4, 6)]),
+        ({"mm_prefix_span_leading_pad_modulus": 2}, [(3, 7), (9, 13)]),
+        ({}, [(4, 6), (10, 12)]),
     ],
 )
 def test_aligned_image_block_or_embed_mask(hf_kwargs, expected):
     state = _state(False, **hf_kwargs)
     mask = torch.tensor([False, False, True, True, True, False], device="cpu")
-    _add(state, 0, "image", PlaceholderRange(2, 6, is_embed=mask))
-    assert _prepare(state, ["image"], 8) == {0: expected}
+    _add(
+        state,
+        0,
+        "images",
+        PlaceholderRange(2, 6, is_embed=mask),
+        PlaceholderRange(9, 5, is_embed=mask[1:]),
+    )
+    assert _prepare(state, ["images"], 14) == {0: expected}
 
 
 @pytest.mark.cpu_test
-def test_unclamped_window_and_text_only_model():
+def test_unclamped_window_filters_only_oversized_spans():
     state = _state(True, clamp=False)
     _add(state, 0, "images", PlaceholderRange(0, 128), PlaceholderRange(128, 129))
     assert _prepare(state, ["images"], 257) == {0: [(0, 127)]}
 
+
+@pytest.mark.cpu_test
+def test_model_level_clamp_retains_only_visual_ranges():
+    state = _state(False, clamp=False, model_clamp=True)
+    features = [
+        MultiModalFeatureSpec(None, modality, modality, PlaceholderRange(i * 129, 129))
+        for i, modality in enumerate(("image", "audio", "video", "prompt_embeds"))
+    ]
+    state.add_request(0, SimpleNamespace(req_id="mixed", mm_features=features))
+    assert _prepare(state, ["mixed"], 516) == {0: [(0, 128), (258, 386)]}
+
+
+@pytest.mark.cpu_test
+def test_text_only_model_has_no_mm_ranges():
     state = _state(False, vision=False)
     _add(state, 0, "text")
     assert _prepare(state, ["text"], 7) is None

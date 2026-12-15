@@ -63,23 +63,27 @@ class DefaultModelState(ModelState):
 
         # Every PP stage builds attention metadata. Only the first owns
         # the encoder cache, so keep the ranges with the request instead.
-        self.mm_prefix_ranges: dict[str, list[tuple[int, int]]] | None = (
-            {} if self.model_config.is_mm_prefix_lm else None
-        )
+        self.mm_prefix_ranges: dict[str, list[tuple[int, int]]] | None = None
+        if self.model_config.is_mm_prefix_lm:
+            self.mm_prefix_ranges = {}
+            hf_text_config = self.model_config.hf_text_config
+            # Models that bound visibility in-kernel need the entire span.
+            clamp_in_kernel = getattr(
+                model, "mm_prefix_clamp_sliding_window", False
+            ) or getattr(hf_text_config, "mm_prefix_clamp_sliding_window", False)
+            self.mm_prefix_max_span_len = (
+                None if clamp_in_kernel else self.model_config.get_sliding_window()
+            )
+            self.mm_prefix_pad_modulus = getattr(
+                hf_text_config, "mm_prefix_span_leading_pad_modulus", 0
+            )
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         if self.mm_prefix_ranges is not None:
-            hf_text_config = self.model_config.hf_text_config
             self.mm_prefix_ranges[new_req_data.req_id] = compute_mm_prefix_ranges(
                 new_req_data.mm_features,
-                sliding_window=self.model_config.get_sliding_window(),
-                clamp_sliding_window=getattr(
-                    self.model, "mm_prefix_clamp_sliding_window", False
-                )
-                or getattr(hf_text_config, "mm_prefix_clamp_sliding_window", False),
-                span_pad=getattr(
-                    hf_text_config, "mm_prefix_span_leading_pad_modulus", 0
-                ),
+                max_span_len=self.mm_prefix_max_span_len,
+                leading_pad_modulus=self.mm_prefix_pad_modulus,
             )
         if self.rope_state is not None:
             assert new_req_data.prefill_token_ids is not None

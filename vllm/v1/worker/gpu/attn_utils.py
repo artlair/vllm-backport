@@ -352,9 +352,8 @@ def build_attn_metadata(
 
 def compute_mm_prefix_ranges(
     mm_features: Sequence[MultiModalFeatureSpec],
-    sliding_window: int | None = None,
-    clamp_sliding_window: bool = False,
-    span_pad: int = 0,
+    max_span_len: int | None = None,
+    leading_pad_modulus: int = 0,
 ) -> list[tuple[int, int]]:
     """Inclusive bidirectional ranges in one request's prompt coordinates."""
     ranges = []
@@ -362,20 +361,15 @@ def compute_mm_prefix_ranges(
         if feature.modality not in ("image", "video"):
             continue
         pos = feature.mm_position
-        if span_pad:
+        if leading_pad_modulus:
             # DeepSeek's aligned image block includes both sentinels but
             # excludes the leading compressor alignment tokens.
-            pad = span_pad - 1 - pos.offset % span_pad
+            pad = leading_pad_modulus - 1 - pos.offset % leading_pad_modulus
             spans = [(pos.offset + pad, pos.offset + pos.length - 1)]
         else:
             spans = pos.extract_embeds_range()
         for start, end in spans:
-            # Models that bound visibility in-kernel need the entire span.
-            if (
-                not clamp_sliding_window
-                and sliding_window is not None
-                and end - start + 1 > sliding_window
-            ):
+            if max_span_len is not None and end - start + 1 > max_span_len:
                 continue
             ranges.append((start, end))
     return ranges
