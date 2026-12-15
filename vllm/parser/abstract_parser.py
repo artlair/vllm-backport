@@ -898,13 +898,8 @@ class DelegatingParser(Parser):
                 return None
             state.prompt_reasoning_checked = True
             prompt = state.prompt_token_ids
-            if (
-                prompt is None
-                and self._reasoning_parser is not None
-                and self._reasoning_parser.engine_based_streaming
-            ):
-                # Ask the engine for its configured initial phase.
-                prompt = []
+            # With no prompt, the engine can still recognize an explicit
+            # reasoning opener even when its initial state is CONTENT.
             if self._reasoning_parser is None or (
                 prompt is not None and self.is_reasoning_end(prompt)
             ):

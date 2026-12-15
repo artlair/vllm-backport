@@ -327,9 +327,11 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
                 ParserState.TOOL_PREAMBLE,
                 (EventType.REASONING_END,),
             ),
+            # Hand off to the tool adapter even when the engine began
+            # in CONTENT without seeing a reasoning block.
             (ParserState.CONTENT, "TOOL_START"): Transition(
                 ParserState.TOOL_PREAMBLE,
-                (),
+                (EventType.REASONING_END,),
             ),
             # Orphan invoke: at long context the model may omit the
             # <｜DSML｜tool_calls> wrapper and emit the invoke directly.
@@ -338,7 +340,7 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
             # Only names the request declared are accepted.
             (ParserState.CONTENT, "INVOKE_PREFIX"): Transition(
                 ParserState.TOOL_NAME,
-                (EventType.TOOL_CALL_START,),
+                (EventType.REASONING_END, EventType.TOOL_CALL_START),
                 validate_tool_name=True,
             ),
             # V3.2-style function_calls wrapper is foreign to V4: pass

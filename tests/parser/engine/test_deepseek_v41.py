@@ -904,3 +904,107 @@ def test_unsupported_dsml_json_stays_literal(key, attr, value):
         "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
     ]
     _check_dsml_chunks(chunks, [_string_tool("stub", "x")], [{key: value}])
+
+
+@pytest.mark.parametrize("schema", ["array", "object", ["array", "object", "string"]])
+@pytest.mark.parametrize("attr", ["", ' string="true"', ' string="false"'])
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("[" * 10000 + "0" + "]" * 10000, id="recursion"),
+        pytest.param("[" * 129 + "0" + "]" * 129, id="depth"),
+        r'["\ud800"]',
+        r'{"\udc00":1}',
+        r'{"key":"\ud800"}',
+    ],
+)
+def test_dsml_schema_coercion_keeps_unsupported_json_literal(schema, attr, value):
+    tool = _string_tool("stub", "x")
+    tool["function"]["parameters"]["properties"]["x"]["type"] = schema
+    chunks = [
+        '<｜DSML｜ calls>\n<｜DSML｜ invoke name="stub">\n',
+        f'<｜DSML｜ parameter name="x"{attr}>{value}',
+        "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+    ]
+    _check_dsml_chunks(chunks, [tool], [{"x": value}])
+
+
+@pytest.mark.parametrize(
+    "name,controls,start,body,end,prompt",
+    [
+        ("deepseek_v41", {"thinking": False}, "<think>", "plan", "</think>", [50]),
+        ("mistral", {}, "[THINK]", "plan", "[/THINK]", [55]),
+        (
+            "gemma4",
+            {"enable_thinking": True},
+            "<|channel>",
+            "thought\nplan",
+            "<channel|>",
+            [55],
+        ),
+    ],
+)
+@pytest.mark.parametrize("supply_prompt", [True, False])
+@pytest.mark.parametrize("include_reasoning", [True, False])
+def test_reasoning_only_from_content(
+    name, controls, start, body, end, prompt, supply_prompt, include_reasoning
+):
+    vocab = {start: 50, end: 51, "[TOOL_CALLS]": 54, "<|turn>": 55}
+    tokens = [(50, start), (100, body), (51, end), (101, "Hello")]
+    tokenizer = MockTokenizer(vocab, tokens)
+    parser_cls = ParserManager.get_parser(reasoning_parser_name=name)
+    parser = parser_cls(tokenizer, chat_template_kwargs=controls)
+    request = _test_request().model_copy(
+        update={"include_reasoning": include_reasoning}
+    )
+    output = collect_output(
+        [
+            parser.parse_delta(
+                text,
+                [tid],
+                request,
+                prompt if supply_prompt else None,
+                finished=tid == 101,
+            )
+            for tid, text in tokens
+        ]
+    )
+    assert output.content == "Hello"
+    assert output.reasoning == ("plan" if include_reasoning else "")
+
+
+@pytest.mark.parametrize("prompt", [None, [], [55, 51]])
+@pytest.mark.parametrize(
+    "controls", [{"thinking": False}, {"reasoning_effort": "none"}]
+)
+def test_disabled_thinking_treats_plain_text_as_content(prompt, controls):
+    tokenizer, _ = tokenizer_for("Hello", False)
+    parser = ParserManager.get_parser(reasoning_parser_name="deepseek_v41")(
+        tokenizer, chat_template_kwargs=controls
+    )
+    delta = parser.parse_delta("Hello", [100], _test_request(), prompt, finished=True)
+    assert delta.content == "Hello" and not delta.reasoning
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_no_prompt_hands_dsml_from_content_to_tools(wrapped):
+    text = (
+        CALLS
+        if wrapped
+        else CALLS.split("<｜DSML｜ calls>\n")[1].split("\n</｜DSML｜ calls>")[0]
+    )
+    tokenizer, tokens = tokenizer_for(text, False)
+    parser = parser_for(tokenizer, {"thinking": False})
+    request = _test_request(
+        tools=[_string_tool("get_weather", "city"), _string_tool("add", "unused")]
+    )
+    output = collect_output(
+        [
+            parser.parse_delta(
+                piece, [tid], request, None, finished=i + 1 == len(tokens)
+            )
+            for i, (tid, piece) in enumerate(tokens)
+        ]
+    )
+    assert not output.content.strip()
+    assert [call["name"] for call in output.tool_calls] == ["get_weather", "add"]
