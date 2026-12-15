@@ -286,11 +286,11 @@ def parse_tool_call_arguments(arguments: Any) -> Dict[str, Any]:
         return arguments if isinstance(arguments, dict) else {"arguments": arguments}
     # Only an object (possibly double encoded) is materialized. Arrays
     # and scalars are rendered as the original text, even for huge numbers.
-    candidate = arguments.lstrip()
+    candidate = arguments.lstrip(" \t\r\n")
     try:
         if candidate.startswith('"'):
             decoded = json.loads(candidate)
-            candidate = decoded.lstrip()
+            candidate = decoded.lstrip(" \t\r\n")
         if candidate.startswith("{"):
             return decode_tool_arguments(candidate)
     except json.JSONDecodeError:

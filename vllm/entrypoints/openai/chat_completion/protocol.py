@@ -4,6 +4,7 @@
 # Adapted from
 # https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py
 import time
+from collections.abc import Iterable, Mapping
 from typing import Annotated, Any, ClassVar, Literal
 
 from openai.types.chat.chat_completion_audio import (
@@ -11,6 +12,8 @@ from openai.types.chat.chat_completion_audio import (
 )
 from openai.types.chat.chat_completion_message import Annotation as OpenAIAnnotation
 from pydantic import (
+    AfterValidator,
+    BeforeValidator,
     Field,
     PrivateAttr,
     SerializeAsAny,
@@ -220,10 +223,62 @@ def _normalize_function_arguments(call: Any) -> Any:
     return {**call, "function": {**function, "arguments": "{}"}}
 
 
+def _normalize_messages_before(messages: Any) -> Any:
+    """Materialize one-shot tool iterables before union validation."""
+    if not isinstance(messages, list):
+        return messages
+    normalized = messages.copy()
+    for index, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        tool_calls = msg.get("tool_calls")
+        if tool_calls is None and "reasoning_content" not in msg:
+            continue
+        msg = msg.copy()
+        normalized[index] = msg
+        if tool_calls is not None:
+            if not isinstance(tool_calls, Iterable) or isinstance(
+                tool_calls, (str, bytes, bytearray, Mapping)
+            ):
+                raise ValueError("tool_calls must be a list of tool calls")
+            if msg.get("role") == "assistant":
+                msg["tool_calls"] = [
+                    _normalize_function_arguments(call) for call in tool_calls
+                ]
+            elif not isinstance(tool_calls, list):
+                msg["tool_calls"] = list(tool_calls)
+        # Rename the deprecated reasoning_content field.
+        reasoning_content = msg.pop("reasoning_content", None)
+        if reasoning_content is not None and msg.get("reasoning") is None:
+            msg["reasoning"] = reasoning_content
+    return normalized
+
+
+def _materialize_tool_calls_after(
+    messages: list[ChatCompletionMessageParam],
+) -> list[ChatCompletionMessageParam]:
+    # Pydantic wraps Iterable fields in one-shot ValidatorIterators even
+    # after normalization. Force validation before logging or batch fan-out.
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        tool_calls = msg.get("tool_calls")
+        if tool_calls is not None and not isinstance(tool_calls, list):
+            msg["tool_calls"] = list(tool_calls)
+    return messages
+
+
+_ChatConversation = Annotated[
+    list[ChatCompletionMessageParam],
+    BeforeValidator(_normalize_messages_before),
+    AfterValidator(_materialize_tool_calls_after),
+]
+
+
 class ChatCompletionRequest(OpenAIBaseModel):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
-    messages: list[ChatCompletionMessageParam]
+    messages: _ChatConversation
     model: str | None = None
     frequency_penalty: float | None = 0.0
     logit_bias: dict[str, float] | None = None
@@ -538,62 +593,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
             return data
         validate_cache_salt(data.get("cache_salt"))
         return data
-
-    @model_validator(mode="before")
-    @classmethod
-    def _normalize_messages_before(cls, data: Any) -> Any:
-        """Pre-process message dicts before Pydantic field validation.
-
-        Performs three normalizations in a single pass:
-        - Converts tool_calls generators/iterators to lists so one-shot
-          generators are not consumed during union type matching.
-        - Supplies "{}" for missing or null assistant function arguments.
-        - Renames the deprecated ``reasoning_content`` field to
-          ``reasoning`` so downstream code only needs to check one field.
-        """
-        if not isinstance(data, dict):
-            return data
-        messages = data.get("messages")
-        if not isinstance(messages, list):
-            return data
-        normalized = messages.copy()
-        for index, msg in enumerate(messages):
-            if not isinstance(msg, dict):
-                continue
-            tool_calls = msg.get("tool_calls")
-            if tool_calls is None and "reasoning_content" not in msg:
-                continue
-            msg = msg.copy()
-            normalized[index] = msg
-            if tool_calls is not None:
-                if msg.get("role") == "assistant":
-                    msg["tool_calls"] = [
-                        _normalize_function_arguments(call) for call in tool_calls
-                    ]
-                elif not isinstance(tool_calls, list):
-                    msg["tool_calls"] = list(tool_calls)
-            reasoning_content = msg.pop("reasoning_content", None)
-            if reasoning_content is not None and msg.get("reasoning") is None:
-                msg["reasoning"] = reasoning_content
-        return {**data, "messages": normalized}
-
-    @model_validator(mode="after")
-    def _materialize_tool_calls_after(self) -> "ChatCompletionRequest":
-        """Convert Pydantic ValidatorIterator wrappers back to lists.
-
-        Even after the "before" validator converts iterables to lists,
-        Pydantic re-wraps them in a ValidatorIterator when validating
-        against ChatCompletionAssistantMessageParam's Iterable[...] type.
-        This "after" pass materialises those wrappers so downstream code
-        (tokenizers, model_dump_json) always sees plain lists.
-        """
-        for msg in self.messages:
-            if not isinstance(msg, dict):
-                continue
-            tool_calls = msg.get("tool_calls")
-            if tool_calls is not None and not isinstance(tool_calls, list):
-                msg["tool_calls"] = list(tool_calls)
-        return self
 
     _grammar_from_parser: bool = PrivateAttr(default=False)
     """CAUTION: Should only be set by the parser-engine adapter's adjust_request."""
@@ -1092,8 +1091,8 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     - The ``n`` parameter must be 1 (or omitted).
     """
 
-    messages: list[Annotated[list[ChatCompletionMessageParam], Field(min_length=1)]] = (
-        Field(..., min_length=1)
+    messages: list[Annotated[_ChatConversation, Field(min_length=1)]] = Field(
+        ..., min_length=1
     )
     model: str | None = None
 

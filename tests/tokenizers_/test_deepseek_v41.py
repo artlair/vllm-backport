@@ -1260,3 +1260,12 @@ def test_anthropic_explicit_auto_effort_has_consistent_validation(defaults):
         AnthropicServingMessages.to_chat_completion_request(
             request, inline_tool_images=True, default_chat_template_kwargs=defaults
         )
+
+
+@pytest.mark.parametrize("arguments", ["\u00a0{}", json.dumps('\u00a0{"x":1}')])
+def test_non_json_whitespace_keeps_literal_tool_history(arguments):
+    request = ChatCompletionRequest(
+        model="test", messages=_tool_turn(tool_call("stub", arguments))
+    )
+    prompt = render(request.messages)
+    assert f'name="arguments" string="true">{arguments}</｜DSML｜ parameter>' in prompt

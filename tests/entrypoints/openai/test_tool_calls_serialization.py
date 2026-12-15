@@ -17,7 +17,10 @@ models because:
 
 import pytest
 
-from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    BatchChatCompletionRequest,
+    ChatCompletionRequest,
+)
 
 
 def _make_tool_call(tc_id: str, name: str, args: str) -> dict:
@@ -204,3 +207,32 @@ def test_assistant_tool_arguments_before_validation(fields):
 def test_invalid_tool_calls_still_fail_validation(call):
     with pytest.raises(ValueError):
         _make_request([{"role": "assistant", "tool_calls": [call]}])
+
+
+@pytest.mark.parametrize("invalid", [123, True, "", {}, {"name": "stub"}])
+@pytest.mark.parametrize("batch", [True, False])
+def test_invalid_tool_calls_container_fails_during_validation(invalid, batch):
+    from pydantic import ValidationError
+
+    messages = [{"role": "assistant", "tool_calls": invalid}]
+    with pytest.raises(ValidationError, match="tool_calls"):
+        if batch:
+            BatchChatCompletionRequest(model="test", messages=[messages])
+        else:
+            _make_request(messages)
+
+
+@pytest.mark.parametrize("fields", [{}, {"arguments": None}, {"arguments": "null"}])
+def test_batch_history_normalizes_before_validation_and_survives_fanout(fields):
+    call = {"type": "function", "id": "c1", "function": {"name": "stub", **fields}}
+    msg = {"role": "assistant", "tool_calls": [call]}
+    batch = BatchChatCompletionRequest(
+        model="test", messages=[[msg], [{**msg, "tool_calls": iter([call])}]]
+    )
+    batch.model_dump_json()
+    for conversation in batch.messages:
+        chat = batch.to_chat_completion_request(conversation)
+        assert chat.messages[0]["tool_calls"][0]["function"]["arguments"] == (
+            fields.get("arguments") or "{}"
+        )
+    assert call["function"] == {"name": "stub", **fields}
