@@ -7587,6 +7587,155 @@ def test_mm_prefill_replay_requires_full_prompt_fit(reverse):
     assert (a.num_preemptions, b.num_preemptions) == (1, 0)
 
 
+@pytest.mark.parametrize("rome", [False, True])
+def test_mm_prefill_no_replay_releases_one_covered_turn(monkeypatch, rome):
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
+    monkeypatch.setattr(
+        "vllm.config.parallel.current_platform.device_count", lambda: 24
+    )
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=4096,
+        max_num_seqs=16,
+        max_num_batched_tokens=2048 if rome else 1200,
+        disable_chunked_mm_input=True,
+        enable_prefix_caching=rome,
+        async_scheduling=rome,
+        pipeline_parallel_size=6 if rome else 1,
+        num_speculative_tokens=4 if rome else None,
+        speculative_method="ngram_gpu" if rome else None,
+        parallel_drafting=rome,
+        use_v2_model_runner=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    if rome:
+        spec = scheduler.vllm_config.speculative_config
+        spec.method = "dspark"
+        spec.draft_model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(sample_from_anchor=True)
+        )
+        scheduler.num_lookahead_tokens = scheduler.vllm_config.num_lookahead_tokens
+        scheduler.skip_idle_steps = True
+
+    size = 274 if rome else 576
+    a = _image_turn("a", 0, "px", size=size)
+    b = _image_turn("b", 0, "xy", size=size)
+    for req in (a, b):
+        scheduler.add_request(req)
+        first = scheduler.schedule()
+        assert first.num_scheduled_tokens == {req.request_id: 2 * size}
+        _model_output(scheduler, first, [[42]])
+    _queue_final_turn(
+        scheduler, _image_turn("a", 0, "123456" if rome else "z", size=size)
+    )
+    _queue_final_turn(
+        scheduler, _image_turn("b", 0, "abcdef" if rome else "w", size=size)
+    )
+    # Both complete prompts exceed the atomic budget. Each new turn fits
+    # if one old image becomes reclaimable, with the prior KV intact.
+    cache = scheduler.encoder_cache_manager
+    kv = scheduler.kv_cache_manager
+    before = {}
+    for req in (a, b):
+        assert cache.get_cached_input_ids(req) == {1}
+        assert req.num_prompt_tokens > scheduler.max_num_scheduled_tokens
+        before[req] = (list(req.all_token_ids), kv.get_block_ids(req.request_id))
+        assert all(before[req][1])
+    freeable = cache.num_freeable_slots
+    for _ in range(8):
+        step = scheduler.schedule()
+        assert not step.num_scheduled_tokens
+        _model_output(scheduler, step, [])
+        if cache.num_freeable_slots != freeable:
+            break
+    assert cache.num_freeable_slots == freeable + size
+    assert sorted(len(cache.get_cached_input_ids(r)) for r in (a, b)) == [0, 1]
+    assert len(cache.freeable.keys() & {"x", "y"}) == 1
+    for req in (a, b):
+        prompt, blocks = before[req]
+        assert req.status == RequestStatus.WAITING
+        assert req.num_computed_tokens == 2 * size
+        assert req.prompt_token_ids == list(req.all_token_ids) == prompt
+        assert kv.get_block_ids(req.request_id) == blocks
+        assert req.num_preemptions == 0
+    _drive_image_turns(scheduler, a, b)
+    assert a.num_preemptions == b.num_preemptions == 0
+    assert not cache.request_cached_ids
+
+
+@pytest.mark.parametrize(
+    "guard",
+    [
+        "in_flight",
+        "placeholder",
+        "stale",
+        "fence",
+        "cadence",
+        "partial_image",
+        "partial_turn",
+        "unfinished_turn",
+        "prefill_chunk",
+        "future_pin",
+        "shared",
+        "repeated",
+        "repeated_pins",
+        "not_ready",
+    ],
+)
+def test_mm_prefill_no_replay_preserves_unsafe_pins(guard):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=4096,
+        max_num_batched_tokens=1200,
+        disable_chunked_mm_input=True,
+        use_v2_model_runner=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    stream = _image_turn("s", 0, "xy")
+    scheduler.add_request(stream)
+    _model_output(scheduler, scheduler.schedule(), [[42]])
+    if guard == "unfinished_turn":
+        stream.num_computed_tokens -= 1
+    next_image = "y" if guard in ("repeated", "repeated_pins") else "z"
+    _queue_final_turn(scheduler, _image_turn("s", 0, next_image))
+    cache = scheduler.encoder_cache_manager
+    assert cache.get_cached_input_ids(stream) == {1}
+    if guard == "in_flight":
+        stream.num_in_flight_tokens = 1
+    elif guard == "placeholder":
+        stream.num_output_placeholders = 1
+    elif guard == "stale":
+        stream.num_stale_output_tokens = 1
+    elif guard == "fence":
+        scheduler.defer_block_free = True
+        stream.last_sched_seq = scheduler.processed_step_seq + 1
+    elif guard == "cadence":
+        stream.next_decode_eligible_step = scheduler.current_step + 1
+    elif guard == "partial_image":
+        stream.num_computed_tokens -= 1
+    elif guard == "partial_turn":
+        stream.num_computed_tokens += 1
+    elif guard == "prefill_chunk":
+        stream.is_prefill_chunk = True
+    elif guard == "future_pin":
+        assert cache.can_allocate(stream, 2, 1200, 0)
+        cache.allocate(stream, 2)
+    elif guard == "shared":
+        peer = _image_turn("peer", 0, "y")
+        scheduler.add_request(peer)
+        assert cache.check_and_update_cache(peer, 0)
+    elif guard == "repeated_pins":
+        assert cache.check_and_update_cache(stream, 2)
+    elif guard == "not_ready":
+        stream.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+    pins = cache.get_cached_input_ids(stream).copy()
+    freeable = cache.num_freeable_slots
+    scheduler._recover_stream_cycle([stream], scheduler.skipped_waiting, 1200, 0.0)
+    assert cache.get_cached_input_ids(stream) == pins
+    assert cache.num_freeable_slots == freeable
+    assert stream.num_preemptions == 0
+
+
 @pytest.mark.parametrize("cadence", [False, True])
 def test_mm_prefill_no_replay_for_parked_peer_or_pp_cadence(cadence):
     scheduler = create_scheduler(

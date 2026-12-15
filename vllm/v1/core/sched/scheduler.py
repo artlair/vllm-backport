@@ -632,6 +632,54 @@ class Scheduler(SchedulerInterface):
                 self._preempt_request(req, timestamp)
                 return
 
+        # No full prompt fits replay. Both target and draft gathers start
+        # at or beyond the completed turn. Yield only its encoder pins,
+        # keeping the computed prefix and its KV in place for the next step.
+        for req in reversed(blocked):
+            if self._release_completed_turn_pins(req):
+                return
+
+    def _release_completed_turn_pins(self, req: Request) -> bool:
+        boundary = req.streaming_turn_start
+        if (
+            not req.resumable
+            or req.status != RequestStatus.WAITING
+            or self.requests.get(req.request_id) is not req
+            or req.is_prefill_chunk
+            or boundary is None
+            or req.num_computed_tokens != boundary
+            or boundary >= req.num_prompt_tokens
+            or req.num_in_flight_tokens
+            or req.num_output_placeholders
+            or req.num_stale_output_tokens
+            or req.last_sched_seq > self.processed_step_seq
+            or req.next_decode_eligible_step > self.current_step
+        ):
+            return False
+
+        cache = self.encoder_cache_manager
+        pins = cache.get_cached_input_ids(req)
+        if not pins:
+            return False
+        # Validate the entire holder before dropping any reference. A shared
+        # identifier may still be needed at another position or by a peer.
+        keys = {req.mm_features[i].identifier for i in pins}
+        if len(keys) != len(pins):
+            return False
+        for i, feature in enumerate(req.mm_features):
+            if feature.identifier not in keys:
+                continue
+            pos = feature.mm_position
+            if (
+                i not in pins
+                or pos.offset + pos.length > boundary
+                or cache.cached.get(feature.identifier) != {req.request_id}
+            ):
+                return False
+        for i in sorted(pins):
+            self._free_encoder_input(req, i)
+        return True
+
     def _whole_mm_spans(
         self, request: Request, computed: int, plan: _EncoderReservation | None = None
     ) -> Iterator[tuple[int, int]]:
@@ -2191,6 +2239,11 @@ class Scheduler(SchedulerInterface):
         # Current streaming input behaviour: Keep only computed output tokens
         # (discard final sampled output token).
         num_computed_tokens = session.num_computed_tokens
+        session.streaming_turn_start = (
+            num_computed_tokens
+            if num_computed_tokens >= session.num_prompt_tokens
+            else None
+        )
         kept_output_tokens = session._all_token_ids[
             session.num_prompt_tokens : num_computed_tokens
         ]
