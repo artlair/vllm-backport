@@ -5,7 +5,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator
 from dataclasses import replace
-from typing import Any
+from typing import Any, NamedTuple
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
@@ -76,6 +76,12 @@ from vllm.v1.structured_output.utils import strip_speculative_padding
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+
+class _EncoderReservation(NamedTuple):
+    slots: int
+    # Start -> end of spans that must share one cold encoder allocation.
+    groups: dict[int, int]
 
 
 class Scheduler(SchedulerInterface):
@@ -436,7 +442,7 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills: set[Request] = set()
         # Whole-image prefills can hold an earlier pin while acquiring the
         # next one. Reserve their peak until prefill finishes or is preempted.
-        self._mm_encoder_reservations: dict[Request, int] = {}
+        self._mm_encoder_reservations: dict[Request, _EncoderReservation] = {}
         self._mm_text_bypass_used: set[Request] = set()
 
     def _mamba_block_aligned_split(
@@ -583,7 +589,7 @@ class Scheduler(SchedulerInterface):
             manager.free_encoder_input(request, i)
 
     def _whole_mm_spans(
-        self, request: Request, computed: int
+        self, request: Request, computed: int, plan: _EncoderReservation | None = None
     ) -> Iterator[tuple[int, int]]:
         """Ranges that must fit in a single prefill when MM chunking is off.
 
@@ -605,53 +611,59 @@ class Scheduler(SchedulerInterface):
                 if end > start:
                     yield start, end
                 start = item_start
-            end = item_end
+            end = max(end, item_end)
+            if plan is not None:
+                end = max(end, plan.groups.get(item_start, 0))
         if end > start:
             # A trailing chunk shorter than the drafter read-ahead is invalid.
             if request.num_tokens - end < lookahead:
                 end = request.num_tokens
             yield start, end
 
-    def _whole_mm_encoder_peak(
+    def _plan_whole_mm_prefill(
         self, request: Request, computed: int, target_capacity: int
-    ) -> int | None:
-        """Encoder reservation across whole spans, or None if one cannot fit.
+    ) -> _EncoderReservation | None:
+        """Plan whole images against an otherwise empty batch.
 
-        Reject only mandatory pin overlap and uncached compute. Reserve for
-        the longest possible overlap if every duplicate is a cache hit.
+        Cache residency outlives a pin, whereas cold deduplication only
+        lasts one step. Keep the worst-case hit reservation separate from
+        the step boundaries needed to make the request fit on its own.
         """
         cache = self.encoder_cache_manager
         lookahead = self.num_prefill_lookahead
         features = request.mm_features
-        # Identifier -> (last pinned position's end, encoder slots).
-        pinned: dict[str, tuple[int, int]] = {}
+        sizes = {
+            feature.identifier: request.get_num_encoder_embeds(i)
+            for i, feature in enumerate(features)
+        }
+        resident = sizes.keys() & cache.cached.keys()
+        # Identifier -> last pinned end position.
+        pinned: dict[str, int] = {}
         for i in cache.get_cached_input_ids(request):
-            feature = features[i]
-            pos = feature.mm_position
-            pin = pos.offset + pos.length, request.get_num_encoder_embeds(i)
-            pinned[feature.identifier] = max(pinned.get(feature.identifier, pin), pin)
-
-        # Each cold image needs compute once. It can stay cached after its
-        # pin expires. A lost hit is rechecked if the request stops advancing.
-        # Identifier -> (first span start, first position's end).
-        misses: dict[str, tuple[int, int]] = {}
-        threshold = self.scheduler_config.long_prefill_token_threshold
+            key = features[i].identifier
+            pos = features[i].mm_position
+            pinned[key] = max(pinned.get(key, 0), pos.offset + pos.length)
         hit_pins = pinned.copy()
-        reservation = 0
+        peak = 0
+        groups: dict[int, int] = {}
+        # Cold duplicates spanning multiple atomic ranges in the same step.
+        shared: dict[str, tuple[int, int]] = {}
+        misses: dict[str, int] = {}
+        compute = 0
+        threshold = self.scheduler_config.long_prefill_token_threshold
+        chunk = min(threshold or target_capacity, target_capacity)
+        step_start = computed
+        step_end = computed + chunk
         for start, end in self._whole_mm_spans(request, computed):
             if end - start > target_capacity:
                 return None
-            pinned = {
-                key: pin for key, pin in pinned.items() if pin[0] + lookahead > start
-            }
-            hit_pins = {
-                key: pin for key, pin in hit_pins.items() if pin[0] + lookahead > start
-            }
             lo, hi = get_mm_features_in_window(features, start=start, end=end)
-            compute = 0
+            first_end: dict[str, int] = {}
+            hit_pins = {
+                key: stop for key, stop in hit_pins.items() if stop + lookahead > start
+            }
             for i in range(lo, hi):
                 feature = features[i]
-                key = feature.identifier
                 pos = feature.mm_position
                 if computed > pos.offset:
                     first, last = pos.get_embeds_indices_in_range(
@@ -659,43 +671,92 @@ class Scheduler(SchedulerInterface):
                     )
                     if first == last:
                         continue
-                embeds = request.get_num_encoder_embeds(i)
-                pin_end = pos.offset + pos.length
-                hit_pins[key] = pin_end, embeds
-                if key in misses:
-                    # A cold miss pins only its first position across the
-                    # entire step. If the spans could share that step, defer
-                    # assuming a longer hit lifetime until the split is known.
-                    first_start, first_end = misses[key]
-                    if end - first_start <= target_capacity and (
-                        not threshold or start - first_start < threshold
-                    ):
-                        pin_end = first_end
-                elif key not in cache.cached:
-                    misses[key] = start, pin_end
-                    if (
-                        self.ec_connector is None
-                        or not self.ec_connector.has_cache_item(key)
-                    ):
-                        compute += embeds
-                pinned[key] = pin_end, embeds
+                first_end.setdefault(feature.identifier, pos.offset + pos.length)
+                hit_pins[feature.identifier] = pos.offset + pos.length
+
+            cold = first_end.keys() - resident
+            cost = sum(
+                sizes[key]
+                for key in cold
+                if self.ec_connector is None
+                or not self.ec_connector.has_cache_item(key)
+            )
+            # Include the leading text and earlier spans in this step.
+            # Soft thresholds may extend through a span, hard caps cannot.
+            if start >= step_end:
+                step_start = step_end + (start - step_end) // chunk * chunk
+                step_end = step_start + chunk
+                misses.clear()
+                compute = 0
+                pinned = {
+                    key: stop
+                    for key, stop in pinned.items()
+                    if stop + lookahead > step_start
+                }
+            slots = sum(sizes[key] for key in pinned.keys() | first_end.keys())
             if (
-                sum(slots for _, slots in pinned.values()) > cache.cache_size
-                or compute > self.max_num_encoder_input_tokens
+                end - step_start > target_capacity
+                or compute + cost > self.max_num_encoder_input_tokens
+                or slots > cache.cache_size
             ):
-                return None
-            reservation = max(reservation, sum(slots for _, slots in hit_pins.values()))
-        # A cold request may fit even if the all-hit case would not. Give
-        # it exclusive space in that case and recheck if it stops advancing.
-        return min(reservation, cache.cache_size)
+                # Runtime rolls back to the start of the blocked span. Only
+                # pins still held across that boundary consume the next step.
+                step_start = start
+                step_end = start + chunk
+                misses.clear()
+                compute = 0
+                pinned = {
+                    key: stop
+                    for key, stop in pinned.items()
+                    if stop + lookahead > start
+                }
+                slots = sum(sizes[key] for key in pinned.keys() | first_end.keys())
+                if slots > cache.cache_size or cost > self.max_num_encoder_input_tokens:
+                    return None
+
+            step_end = max(step_end, end)
+            compute += cost
+            for key, stop in first_end.items():
+                if key in cold:
+                    misses[key] = start
+                    pinned[key] = stop
+                elif key in misses:
+                    shared[key] = misses[key], end
+                else:
+                    pinned[key] = hit_pins[key]
+
+            # Any old unpinned entry larger than the remaining space must
+            # have been evicted. A later use will be a new cold allocation.
+            resident = {
+                key
+                for key in resident
+                if key in pinned or sizes[key] + slots <= cache.cache_size
+            }
+            resident.update(cold)
+            hit_slots = sum(sizes[key] for key in hit_pins)
+            peak = max(peak, hit_slots)
+            if hit_slots > cache.cache_size:
+                # This step only fits if earlier duplicates share a cold
+                # allocation. Preserve that group even under live pressure.
+                for key in hit_pins.keys() - pinned.keys():
+                    if key in shared:
+                        left, right = shared[key]
+                        groups[left] = max(groups.get(left, 0), right)
+        return _EncoderReservation(min(peak, cache.cache_size), groups)
 
     def _mm_chunk_boundary(
-        self, request: Request, computed: int, count: int, *, extend: bool
+        self,
+        request: Request,
+        computed: int,
+        count: int,
+        *,
+        extend: bool,
+        plan: _EncoderReservation | None = None,
     ) -> int:
         # Raise soft caps to the end of an image. Hard caps must instead
         # retreat to the last boundary before the drafter would read it.
         boundary = computed + count
-        for start, end in self._whole_mm_spans(request, computed):
+        for start, end in self._whole_mm_spans(request, computed, plan):
             if start >= boundary:
                 break
             if boundary < end:
@@ -914,10 +975,10 @@ class Scheduler(SchedulerInterface):
                 ):
                     # A local hit may have been evicted since admission, or
                     # an external hit lost. Only a permanent failure is fatal.
-                    peak = self._whole_mm_encoder_peak(
+                    plan = self._plan_whole_mm_prefill(
                         request, request.num_computed_tokens, target_capacity
                     )
-                    if peak is None:
+                    if plan is None:
                         logger.error(
                             "Request %s can no longer fit an indivisible multimodal "
                             "span after admission.",
@@ -1289,12 +1350,12 @@ class Scheduler(SchedulerInterface):
                         and request.has_encoder_inputs
                         and not self.is_encoder_decoder
                     )
-                    encoder_peak = 0
+                    encoder_plan = None
                     if whole_mm:
-                        encoder_peak = self._whole_mm_encoder_peak(
+                        encoder_plan = self._plan_whole_mm_prefill(
                             request, num_computed_tokens, target_capacity
                         )
-                        if encoder_peak is None:
+                        if encoder_plan is None:
                             logger.error(
                                 "Request %s has an indivisible multimodal span "
                                 "exceeding target or encoder capacity.",
@@ -1398,6 +1459,7 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens,
                             encoder_compute_budget,
                             shift_computed_tokens=self.num_prefill_lookahead,
+                            plan=encoder_plan,
                         )
 
                     # Multi-module MTP: avoid ending a prefill chunk within
@@ -1407,10 +1469,12 @@ class Scheduler(SchedulerInterface):
                     )
 
                     if (
-                        encoder_peak
+                        encoder_plan is not None
+                        and encoder_plan.slots
                         and self.num_prefill_lookahead
                         and num_computed_tokens + num_new_tokens < request.num_tokens
-                        and sum(self._mm_encoder_reservations.values()) + encoder_peak
+                        and sum(r.slots for r in self._mm_encoder_reservations.values())
+                        + encoder_plan.slots
                         > self.encoder_cache_manager.cache_size
                     ):
                         # Two individually feasible prefills must not pin
@@ -1594,8 +1658,12 @@ class Scheduler(SchedulerInterface):
                 # Only track requests that will still be prefilling after this chunk.
                 if num_computed_tokens + num_new_tokens < request.num_tokens:
                     self._inflight_prefills.add(request)
-                    if encoder_peak and self.num_prefill_lookahead:
-                        self._mm_encoder_reservations[request] = encoder_peak
+                    if (
+                        encoder_plan is not None
+                        and encoder_plan.slots
+                        and self.num_prefill_lookahead
+                    ):
+                        self._mm_encoder_reservations[request] = encoder_plan
                 # Encoder-related.
                 if encoder_inputs_to_schedule:
                     scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
@@ -2029,6 +2097,7 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         encoder_compute_budget: int,
         shift_computed_tokens: int = 0,
+        plan: _EncoderReservation | None = None,
     ) -> tuple[list[int], int, int, list[int]]:
         """
         Determine which encoder inputs need to be scheduled in the current step,
@@ -2057,10 +2126,12 @@ class Scheduler(SchedulerInterface):
             and not self.is_encoder_decoder
         )
         if whole_mm:
+            if plan is None:
+                plan = self._mm_encoder_reservations.get(request)
             # Check positions before deduplication or cache hits. Reusing an
             # embedding still requires complete KV for each image occurrence.
             num_new_tokens = self._mm_chunk_boundary(
-                request, num_computed_tokens, num_new_tokens, extend=False
+                request, num_computed_tokens, num_new_tokens, extend=False, plan=plan
             )
             if not num_new_tokens:
                 return [], 0, encoder_compute_budget, []
@@ -2092,7 +2163,7 @@ class Scheduler(SchedulerInterface):
         # Pin hits within each indivisible span before an earlier miss can
         # evict them. Do not pin later spans that can wait for another step.
         spans = (
-            self._whole_mm_spans(request, num_computed_tokens)
+            self._whole_mm_spans(request, num_computed_tokens, plan)
             if whole_mm and shift_computed_tokens
             else None
         )

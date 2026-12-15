@@ -7636,28 +7636,155 @@ def test_mm_prefill_self_warmed_image_needs_no_second_compute():
     assert list(request.output_token_ids) == [42]
 
 
-def test_mm_prefill_cold_duplicates_in_one_step_share_first_pin():
+@pytest.mark.parametrize(
+    "size,budget,cache_size", [(576, 1200, 1200), (300, 1200, 600)]
+)
+def test_mm_prefill_duplicate_is_cold_after_forced_eviction(size, budget, cache_size):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=budget,
+        max_model_len=4096,
+        long_prefill_token_threshold=256,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=cache_size)
+    offsets = (
+        0,
+        size + 2,
+        2 * size + 2,
+        3 * size + 4,
+        4 * size + 4,
+        5 * size + 5,
+        6 * size + 5,
+    )
+    (request,) = create_requests(
+        1,
+        offsets[-1] + size + 5,
+        max_tokens=1,
+        mm_hashes_list=[list("abcaade")],
+        mm_positions=[[PlaceholderRange(offset=o, length=size) for o in offsets]],
+    )
+    scheduler.add_request(request)
+    # B+C evict A. The A pair is cold again, so only its first position
+    # is pinned, leaving room for D+E in the next step.
+    encoded = []
+    for _ in range(10):
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens
+        encoded.extend(step.scheduled_encoder_inputs.get(request.request_id, []))
+        _model_output(scheduler, step, [[] if request.is_prefill_chunk else [42]])
+        if request.is_finished():
+            break
+    assert encoded == [0, 1, 2, 3, 5, 6]
+    assert list(request.output_token_ids) == [42]
+
+
+@pytest.mark.parametrize("threshold", [0, 650])
+def test_mm_prefill_leading_text_forces_duplicate_step_split(threshold):
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
         max_num_batched_tokens=1800,
         max_model_len=4096,
+        long_prefill_token_threshold=threshold,
         disable_chunked_mm_input=True,
     )
     scheduler.num_prefill_lookahead = 1
+    # The first 1829 tokens include 100 leading text tokens. Splitting
+    # makes the last A a hit whose pin cannot coexist with B+C+D.
     (request,) = create_requests(
         1,
-        3465,
+        3565,
+        mm_hashes_list=[list("aaabcd")],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=o, length=576)
+                for o in (100, 677, 1253, 1830, 2406, 2982)
+            ]
+        ],
+    )
+    scheduler.add_request(request)
+    step = scheduler.schedule()
+    assert not step.num_scheduled_tokens
+    _model_output(scheduler, step, [])
+    assert request.status == RequestStatus.FINISHED_ERROR
+
+
+def test_mm_prefill_compute_budget_forces_duplicate_step_split():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=2400,
+        max_model_len=4096,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    scheduler.max_num_encoder_input_tokens = 800
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=1200)
+    # A + X cost 950, forcing the later A pair into a separate step.
+    # Its last pin overlaps C+D, which would require 1250 slots.
+    positions = [
+        (0, 450),
+        (452, 500),
+        (954, 450),
+        (1404, 450),
+        (1855, 400),
+        (2255, 400),
+    ]
+    (request,) = create_requests(
+        1,
+        2660,
+        mm_hashes_list=[list("axaacd")],
+        mm_positions=[[PlaceholderRange(offset=o, length=n) for o, n in positions]],
+    )
+    scheduler.add_request(request)
+    step = scheduler.schedule()
+    assert not step.num_scheduled_tokens
+    _model_output(scheduler, step, [])
+    assert request.status == RequestStatus.FINISHED_ERROR
+
+
+@pytest.mark.parametrize("competing", ["none", "waiting", "running"])
+def test_mm_prefill_cold_duplicates_in_one_step_share_first_pin(competing):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1800,
+        max_num_seqs=128,
+        max_model_len=4096,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    prefix = 51 if competing == "running" else 0
+    if competing != "none":
+        for text in create_requests(100, 1, max_tokens=3 if prefix else 2):
+            scheduler.add_request(text)
+        _model_output(scheduler, scheduler.schedule(), [[42]] * 100)
+    (request,) = create_requests(
+        1,
+        prefix + 3465,
+        req_ids=["images"],
         max_tokens=1,
         mm_hashes_list=[["a", "a", "a", "b", "c", "d"]],
         mm_positions=[
             [
-                PlaceholderRange(offset=o, length=576)
+                PlaceholderRange(offset=prefix + o, length=576)
                 for o in (0, 577, 1153, 1730, 2306, 2882)
             ]
         ],
     )
     scheduler.add_request(request)
-    for count, inputs in [(1729, [0]), (1736, [3, 4, 5])]:
+    if prefix:
+        # Only the safe text prefix can advance before the first A.
+        partial = scheduler.schedule()
+        assert partial.num_scheduled_tokens[request.request_id] == 50
+        _model_output(scheduler, partial, [[42]] * 100 + [[]])
+    if competing != "none":
+        # 1700 live rows would fit only the first A. Let the decodes
+        # drain so the cold duplicates can still run together.
+        busy = scheduler.schedule()
+        assert len(busy.num_scheduled_tokens) == 100
+        assert request.request_id not in busy.num_scheduled_tokens
+        _model_output(scheduler, busy, [[42]] * 100)
+    for count, inputs in [(1730 if prefix else 1729, [0]), (1736, [3, 4, 5])]:
         step = scheduler.schedule()
         assert step.num_scheduled_tokens == {request.request_id: count}
         assert step.scheduled_encoder_inputs == {request.request_id: inputs}
