@@ -7391,24 +7391,134 @@ def test_mm_prefill_duplicate_becomes_hit_during_competition(source):
     )
 
 
-def test_mm_prefill_rejects_impossible_cross_span_reuse_at_admission():
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_mm_prefill_streaming_pin_holder_can_resume(async_scheduling):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        max_model_len=2048,
+        disable_chunked_mm_input=True,
+        async_scheduling=async_scheduling,
+    )
+    scheduler.num_prefill_lookahead = 1
+    stream, blocked = [
+        create_requests(
+            1,
+            length,
+            req_ids=[name],
+            max_tokens=1,
+            mm_hashes_list=[[name]],
+            mm_positions=[[PlaceholderRange(offset=offset, length=576)]],
+        )[0]
+        for name, length, offset in [("stream", 576, 0), ("blocked", 680, 100)]
+    ]
+    stream.resumable = True
+    scheduler.add_request(stream)
+    scheduler.add_request(blocked)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"stream": 576, "blocked": 24}
+    _model_output(scheduler, first, [[42], []])
+    assert stream.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert scheduler.encoder_cache_manager.get_cached_input_ids(stream) == {0}
+    second = scheduler.schedule()
+    assert second.num_scheduled_tokens == {"blocked": 75}
+    _model_output(scheduler, second, [[]])
+
+    # Only the continuation can release the lookahead pin. Unrelated
+    # admissions must still wait while the running image cannot advance.
+    (text,) = create_requests(1, 8, max_tokens=1, req_ids=["text"])
+    (update,) = create_requests(1, 8, max_tokens=1, req_ids=["stream"])
+    update.resumable = True
+    scheduler.add_request(text)
+    scheduler.add_request(update)
+    resumed = scheduler.schedule()
+    assert resumed.num_scheduled_tokens == {"stream": 8}
+    _model_output(scheduler, resumed, [[42]])
+    assert not scheduler.encoder_cache_manager.get_cached_input_ids(stream)
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {"blocked": 581, "text": 8}
+    _model_output(scheduler, step, [[42], [42]])
+    assert blocked.is_finished() and text.is_finished()
+
+
+def test_mm_prefill_self_warmed_image_needs_no_second_compute():
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
         max_num_batched_tokens=1200,
-        max_model_len=4096,
-        long_prefill_token_threshold=256,
+        max_model_len=2048,
+        long_prefill_token_threshold=100,
         disable_chunked_mm_input=True,
     )
     scheduler.num_prefill_lookahead = 1
-    # A is still pinned at the start of the second span. Both occurrences
-    # there will hit, keeping A pinned when the last span needs B and C.
+    scheduler.max_num_encoder_input_tokens = 576
     (request,) = create_requests(
         1,
-        2887,
-        mm_hashes_list=[["a", "a", "a", "b", "c"]],
+        1743,
+        max_tokens=1,
+        mm_hashes_list=[["a", "a", "b"]],
+        mm_positions=[[PlaceholderRange(offset=o, length=576) for o in (0, 586, 1162)]],
+    )
+    scheduler.add_request(request)
+    for inputs in [[0], [2], []]:
+        step = scheduler.schedule()
+        assert step.scheduled_encoder_inputs.get(request.request_id, []) == inputs
+        _model_output(scheduler, step, [[] if request.is_prefill_chunk else [42]])
+    assert list(request.output_token_ids) == [42]
+
+
+def test_mm_prefill_cold_duplicates_in_one_step_share_first_pin():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1800,
+        max_model_len=4096,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    (request,) = create_requests(
+        1,
+        3465,
+        max_tokens=1,
+        mm_hashes_list=[["a", "a", "a", "b", "c", "d"]],
         mm_positions=[
-            [PlaceholderRange(offset=o, length=576) for o in (0, 577, 1153, 1730, 2306)]
+            [
+                PlaceholderRange(offset=o, length=576)
+                for o in (0, 577, 1153, 1730, 2306, 2882)
+            ]
         ],
+    )
+    scheduler.add_request(request)
+    for count, inputs in [(1729, [0]), (1736, [3, 4, 5])]:
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {request.request_id: count}
+        assert step.scheduled_encoder_inputs == {request.request_id: inputs}
+        _model_output(scheduler, step, [[] if request.is_prefill_chunk else [42]])
+    assert list(request.output_token_ids) == [42]
+
+
+@pytest.mark.parametrize(
+    "start,budget,threshold",
+    [(577, 1200, 256), (586, 1200, 0), (677, 2400, 100), (677, 2400, 676)],
+)
+def test_mm_prefill_rejects_impossible_cross_span_reuse_at_admission(
+    start, budget, threshold
+):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=budget,
+        max_model_len=4096,
+        long_prefill_token_threshold=threshold,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=1200)
+    scheduler.num_prefill_lookahead = 1
+    # Even after the first pin expires, both occurrences in the second
+    # step hit the cache and keep A pinned when the last span needs B and C.
+    offsets = (0, start, start + 576, start + 1153, start + 1729)
+    (request,) = create_requests(
+        1,
+        offsets[-1] + 581,
+        mm_hashes_list=[["a", "a", "a", "b", "c"]],
+        mm_positions=[[PlaceholderRange(offset=o, length=576) for o in offsets]],
     )
     scheduler.add_request(request)
     step = scheduler.schedule()
@@ -7443,15 +7553,16 @@ def test_mm_prefill_async_kv_load_cannot_bypass_blocked_image(monkeypatch):
     )
     scheduler.add_request(active)
     _model_output(scheduler, scheduler.schedule(), [[42]])
-    for request in [image, *texts]:
+    local = create_requests(2, 8, max_tokens=1, req_ids=["local", "later"])
+    for request in [image, *texts, *local]:
         scheduler.add_request(request)
 
     # The final decode leaves only 575 rows. Two async loads would hold
     # 32 of 64 blocks behind the image, which needs at least 36 to resume.
     step = scheduler.schedule()
-    assert step.num_scheduled_tokens == {"active": 1}
+    assert step.num_scheduled_tokens == {"active": 1, "local": 8}
     assert all(req.status == RequestStatus.WAITING for req in texts)
-    _model_output(scheduler, step, [[42]])
+    _model_output(scheduler, step, [[42], [42]])
     assert scheduler.schedule().num_scheduled_tokens == {"image": 576}
 
 

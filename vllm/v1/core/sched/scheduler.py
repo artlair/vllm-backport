@@ -601,9 +601,8 @@ class Scheduler(SchedulerInterface):
     ) -> int | None:
         """Encoder reservation across whole spans, or None if one cannot fit.
 
-        Check feasibility using actual pin lifetimes and uncached compute.
-        Reserve for the longer lifetimes possible if an earlier span or
-        another request warms the cache before a duplicate is scheduled.
+        Reject only mandatory pin overlap and uncached compute. Reserve for
+        the longest possible overlap if every duplicate is a cache hit.
         """
         cache = self.encoder_cache_manager
         lookahead = self.num_prefill_lookahead
@@ -616,6 +615,11 @@ class Scheduler(SchedulerInterface):
             pin = pos.offset + pos.length, request.get_num_encoder_embeds(i)
             pinned[feature.identifier] = max(pinned.get(feature.identifier, pin), pin)
 
+        # Each cold image needs compute once. It can stay cached after its
+        # pin expires. A lost hit is rechecked if the request stops advancing.
+        # Identifier -> (first span start, first position's end).
+        misses: dict[str, tuple[int, int]] = {}
+        threshold = self.scheduler_config.long_prefill_token_threshold
         hit_pins = pinned.copy()
         reservation = 0
         for start, end in self._whole_mm_spans(request, computed):
@@ -629,7 +633,6 @@ class Scheduler(SchedulerInterface):
             }
             lo, hi = get_mm_features_in_window(features, start=start, end=end)
             compute = 0
-            scheduled: set[str] = set()
             for i in range(lo, hi):
                 feature = features[i]
                 key = feature.identifier
@@ -640,20 +643,26 @@ class Scheduler(SchedulerInterface):
                     )
                     if first == last:
                         continue
-                # Hits pin every occurrence. A miss only allocates the first
-                # occurrence in this span, even when the identifier repeats.
                 embeds = request.get_num_encoder_embeds(i)
-                hit_pins[key] = pos.offset + pos.length, embeds
-                if key in scheduled:
-                    continue
-                if key not in cache.cached and key not in pinned:
-                    scheduled.add(key)
+                pin_end = pos.offset + pos.length
+                hit_pins[key] = pin_end, embeds
+                if key in misses:
+                    # A cold miss pins only its first position across the
+                    # entire step. If the spans could share that step, defer
+                    # assuming a longer hit lifetime until the split is known.
+                    first_start, first_end = misses[key]
+                    if end - first_start <= target_capacity and (
+                        not threshold or start - first_start < threshold
+                    ):
+                        pin_end = first_end
+                elif key not in cache.cached:
+                    misses[key] = start, pin_end
                     if (
                         self.ec_connector is None
                         or not self.ec_connector.has_cache_item(key)
                     ):
                         compute += embeds
-                pinned[key] = hit_pins[key]
+                pinned[key] = pin_end, embeds
             if (
                 sum(slots for _, slots in pinned.values()) > cache.cache_size
                 or compute > self.max_num_encoder_input_tokens
@@ -1047,13 +1056,20 @@ class Scheduler(SchedulerInterface):
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
         # Next, schedule the WAITING requests.
-        if (
-            not preempted_reqs
-            and not hold_admission
-            and self._pause_state == PauseState.UNPAUSED
-        ):
+        if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
             bypassed: Request | None = None
             step_skipped_waiting = create_request_queue(self.policy)
+            resume_ids: set[str] | None = None
+            if hold_admission:
+                # A parked stream can hold the last image through the
+                # drafter's lookahead. Only its continuation can release it.
+                resume_ids = {
+                    rid
+                    for rid in self.encoder_cache_manager.request_cached_ids
+                    if (session := self.requests.get(rid)) is not None
+                    and session.resumable
+                    and session.status == RequestStatus.WAITING
+                }
 
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
                 if (
@@ -1072,6 +1088,15 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+                if resume_ids is not None:
+                    if not resume_ids:
+                        break
+                    if request_id not in resume_ids:
+                        step_skipped_waiting.prepend_request(
+                            request_queue.pop_request()
+                        )
+                        continue
+                    resume_ids.remove(request_id)
                 if bypassed is not None and request.has_encoder_inputs:
                     # A later image could take the pins the blocked head needs.
                     break
@@ -1239,7 +1264,10 @@ class Scheduler(SchedulerInterface):
                     if bypassed is not None:
                         # A remote load can hold KV blocks behind the blocked
                         # image without running to completion to release them.
-                        break
+                        step_skipped_waiting.prepend_request(
+                            request_queue.pop_request()
+                        )
+                        continue
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
