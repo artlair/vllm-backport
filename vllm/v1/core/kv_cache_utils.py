@@ -2681,10 +2681,6 @@ def get_kv_cache_configs(
             vllm_config, groups, min_num_blocks * _pool_bytes_per_block(groups)
         )
 
-    for config in kv_cache_configs:
-        config.disable_chunked_mm_input = (
-            vllm_config.scheduler_config.disable_chunked_mm_input
-        )
     return kv_cache_configs
 
 

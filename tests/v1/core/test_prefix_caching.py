@@ -1880,10 +1880,10 @@ def test_mm_prefix_caching():
 )
 def test_mm_prefix_cache_eagle_boundary(start, length, atomic, expected):
     config = make_kv_cache_config(block_size=32, num_blocks=16)
-    config.disable_chunked_mm_input = atomic
     manager = make_kv_cache_manager(
         config,
         max_model_len=2048,
+        disable_chunked_mm_input=atomic,
         hash_block_size=32,
         use_eagle=True,
         num_prefill_lookahead=4,
@@ -1906,13 +1906,13 @@ def test_mm_prefix_cache_eagle_boundary(start, length, atomic, expected):
 def test_mm_prefix_cache_revalidates_mixed_windows(split, evict, expected):
     """A missing SWA page can move the retry into an earlier image."""
     config = make_kv_cache_config_three_types(32, 128, "sliding_window")
-    config.disable_chunked_mm_input = True
     full = config.kv_cache_groups[0]
     full.kv_cache_spec = replace(full.kv_cache_spec, block_size=64)
     full.is_eagle_group = True
     manager = make_kv_cache_manager(
         config,
         max_model_len=2048,
+        disable_chunked_mm_input=True,
         hash_block_size=32,
         use_eagle=True,
         num_prefill_lookahead=4,
@@ -1953,10 +1953,10 @@ def test_mm_prefix_cache_sparse_retention_boundaries(second_spec_type):
         sliding_window_blocks=2,
         second_spec_type=second_spec_type,
     )
-    config.disable_chunked_mm_input = True
     manager = make_kv_cache_manager(
         config,
         max_model_len=2048,
+        disable_chunked_mm_input=True,
         hash_block_size=64,
         retention_interval=0,
     )
@@ -2014,9 +2014,12 @@ def test_mm_prefix_cache_backs_up_past_intervening_placeholder():
     """Rounding down past an image must still check earlier items that straddle
     the new boundary even if another image sits entirely in between."""
     config = make_kv_cache_config_hybrid_model(64, 64, sliding_window_blocks=2)
-    config.disable_chunked_mm_input = True
     manager = make_kv_cache_manager(
-        config, max_model_len=2048, hash_block_size=64, retention_interval=0
+        config,
+        max_model_len=2048,
+        hash_block_size=64,
+        retention_interval=0,
+        disable_chunked_mm_input=True,
     )
     positions = [
         PlaceholderRange(166, 100),
@@ -2036,13 +2039,13 @@ def test_mm_prefix_cache_backs_up_past_intervening_placeholder():
 @pytest.mark.parametrize("retention", [None, 0])
 def test_mm_prefix_cache_short_draft_window(retention):
     config = make_kv_cache_config_hybrid_model(32, 64, sliding_window_blocks=4)
-    config.disable_chunked_mm_input = True
     full, draft, _ = config.kv_cache_groups
     full.kv_cache_spec = replace(full.kv_cache_spec, block_size=64)
     draft.is_eagle_group = True
     manager = make_kv_cache_manager(
         config,
         max_model_len=2048,
+        disable_chunked_mm_input=True,
         hash_block_size=32,
         use_eagle=True,
         retention_interval=retention,
@@ -2062,9 +2065,12 @@ def test_mm_prefix_cache_short_draft_window(retention):
 @pytest.mark.parametrize("start", [20, 140])
 def test_mm_prefix_cache_retry_preserves_later_junction(start):
     config = make_kv_cache_config_hybrid_model(64, 64, sliding_window_blocks=2)
-    config.disable_chunked_mm_input = True
     manager = make_kv_cache_manager(
-        config, max_model_len=2048, hash_block_size=64, retention_interval=256
+        config,
+        max_model_len=2048,
+        hash_block_size=64,
+        retention_interval=256,
+        disable_chunked_mm_input=True,
     )
     tokens = list(range(800))
     positions = [PlaceholderRange(start, 400 - start)]

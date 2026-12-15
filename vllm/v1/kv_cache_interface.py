@@ -1312,8 +1312,6 @@ class KVCacheConfig:
     differ; shared-memory KV offload layouts must size worker slots by this
     global maximum to keep every process on one region geometry. 0 means
     "unknown" and consumers fall back to their local value."""
-    disable_chunked_mm_input: bool = False
-    """Keep local prefix hits on the scheduler's multimodal item boundaries."""
 
     @cached_property
     def transfer_group_ids(self) -> tuple[int, ...]:

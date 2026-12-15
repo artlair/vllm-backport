@@ -95,6 +95,7 @@ def make_full_mamba_manager(
     use_eagle: bool = False,
     num_speculative_blocks: int = 0,
     num_prefill_checkpoint_blocks: int = 0,
+    disable_chunked_mm_input: bool = False,
 ):
     mamba_group = KVCacheGroupSpec(
         ["mamba"],
@@ -138,6 +139,7 @@ def make_full_mamba_manager(
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         use_eagle=use_eagle,
+        disable_chunked_mm_input=disable_chunked_mm_input,
     )
 
 
@@ -150,8 +152,8 @@ def test_atomic_mm_retry_uses_enclosing_dcp_page(use_eagle):
         mamba_block_size=32,
         num_prefill_checkpoint_blocks=1,
         use_eagle=use_eagle,
+        disable_chunked_mm_input=True,
     )
-    manager.kv_cache_config.disable_chunked_mm_input = True
     positions = [PlaceholderRange(192, 274)]
     tokens = list(range(466))
     seed = make_request("seed", tokens, 32, sha256, positions)
@@ -168,6 +170,47 @@ def test_atomic_mm_retry_uses_enclosing_dcp_page(use_eagle):
     full, mamba = blocks.get_block_ids()
     assert full == original[0][:2]
     assert mamba[-1] == original[1][5] != 0
+
+
+def test_atomic_mm_retains_complete_image_inside_dcp_page():
+    manager = make_full_mamba_manager(
+        dcp_world_size=4,
+        hash_block_size=32,
+        full_block_size=32,
+        mamba_block_size=32,
+        disable_chunked_mm_input=True,
+    )
+    manager.coordinator.retention_interval = 0
+    positions = [PlaceholderRange(2, 190)]
+    tokens = list(range(193))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    assert manager.allocate_slots(seed, 192) is not None
+    seed.num_computed_tokens = 192
+    assert manager.allocate_slots(seed, 1) is not None
+    manager.free(seed)
+    manager.new_step_starts()
+    replay = make_request("replay", tokens, 32, sha256, positions)
+    _, hit, _ = manager.get_computed_blocks(replay)
+    assert hit == 192
+
+
+@pytest.mark.parametrize("first_end", [128, 140])
+def test_atomic_mm_retention_checks_physical_mamba_boundary(first_end):
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=32,
+        full_block_size=64,
+        mamba_block_size=128,
+        disable_chunked_mm_input=True,
+    )
+    manager.coordinator.retention_interval = 0
+    positions = [PlaceholderRange(100, first_end - 100), PlaceholderRange(160, 130)]
+    seed = make_request("seed", list(range(300)), 32, sha256, positions)
+    # The hash-aligned retry at 160 can pin the 128-token checkpoint
+    # only if the first image has ended there.
+    assert manager.allocate_slots(seed, 128) is not None
+    page = manager.block_pool.get_cached_block(seed.block_hashes[3], [1])
+    assert (page is not None) == (first_end == 128)
 
 
 def test_dcp_fine_hit_retention_uses_hash_alignment_without_eagle():

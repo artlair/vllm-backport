@@ -109,8 +109,10 @@ class KVCacheCoordinator(ABC):
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_prefill_lookahead: int = 0,
+        disable_chunked_mm_input: bool = False,
     ):
         self.kv_cache_config = kv_cache_config
+        self.disable_chunked_mm_input = disable_chunked_mm_input
         # The scheduling granularity (LCM of all group block sizes), must be a multiple
         # of the hash_block_size and the block size of each group.
         assert scheduler_block_size % hash_block_size == 0 and all(
@@ -337,41 +339,33 @@ class KVCacheCoordinator(ABC):
         return self.scheduler_block_size
 
     def _uses_atomic_mm_prefix_cache(self, request: Request) -> bool:
-        return bool(
-            self.kv_cache_config.disable_chunked_mm_input and request.mm_features
-        )
+        return bool(self.disable_chunked_mm_input and request.mm_features)
 
     def get_replay_boundaries(self, request: Request) -> tuple[int, ...]:
         """Positions a later request replaying this prompt can resume at.
 
-        A hit is the shortest across all groups, so every group retains state
-        at each position; EAGLE groups also keep the block above, which they
-        match and drop back from (see ``reachable_block_mask``).
-
-        Two positions are reachable: a resend of the identical prompt is capped
-        at ``num_tokens - 1`` (its last token is recomputed for logits), a
-        longer sibling matches the final aligned block. They differ only on a
-        block-aligned prompt, where retaining just the higher one collapses the
-        resend's hit to 0. The alignment is the scheduler block size, not the
-        finer hash granularity, which would over-estimate the reach. When
-        atomic multimodal input is enabled, each candidate is backed up outside
-        any partial placeholder so sparse groups retain usable windows.
+        Keep any shared-prefix junction and the replay point for a resend
+        (last token recomputed for logits). Also keep the extension point
+        when dropping a draft block or backing up past an atomic placeholder
+        could otherwise lose a fully cached prefix.
         """
         atomic_mm = self._uses_atomic_mm_prefix_cache(request)
+        junction = request.shared_prefix_boundary
         if not self.eagle_group_ids and not atomic_mm:
-            return (request.num_prompt_tokens - 1,)
-        block = self.scheduler_block_size
+            resend = request.num_prompt_tokens - 1
+            return (resend, junction) if junction else (resend,)
+        block = (
+            self._cache_hit_alignment_tokens if atomic_mm else self.scheduler_block_size
+        )
         drop = block if self.eagle_group_ids else 0
         resend = max(round_down(request.num_prompt_tokens - 1, block) - drop, 0)
         extension = max(round_down(request.num_prompt_tokens, block) - drop, 0)
         boundaries = {resend, extension}
+        if junction:
+            boundaries.add(junction)
         if atomic_mm:
             boundaries = {
-                align_mm_cache_hit(
-                    request.mm_features,
-                    boundary,
-                    self._cache_hit_alignment_tokens,
-                )
+                align_mm_cache_hit(request.mm_features, boundary, block)
                 for boundary in boundaries
             }
         return tuple(sorted(boundaries))
@@ -566,6 +560,7 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_prefill_lookahead: int = 0,
+        disable_chunked_mm_input: bool = False,
     ):
         super().__init__(
             kv_cache_config,
@@ -580,6 +575,7 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
             num_prefill_lookahead=num_prefill_lookahead,
+            disable_chunked_mm_input=disable_chunked_mm_input,
         )
         self.num_single_type_manager = len(self.single_type_managers)
 
@@ -620,6 +616,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_prefill_lookahead: int = 0,
+        disable_chunked_mm_input: bool = False,
     ):
         super().__init__(
             kv_cache_config,
@@ -634,6 +631,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
             num_prefill_lookahead=num_prefill_lookahead,
+            disable_chunked_mm_input=disable_chunked_mm_input,
         )
         self.kv_cache_spec = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec
         self.dcp_world_size = self.single_type_managers[0].dcp_world_size
@@ -716,6 +714,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_prefill_lookahead: int = 0,
+        disable_chunked_mm_input: bool = False,
     ):
         super().__init__(
             kv_cache_config,
@@ -730,6 +729,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
             num_prefill_lookahead=num_prefill_lookahead,
+            disable_chunked_mm_input=disable_chunked_mm_input,
         )
         # hash_block_size: the block size used to compute block hashes.
         # The actual block size usually equals hash_block_size, but in cases where
@@ -890,6 +890,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             if self.retention_interval is not None
             else ()
         )
+        atomic_fine_hits = (
+            self.enable_partial_hash_hits
+            and self.retention_interval is not None
+            and self._uses_atomic_mm_prefix_cache(request)
+        )
         for manager in self.single_type_managers:
             num_tokens_to_cache = cached_num_computed_tokens
             # EAGLE groups match one block past each aligned boundary and drop
@@ -908,15 +913,27 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     num_finalized_computed_tokens,
                     cached_num_finalized_computed_tokens + manager.block_size,
                 )
-            # The manager already knows the fine hit granularity
-            # (``scheduler_block_size``); retention is passed separately so it
-            # can keep both the coarse segment tails and the fine replay
-            # boundary (which needs the fine value).
+            group_boundaries = boundaries
+            if (
+                atomic_fine_hits
+                and isinstance(manager, MambaManager)
+                and manager.block_size > self.hash_block_size
+            ):
+                # The retention mask can pin only whole Mamba pages. Flooring
+                # a fine hit to such a page can land in an earlier image.
+                group_boundaries = tuple(
+                    align_mm_cache_hit(
+                        request.mm_features,
+                        round_down(boundary, manager.block_size),
+                        manager.block_size,
+                    )
+                    for boundary in boundaries
+                )
             manager.cache_blocks(
                 request,
                 num_tokens_to_cache,
                 retention_interval=self.retention_interval,
-                replay_boundaries=boundaries,
+                replay_boundaries=group_boundaries,
             )
 
     def find_longest_cache_hit(
@@ -1119,6 +1136,7 @@ def get_kv_cache_coordinator(
     hash_block_size: int,
     metrics_collector: KVCacheMetricsCollector | None = None,
     num_prefill_lookahead: int = 0,
+    disable_chunked_mm_input: bool = False,
 ) -> KVCacheCoordinator:
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
@@ -1133,6 +1151,7 @@ def get_kv_cache_coordinator(
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
             num_prefill_lookahead=num_prefill_lookahead,
+            disable_chunked_mm_input=disable_chunked_mm_input,
         )
     if len(kv_cache_config.kv_cache_groups) == 1:
         return UnitaryKVCacheCoordinator(
@@ -1148,6 +1167,7 @@ def get_kv_cache_coordinator(
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
             num_prefill_lookahead=num_prefill_lookahead,
+            disable_chunked_mm_input=disable_chunked_mm_input,
         )
     return HybridKVCacheCoordinator(
         kv_cache_config,
@@ -1162,4 +1182,5 @@ def get_kv_cache_coordinator(
         hash_block_size=hash_block_size,
         metrics_collector=metrics_collector,
         num_prefill_lookahead=num_prefill_lookahead,
+        disable_chunked_mm_input=disable_chunked_mm_input,
     )
