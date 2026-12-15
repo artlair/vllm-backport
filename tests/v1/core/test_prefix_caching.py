@@ -2098,6 +2098,7 @@ def test_atomic_mm_swa_retains_mamba_fallback_and_fine_extension():
         hash_block_size=32,
         retention_interval=0,
         disable_chunked_mm_input=True,
+        enable_kv_cache_events=True,
     )
     positions = [PlaceholderRange(100, 28), PlaceholderRange(160, 64)]
     tokens = list(range(224))
@@ -2114,9 +2115,29 @@ def test_atomic_mm_swa_retains_mamba_fallback_and_fine_extension():
     # four pages ending at the last whole Mamba checkpoint.
     assert (hit, junction) == (128, 160)
     assert all(not page.is_null for page in blocks.blocks[1])
+    manager.take_events()
     extension = make_request("extension", tokens + [999], 32, sha256, positions)
+    extension.kv_cache_report_mode = "full"
     _, hit, _ = manager.get_computed_blocks(extension)
     assert hit == 224
+    events = manager.take_events()
+    for group_id in (0, 2):
+        group = [
+            e for e in events if isinstance(e, BlockStored) and e.group_idx == group_id
+        ]
+        tail = group[-1]
+        assert tail.block_size == 32
+        assert tail.token_ids == tokens[192:224]
+        assert tail.block_hashes == [
+            kv_cache_utils.maybe_convert_block_hash(seed.block_hashes[6])
+        ]
+        assert tail.parent_block_hash == kv_cache_utils.maybe_convert_block_hash(
+            seed.block_hashes[5]
+        )
+        assert tail.extra_keys == [(("hash_1", -32),)]
+        if group_id == 0:
+            assert group[0].token_ids == tokens[:192]
+            assert len(group[0].block_hashes) == 3
 
 
 def test_eagle_rechecks_window_proof_when_another_draft_group_shrinks():

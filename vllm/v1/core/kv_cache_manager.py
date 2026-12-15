@@ -291,14 +291,18 @@ class KVCacheManager:
             and getattr(request, "kv_cache_report_mode", "incremental") == "full"
         ):
             for group_idx, group_blocks in enumerate(computed_blocks):
-                num_blocks = len(group_blocks)
-                if num_blocks > 0:
-                    group = self.kv_cache_config.kv_cache_groups[group_idx]
-                    block_size = group.kv_cache_spec.block_size
-                    self.block_pool.emit_cached_block_events(
+                if not group_blocks:
+                    continue
+                block_size = self.coordinator.single_type_managers[group_idx].block_size
+                num_full, tail = divmod(num_new_computed_tokens, block_size)
+                self.block_pool.emit_cached_block_events(
+                    request, min(num_full, len(group_blocks)), block_size, group_idx
+                )
+                if tail and num_full < len(group_blocks):
+                    self.block_pool.emit_cached_partial_block_event(
                         request,
-                        num_blocks,
-                        block_size,
+                        group_blocks[num_full],
+                        num_new_computed_tokens,
                         group_idx,
                     )
 

@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from tests.v1.core.test_prefix_caching import make_kv_cache_manager, make_request
+from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.utils.hashing import sha256
@@ -96,6 +97,7 @@ def make_full_mamba_manager(
     num_speculative_blocks: int = 0,
     num_prefill_checkpoint_blocks: int = 0,
     disable_chunked_mm_input: bool = False,
+    enable_kv_cache_events: bool = False,
 ):
     mamba_group = KVCacheGroupSpec(
         ["mamba"],
@@ -140,6 +142,7 @@ def make_full_mamba_manager(
         hash_block_size=hash_block_size,
         use_eagle=use_eagle,
         disable_chunked_mm_input=disable_chunked_mm_input,
+        enable_kv_cache_events=enable_kv_cache_events,
     )
 
 
@@ -154,6 +157,7 @@ def test_atomic_mm_retry_uses_enclosing_dcp_page(use_eagle, length):
         num_prefill_checkpoint_blocks=1,
         use_eagle=use_eagle,
         disable_chunked_mm_input=True,
+        enable_kv_cache_events=True,
     )
     # At length 65 the enclosing page also contains a later checkpoint.
     # The page proves the hit, but the Mamba state must still be from 192.
@@ -166,13 +170,22 @@ def test_atomic_mm_retry_uses_enclosing_dcp_page(use_eagle, length):
     original = manager.get_block_ids(seed.request_id)
     manager.free(seed)
     manager.new_step_starts()
+    manager.take_events()
     replay = make_request("replay", tokens, 32, sha256, positions)
+    replay.kv_cache_report_mode = "full"
     blocks, hit, boundary = manager.get_computed_blocks(replay)
     # The full page ending at 256 covers both 192 and the draft proof.
     assert (hit, boundary) == (192, 0)
     full, mamba = blocks.get_block_ids()
     assert full == original[0][:2]
     assert mamba[-1] == original[1][5] != 0
+    # The page ending at 256 has no registered partial key at 192.
+    events = [
+        event
+        for event in manager.take_events()
+        if isinstance(event, BlockStored) and event.group_idx == 0
+    ]
+    assert [(e.block_size, e.token_ids) for e in events] == [(128, tokens[:128])]
 
 
 @pytest.mark.parametrize("prompt_len, image_end", [(193, 192), (192, 128), (256, 128)])
@@ -219,6 +232,99 @@ def test_atomic_mm_retention_checks_physical_mamba_boundary(first_end):
     assert manager.allocate_slots(seed, 128) is not None
     page = manager.block_pool.get_cached_block(seed.block_hashes[3], [1])
     assert (page is not None) == (first_end == 128)
+
+
+@pytest.mark.parametrize(
+    "dcp,full_pages,mamba_pages,lookahead,ends,expected",
+    [
+        # Successive full groups reduce the resend cap from 511 to 256 to 192.
+        (2, (256, 192), (32,), 0, (192, 384, 512), (192, 512)),
+        # Only 190 tokens are finalized. Drop a hash unit from the 128 proof.
+        (4, (128,), (32,), 4, (96, 160, 193), (96, 96)),
+        # The draft probes through 288, matches 256 and drops to 224.
+        (1, (128, 64), (64,), 1, (192, 256, 320, 352, 384), (192, 320)),
+        # The Mamba pages below 320 end at 320 and 288. Both share 192.
+        (1, (64,), (64, 96), 0, (192, 320, 427), (192, 192)),
+    ],
+)
+def test_atomic_mm_sparse_replay_follows_full_group_limits(
+    dcp, full_pages, mamba_pages, lookahead, ends, expected
+):
+    groups = [
+        KVCacheGroupSpec(
+            [f"full{i}"],
+            FullAttentionSpec(
+                block_size=size // dcp, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            is_eagle_group=bool(lookahead) and i == len(full_pages) - 1,
+        )
+        for i, size in enumerate(full_pages)
+    ]
+    groups.extend(
+        KVCacheGroupSpec(
+            [f"mamba{i}"],
+            MambaSpec(
+                block_size=size,
+                shapes=((1, 1),),
+                dtypes=(torch.float32,),
+                mamba_cache_mode="align",
+            ),
+        )
+        for i, size in enumerate(mamba_pages)
+    )
+    manager = make_kv_cache_manager(
+        KVCacheConfig(num_blocks=128, kv_cache_tensors=[], kv_cache_groups=groups),
+        max_model_len=2048,
+        dcp_world_size=dcp,
+        scheduler_block_size=lcm(*full_pages, *mamba_pages),
+        hash_block_size=32,
+        retention_interval=0,
+        disable_chunked_mm_input=True,
+        num_prefill_lookahead=lookahead,
+        use_eagle=bool(lookahead),
+    )
+    tokens = list(range(ends[-1]))
+    positions = [PlaceholderRange(2, 62)]
+    if len(mamba_pages) > 1:
+        positions.append(PlaceholderRange(320, 107))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    for end in ends:
+        assert manager.allocate_slots(seed, end - seed.num_computed_tokens) is not None
+        seed.num_computed_tokens = end
+    manager.free(seed)
+    manager.new_step_starts()
+    for suffix, expected_hit in enumerate(expected):
+        replay = make_request("replay", tokens + [999] * suffix, 32, sha256, positions)
+        _, hit, _ = manager.get_computed_blocks(replay)
+        assert hit == expected_hit
+
+
+def test_full_report_for_hit_shorter_than_one_mamba_page():
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=32,
+        full_block_size=128,
+        mamba_block_size=256,
+        disable_chunked_mm_input=True,
+        enable_kv_cache_events=True,
+    )
+    positions = [PlaceholderRange(2, 126)]
+    tokens = list(range(128))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    assert manager.allocate_slots(seed, 128) is not None
+    manager.free(seed)
+    manager.new_step_starts()
+    manager.take_events()
+    replay = make_request("replay", tokens + [999], 32, sha256, positions)
+    replay.kv_cache_report_mode = "full"
+    _, hit, _ = manager.get_computed_blocks(replay)
+    assert hit == 128
+    events = [
+        event
+        for event in manager.take_events()
+        if isinstance(event, BlockStored) and event.group_idx == 1
+    ]
+    assert [(e.block_size, e.token_ids) for e in events] == [(32, tokens[96:])]
 
 
 def test_dcp_fine_hit_retention_uses_hash_alignment_without_eagle():

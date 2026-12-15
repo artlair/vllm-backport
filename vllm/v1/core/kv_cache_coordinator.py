@@ -889,20 +889,29 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
     ) -> tuple[int, ...]:
         """Include whole-page fallbacks alongside fine-grained replay points."""
         reachable = set(boundaries)
-        # Full attention registers only the final partial hash. If the
-        # logits cap excludes it, a resend needs the preceding full page.
-        if request.num_prompt_tokens % self.hash_block_size == 0:
+        # Replay probes full groups in order. Each group's result limits
+        # the next probe, and only the final prompt hash can be partial.
+        prompt = request.num_prompt_tokens
+        final_hash = round_down(prompt, self.hash_block_size)
+        for cap in (prompt - 1, prompt):
+            candidate = cap
             for group in self.attention_groups:
                 if not isinstance(group.spec, FullAttentionSpec):
-                    continue
+                    break
                 page = self.single_type_managers[group.group_ids[0]].block_size
-                proof = round_down(request.num_prompt_tokens - 1, page)
                 drop = self.hash_block_size if group.use_eagle else 0
-                reachable.add(
-                    align_mm_cache_hit(
-                        request.mm_features, max(0, proof - drop), self.hash_block_size
-                    )
+                probe = min(cap, candidate + drop)
+                if group.use_eagle:
+                    probe = min(probe, prompt - self.num_reprefillable_tokens)
+                proof = final_hash if final_hash <= probe else round_down(probe, page)
+                candidate = max(0, proof - drop)
+            reachable.add(
+                align_mm_cache_hit(
+                    request.mm_features,
+                    round_down(candidate, self.hash_block_size),
+                    self.hash_block_size,
                 )
+            )
 
         # A physical Mamba checkpoint may precede the fine hit by several
         # images. SWA needs its window at that checkpoint as well.
