@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from bisect import bisect_left
 from collections.abc import Sequence
+from itertools import product
 from math import lcm
 from typing import NamedTuple
 
@@ -889,22 +890,37 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
     ) -> tuple[int, ...]:
         """Include whole-page fallbacks alongside fine-grained replay points."""
         reachable = set(boundaries)
-        # Replay probes full groups in order. Each group's result limits
-        # the next probe, and only the final prompt hash can be partial.
+        # A draft can verify more of the prompt once decode has finalized
+        # its lookahead. Keep both the prefill and post-decode resume points.
         prompt = request.num_prompt_tokens
         final_hash = round_down(prompt, self.hash_block_size)
-        for cap in (prompt - 1, prompt):
+        finalized_caps = {prompt, max(0, prompt - self.num_reprefillable_tokens)}
+        candidates: set[int] = set()
+        for cap, finalized in product((prompt - 1, prompt), finalized_caps):
             candidate = cap
             for group in self.attention_groups:
-                if not isinstance(group.spec, FullAttentionSpec):
-                    break
+                if isinstance(group.spec, MambaSpec):
+                    continue
                 page = self.single_type_managers[group.group_ids[0]].block_size
                 drop = self.hash_block_size if group.use_eagle else 0
+                full = isinstance(group.spec, FullAttentionSpec)
+                if full and cap < final_hash:
+                    # A chunk can end at this page even when no Mamba
+                    # state was produced at the final combined hit.
+                    candidates.add(max(0, round_down(cap, page) - drop))
+                # Each group's hit limits the next probe. Only full
+                # attention can match the final partial prompt hash.
                 probe = min(cap, candidate + drop)
                 if group.use_eagle:
-                    probe = min(probe, prompt - self.num_reprefillable_tokens)
-                proof = final_hash if final_hash <= probe else round_down(probe, page)
+                    probe = min(probe, finalized)
+                proof = (
+                    final_hash
+                    if full and final_hash <= probe
+                    else round_down(probe, page)
+                )
                 candidate = max(0, proof - drop)
+            candidates.add(candidate)
+        for candidate in candidates:
             reachable.add(
                 align_mm_cache_hit(
                     request.mm_features,

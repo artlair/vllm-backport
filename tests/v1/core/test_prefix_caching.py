@@ -2140,6 +2140,44 @@ def test_atomic_mm_swa_retains_mamba_fallback_and_fine_extension():
             assert len(group[0].block_hashes) == 3
 
 
+@pytest.mark.parametrize("with_full", [True, False])
+def test_atomic_mm_mtp_window_retains_prefill_checkpoint(with_full):
+    config = make_kv_cache_config_three_types(32, 64)
+    full, swa, mamba = config.kv_cache_groups
+    if with_full:
+        full.kv_cache_spec = replace(full.kv_cache_spec, block_size=64)
+    else:
+        config.kv_cache_groups.remove(full)
+    swa.is_eagle_group = True
+    mamba.kv_cache_spec = replace(
+        mamba.kv_cache_spec, block_size=64, mamba_cache_mode="align"
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        hash_block_size=32,
+        retention_interval=0,
+        disable_chunked_mm_input=True,
+        num_prefill_lookahead=4,
+        use_eagle=True,
+    )
+    positions = [PlaceholderRange(2, 62)]
+    tokens = list(range(225))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    for end in (128, 192, 225):
+        assert manager.allocate_slots(seed, end - seed.num_computed_tokens) is not None
+        seed.num_computed_tokens = end
+    manager.free(seed)
+    manager.new_step_starts()
+
+    # The final draft proof reaches 192, so the draft drops to 160.
+    # SWA needs the window at the preceding Mamba checkpoint at 128.
+    for prompt in (tokens, tokens + [999]):
+        replay = make_request("replay", prompt, 32, sha256, positions)
+        _, hit, _ = manager.get_computed_blocks(replay)
+        assert hit == 128
+
+
 def test_eagle_rechecks_window_proof_when_another_draft_group_shrinks():
     config = make_kv_cache_config_three_types(32, 64, "sliding_window")
     full = config.kv_cache_groups[0]

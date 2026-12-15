@@ -235,20 +235,30 @@ def test_atomic_mm_retention_checks_physical_mamba_boundary(first_end):
 
 
 @pytest.mark.parametrize(
-    "dcp,full_pages,mamba_pages,lookahead,ends,expected",
+    "dcp,full_pages,mamba_pages,draft,lookahead,ends,decode,expected",
     [
         # Successive full groups reduce the resend cap from 511 to 256 to 192.
-        (2, (256, 192), (32,), 0, (192, 384, 512), (192, 512)),
+        (2, (256, 192), (32,), None, 0, (192, 384, 512), 0, (192, 512)),
         # Only 190 tokens are finalized. Drop a hash unit from the 128 proof.
-        (4, (128,), (32,), 4, (96, 160, 193), (96, 96)),
+        (4, (128,), (32,), 0, 4, (96, 160, 193), 0, (96, 96)),
         # The draft probes through 288, matches 256 and drops to 224.
-        (1, (128, 64), (64,), 1, (192, 256, 320, 352, 384), (192, 320)),
+        (1, (128, 64), (64,), 1, 1, (192, 256, 320, 352, 384), 0, (192, 320)),
         # The Mamba pages below 320 end at 320 and 288. Both share 192.
-        (1, (64,), (64, 96), 0, (192, 320, 427), (192, 192)),
+        (1, (64,), (64, 96), None, 0, (192, 320, 427), 0, (192, 192)),
+        # Three decode steps finalize the draft proof at the prompt end.
+        (2, (128, 256), (32,), 0, 4, (2048, 2112, 2144), 3, (0, 2048)),
+        # An unaligned prompt needs the post-decode proof for both hits.
+        (2, (256, 192), (32,), 0, 4, (192, 224, 257), 4, (192, 192)),
+        # The nearest actual state below the draft limit of 352 is at 256.
+        (2, (256, 192), (32,), 1, 4, (256, 480, 512), 0, (0, 256)),
+        # Extension alone can reach the last partial hash at 320. The
+        # following groups reduce its post-drop hit from 288 to 192 to 128.
+        (2, (384, 192, 128), (32,), 0, 1, (128, 320), 0, (0, 128)),
+        (1, (128,), (128,), None, 0, (256, 320), 0, (256, 320)),
     ],
 )
 def test_atomic_mm_sparse_replay_follows_full_group_limits(
-    dcp, full_pages, mamba_pages, lookahead, ends, expected
+    dcp, full_pages, mamba_pages, draft, lookahead, ends, decode, expected
 ):
     groups = [
         KVCacheGroupSpec(
@@ -256,7 +266,7 @@ def test_atomic_mm_sparse_replay_follows_full_group_limits(
             FullAttentionSpec(
                 block_size=size // dcp, num_kv_heads=1, head_size=1, dtype=torch.float32
             ),
-            is_eagle_group=bool(lookahead) and i == len(full_pages) - 1,
+            is_eagle_group=i == draft,
         )
         for i, size in enumerate(full_pages)
     ]
@@ -274,7 +284,7 @@ def test_atomic_mm_sparse_replay_follows_full_group_limits(
     )
     manager = make_kv_cache_manager(
         KVCacheConfig(num_blocks=128, kv_cache_tensors=[], kv_cache_groups=groups),
-        max_model_len=2048,
+        max_model_len=4096,
         dcp_world_size=dcp,
         scheduler_block_size=lcm(*full_pages, *mamba_pages),
         hash_block_size=32,
@@ -291,6 +301,10 @@ def test_atomic_mm_sparse_replay_follows_full_group_limits(
     for end in ends:
         assert manager.allocate_slots(seed, end - seed.num_computed_tokens) is not None
         seed.num_computed_tokens = end
+    for _ in range(decode):
+        seed.append_output_token_ids([123])
+        assert manager.allocate_slots(seed, 1) is not None
+        seed.num_computed_tokens += 1
     manager.free(seed)
     manager.new_step_starts()
     for suffix, expected_hit in enumerate(expected):
