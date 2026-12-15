@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import contextlib
 import json
 from abc import abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Any
 
 from openai.types.responses import ToolChoiceFunction
-from pydantic import BaseModel, Field, JsonValue, TypeAdapter
 
 from vllm.entrypoints.chat_utils import (
     get_tool_call_id_type,
@@ -42,46 +39,30 @@ from vllm.tool_parsers.streaming import (
 logger = init_logger(__name__)
 
 
-class _DecodedToolCall(BaseModel):
-    """Generated arguments can be any JSON value, unlike a tool's schema."""
+@dataclass(frozen=True, slots=True)
+class _DecodedToolCall:
+    """A decoded name and the original, validated JSON of its parameters."""
 
-    name: str = Field(min_length=1)
-    parameters: JsonValue = None
-
-
-_REQUIRED_CALLS = TypeAdapter(list[_DecodedToolCall])
-
-
-class _CallObject(dict[str, Any]):
-    """Keep JSON's last value, retaining the first call fields for the outer object."""
-
-    def __init__(self, pairs: list[tuple[str, Any]]) -> None:
-        super().__init__(pairs)
-        self.first_fields: dict[str, Any] = {}
-        if len(pairs) != len(self):
-            for key, value in pairs:
-                if key in ("name", "parameters"):
-                    self.first_fields.setdefault(key, value)
-
-
-def _reject_json_constant(value: str) -> None:
-    raise ValueError(f"Invalid JSON constant {value}")
+    name: str
+    arguments_json: str
 
 
 def _parse_required_calls(content: str) -> list[_DecodedToolCall]:
-    calls = json.loads(
-        content, object_pairs_hook=_CallObject, parse_constant=_reject_json_constant
-    )
-    if not isinstance(calls, list):
+    # Validate every string, including values overwritten by duplicate keys.
+    # Keep the raw parameters slice to preserve large exponents and avoid a
+    # recursive decode/encode round trip for deeply nested arguments.
+    scanner = RequiredToolCallScanner()
+    spans = scanner.scan(content)
+    if scanner.array_end is None or content[scanner.array_end :].strip(" \r\n\t"):
         return []
-    # Only the call envelope follows the stream's first-field rule. Nested
-    # parameter objects retain their ordinary last-value JSON semantics.
-    for call in calls:
-        if isinstance(call, _CallObject):
-            call.update(call.first_fields)
-    # Pydantic's JSON reader rejects unpaired surrogate escapes, including
-    # those in nested keys and values that a Python dict would preserve.
-    return _REQUIRED_CALLS.validate_json(json.dumps(calls, allow_nan=False))
+    calls = []
+    for span in spans:
+        if span.name is None or span.args_start is None or span.args_end is None:
+            return []
+        calls.append(
+            _DecodedToolCall(span.name, content[span.args_start : span.args_end])
+        )
+    return calls
 
 
 @dataclass
@@ -91,6 +72,7 @@ class StreamState:
     reasoning_ended: bool = False
     tool_call_text_started: bool = False
     prompt_reasoning_checked: bool = False
+    prompt_token_ids: Sequence[int] | None = None
     finished: bool = False
     previous_text: str = ""
     previous_token_ids: list[int] = field(default_factory=list)
@@ -241,7 +223,7 @@ class Parser:
     # ========== Reasoning Parser Methods ==========
 
     @abstractmethod
-    def is_reasoning_end(self, input_ids: list[int]) -> bool:
+    def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         """
         Check if the reasoning content ends in the input_ids.
 
@@ -463,6 +445,15 @@ class DelegatingParser(Parser):
     values (no reasoning extraction, no tool calls).
     """
 
+    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int] | None) -> None:
+        if self._stream_state.finished:
+            self._stream_state = StreamState(
+                tool_call_id_type=self._stream_state.tool_call_id_type,
+                engine_based=self._engine_based,
+            )
+        self._stream_state.prompt_token_ids = prompt_token_ids
+        super().set_prompt_token_ids(prompt_token_ids)
+
     def extract_reasoning(
         self,
         model_output: str,
@@ -541,15 +532,12 @@ class DelegatingParser(Parser):
             content = None
         elif is_required_tool_choice and supports_required_and_named:
             # "required" with standard JSON-based parsing
-            parsed_calls = []
-            with contextlib.suppress(ValueError, RecursionError):
-                parsed_calls = _parse_required_calls(content or "")
-            for tc in parsed_calls:
+            for tc in _parse_required_calls(content or ""):
                 tool_calls.append(
                     FunctionCall(
                         id=self._make_tool_call_id(tc.name),
                         name=tc.name,
-                        arguments=json.dumps(tc.parameters, ensure_ascii=False),
+                        arguments=tc.arguments_json,
                     )
                 )
             content = None
@@ -802,7 +790,7 @@ class DelegatingParser(Parser):
             request,
         ), False
 
-    def is_reasoning_end(self, input_ids: list[int]) -> bool:
+    def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         if self._reasoning_parser is None:
             return False
         return self._reasoning_parser.is_reasoning_end(input_ids)
@@ -873,6 +861,8 @@ class DelegatingParser(Parser):
         enable_auto_tools: bool = False,
         model_output_token_ids: Sequence[int] = (),
     ) -> tuple[str | None, str | None, list[FunctionCall] | None]:
+        if self._stream_state.finished:
+            self.set_prompt_token_ids(None)
         self._initialize_history_tool_call_cnt(request)
         reasoning, content = self.extract_reasoning(model_output, request)
         tool_calls, content = self._extract_tool_calls(
@@ -880,6 +870,7 @@ class DelegatingParser(Parser):
             request=request,
             enable_auto_tools=enable_auto_tools,
         )
+        self._stream_state.finished = True
         return reasoning, content, tool_calls
 
     def parse_delta(
@@ -891,30 +882,25 @@ class DelegatingParser(Parser):
         *,
         finished: bool,
     ) -> DeltaMessage | None:
-        if self._stream_state.finished:
-            self._stream_state = StreamState(
-                tool_call_id_type=self._stream_state.tool_call_id_type,
-                engine_based=self._engine_based,
-            )
-            if prompt_token_ids is None:
-                self.set_prompt_token_ids(None)
+        if self._stream_state.finished or (
+            not self._stream_state.prompt_reasoning_checked
+            and prompt_token_ids is not None
+        ):
+            self.set_prompt_token_ids(prompt_token_ids)
         self._initialize_history_tool_call_cnt(request)
         state = self._stream_state
-
-        if not state.prompt_reasoning_checked and prompt_token_ids is not None:
+        if not state.prompt_reasoning_checked:
             state.prompt_reasoning_checked = True
-            self.set_prompt_token_ids(prompt_token_ids)
-            if self._reasoning_parser is None or self.is_reasoning_end(
-                prompt_token_ids
+            prompt = state.prompt_token_ids
+            if self._reasoning_parser is None or (
+                prompt is not None and self.is_reasoning_end(prompt)
             ):
                 state.reasoning_ended = True
-            else:
+            elif prompt is not None:
                 # Reasoning is still open at the end of the prompt; let the
                 # reasoning parser adjust its initial parsing state so the
                 # first generated tokens are classified correctly.
-                self._reasoning_parser.adjust_initial_state_from_prompt(
-                    prompt_token_ids
-                )
+                self._reasoning_parser.adjust_initial_state_from_prompt(prompt)
 
         current_text, current_token_ids = state.advance(delta_text, delta_token_ids)
         delta_message: DeltaMessage | None = None

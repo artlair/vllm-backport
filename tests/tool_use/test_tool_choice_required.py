@@ -681,3 +681,74 @@ def test_required_surrogate_pair_is_valid():
     (call,) = _stream_required_tool_calls(text, list(text))
     assert call["name"] == "😀"
     assert json.loads(call["arguments"]) == {"k": "😀"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '[{"name":"stub"}]',
+        '[{"name":"stub"},{"name":"other","parameters":{}}]',
+        r'[{"name":"stub","parameters":{},"name":"\ud800"}]',
+        r'[{"name":"stub","parameters":{"s":"\ud800","s":"ok"}}]',
+        r'[{"name":"stub","parameters":{},"parameters":"\ud800"}]',
+        '[{"name":"stub","parameters":NaN}]',
+        '[{"name":"stub","parameters":Infinity}]',
+        '[{"name":"stub","parameters":{}',
+    ],
+)
+def test_invalid_required_call_fails_before_any_announcement(text):
+    parser = _RequiredParser(MockTokenizer({}, []))
+    req = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=EXAMPLE_TOOLS,
+        tool_choice="required",
+    )
+    assert not parser.parse(text, req)[2]
+    if text.endswith("]"):
+        assert not _stream_required_tool_calls(text, [text])
+
+
+@pytest.mark.parametrize("value", ["1e400", "1e-400", "[" * 300 + "0" + "]" * 300])
+def test_required_batch_preserves_number_lexemes_and_deep_arguments(value):
+    text = (
+        '[{"name":"stub","parameters":{"x":'
+        + value
+        + '}},{"name":"other","parameters":null}]'
+    )
+    parser = _RequiredParser(MockTokenizer({}, []))
+    req = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=EXAMPLE_TOOLS,
+        tool_choice="required",
+    )
+    _, _, batch = parser.parse(text, req)
+    streamed = _stream_required_tool_calls(text, list(text))
+    assert (
+        [c.arguments for c in batch]
+        == [c["arguments"] for c in streamed]
+        == ['{"x":' + value + "}", "null"]
+    )
+
+
+def test_required_tool_ids_restart_across_batch_and_stream_without_prompt():
+    model = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type="kimi_k2"), hf_overrides=None
+    )
+    parser = _RequiredParser(MockTokenizer({}, []), model_config=model)
+    req = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=EXAMPLE_TOOLS,
+        tool_choice="required",
+    )
+    text = json.dumps(TWO_CALLS)
+    for _ in range(2):
+        _, _, calls = parser.parse(text, req)
+        delta = parser.parse_delta(text, [], req, finished=True)
+        assert (
+            [c.id for c in calls]
+            == [c.id for c in delta.tool_calls]
+            == ["functions.get_current_weather:0", "functions.get_forecast:1"]
+        )

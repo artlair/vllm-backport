@@ -656,3 +656,91 @@ def test_reused_reasoning_adapter_invalidates_streaming_count_on_new_prompt():
     assert adapter.count_reasoning_tokens([100, 101]) == 0
     adapter.set_prompt_token_ids([55, 50])
     assert adapter.count_reasoning_tokens([100, 101]) == 2
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 10000])
+@pytest.mark.parametrize("dialect", ["deepseek_v32", "deepseek_v4", "deepseek_v41"])
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ([("x", "first"), ("x", "second")], {"x": "first"}),
+        ([("input", '{"x":"abc"}')], {"x": "abc"}),
+        ([("arguments", '{"x":"abc"}')], {"x": "abc"}),
+        (
+            [("arguments", '{"x":"abc"}'), ("x", "next")],
+            {"arguments": '{"x":"abc"}', "x": "next"},
+        ),
+    ],
+)
+def test_dsml_irreversible_prefixes_match_batch(chunk_size, dialect, params, expected):
+    from vllm.parser.deepseek_v4 import DeepSeekV4Parser
+    from vllm.parser.deepseek_v32 import DeepSeekV32Parser
+
+    parser_cls, wrapper = {
+        "deepseek_v32": (DeepSeekV32Parser, "function_calls"),
+        "deepseek_v4": (DeepSeekV4Parser, "tool_calls"),
+        "deepseek_v41": (DeepSeekV41Parser, "calls"),
+    }[dialect]
+    marker = "｜DSML｜ " if dialect == "deepseek_v41" else "｜DSML｜"
+    body = "".join(
+        f'<{marker}parameter name="{k}" string="true">{v}</{marker}parameter>'
+        for k, v in params
+    )
+    text = (
+        f'<{marker}{wrapper}>\n<{marker}invoke name="stub">\n'
+        f"{body}\n</{marker}invoke>\n</{marker}{wrapper}>"
+    )
+    tokenizer, tokens = tokenizer_for(text, False)
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "stub",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"x": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    parser = parser_cls(tokenizer, chat_template_kwargs={"thinking": False})
+    stream = collect_output(
+        replay_streaming(
+            parser, tokens, chunk_size=chunk_size, tools=tools, finished_on_last=True
+        )
+    )
+    _, _, batch = parser.parse(text, _test_request(tools=tools), enable_auto_tools=True)
+    assert (
+        json.loads(stream.tool_calls[0]["arguments"])
+        == json.loads(batch[0].arguments)
+        == expected
+    )
+
+
+def test_delegating_prompt_setter_survives_reuse_and_expires():
+    tokenizer, _ = tokenizer_for("12", False)
+    parser = parser_for(tokenizer, {"thinking": True})
+    for _ in range(2):
+        parser.set_prompt_token_ids([55, 50, 51])
+        delta = parser.parse_delta("12", [100, 101], _test_request(), finished=True)
+        assert delta.content == "12" and not delta.reasoning
+    reasoning, content, _ = parser.parse("Plan.</think>12", _test_request())
+    assert reasoning == "Plan." and content == "12"
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_tool_choice_none_expires_after_stream(batch):
+    tokenizer, _ = tokenizer_for(CALLS, False)
+    parser = parser_for(tokenizer, {"thinking": False})
+    req = _test_request(tools=DUMMY_TOOLS)
+    disabled = req.model_copy(update={"tool_choice": "none"})
+    parser.parse_delta("OK", [], disabled, [55, 51], finished=True)
+    if batch:
+        _, _, calls = parser.parse(CALLS, req, enable_auto_tools=True)
+        assert [call.name for call in calls] == ["get_weather", "add"]
+    else:
+        delta = parser.parse_delta(CALLS, [], req, [55, 51], finished=True)
+        assert [call.function.name for call in delta.tool_calls] == [
+            "get_weather",
+            "add",
+        ]

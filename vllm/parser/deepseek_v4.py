@@ -175,6 +175,10 @@ def _dsml_arg_converter(
     # JSON, fall back to the literal text.
     for m in dialect.param_re.finditer(raw_args):
         name, is_str, value = m.group(1), m.group(2), m.group(3)
+        last_end = m.end()
+        # Earlier values may already have reached the stream.
+        if name in params:
+            continue
         if is_str == "true":
             params[name] = value
         else:
@@ -182,11 +186,10 @@ def _dsml_arg_converter(
                 params[name] = json.loads(value)
             except (json.JSONDecodeError, ValueError):
                 params[name] = value
-        last_end = m.end()
 
     if partial:
         open_param = _match_open_param(raw_args, last_end, dialect)
-        if open_param is not None:
+        if open_param is not None and open_param.name not in params:
             if open_param.is_str == "true":
                 params[open_param.name] = open_param.value
             else:
@@ -256,6 +259,8 @@ def _unwrap_wrapper_args(
     args_json: str,
     tools: list[Tool] | None,
     func_name: str | None,
+    *,
+    partial: bool = False,
 ) -> str:
     if not tools or not func_name:
         return args_json
@@ -272,6 +277,10 @@ def _unwrap_wrapper_args(
     for wrapper in ("arguments", "input"):
         if set(args.keys()) != {wrapper} or wrapper in allowed:
             continue
+        # A lone wrapper can still become a JSON object or acquire a
+        # sibling parameter. Neither representation is safe to emit yet.
+        if partial:
+            return ""
         inner = args[wrapper]
         if isinstance(inner, str):
             try:
@@ -409,7 +418,19 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
     )
 
 
-class DeepSeekV4Parser(ParserEngine):
+class _DsmlParser(ParserEngine):
+    def _fix_arg_types(
+        self, args_json: str, func_name: str, *, partial: bool = False
+    ) -> str:
+        # Use the slot's function name even when parallel calls have identical
+        # arguments and their schemas disagree about wrapper keys.
+        unwrapped = _unwrap_wrapper_args(
+            args_json, self._tools, func_name, partial=partial
+        )
+        return super()._fix_arg_types(unwrapped, func_name) if unwrapped else ""
+
+
+class DeepSeekV4Parser(_DsmlParser):
     parser_config = staticmethod(deepseek_v4_config)
 
     def __init__(
@@ -440,13 +461,3 @@ class DeepSeekV4Parser(ParserEngine):
             parser_engine_config=self.parser_config(thinking=thinking),
             **kwargs,
         )
-        self._arg_converter = self._convert_args
-
-    def _convert_args(self, raw_args: str, partial: bool) -> str:
-        converter = self.parser_engine_config.arg_converter
-        assert converter is not None
-        result = converter(raw_args, partial)
-        if not self._tools:
-            return result
-        func_name = next((s.name for s in self._tool_slots if s.args == raw_args), None)
-        return _unwrap_wrapper_args(result, self._tools, func_name)

@@ -343,3 +343,13 @@ def test_reasoning_end_matches_reference_over_marker_dense_sequences(seed):
             assert parser.is_reasoning_end_streaming(
                 full, delta
             ) == _reference_is_reasoning_end(full), (head, delta)
+
+
+def test_reused_delegating_parser_strips_each_response_independently():
+    parser = ReasoningOnlyParser(
+        DummyTokenizer(), chat_template_kwargs={"thinking": False}
+    )
+    request = ChatCompletionRequest(model="test-model", messages=[])
+    for answer in ("first", "second"):
+        delta = parser.parse_delta(answer, [10], request, [1], finished=True)
+        assert delta.content == answer

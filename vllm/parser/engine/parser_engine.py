@@ -253,6 +253,8 @@ class ParserEngine(Parser):
     ) -> None:
         if not self._streaming_initialized:
             self._streaming_initialized = True
+            self._suppress_tool_calls = False
+            self._engine.suppress_tool_calls = False
             self._reset(initial_state=initial_state)
 
     def set_prompt_token_ids(self, prompt_token_ids: Sequence[int] | None) -> None:
@@ -464,7 +466,9 @@ class ParserEngine(Parser):
                 streamable.add(key)
         return streamable
 
-    def _fix_arg_types(self, args_json: str, func_name: str) -> str:
+    def _fix_arg_types(
+        self, args_json: str, func_name: str, *, partial: bool = False
+    ) -> str:
         """Correct parameter types using the tool schema.
 
         String values are coerced via :func:`coerce_to_schema_type`.
@@ -522,10 +526,11 @@ class ParserEngine(Parser):
             # that declares no tools would inherit the names of the
             # previous one and could recover a tool it never asked for.
             self._engine.allowed_tool_names = None
-        if not self.skip_tool_parsing and not self._suppress_tool_calls:
-            tool_choice = getattr(request, "tool_choice", None)
-            if tool_choice == "none" and tools:
-                self._suppress_tool_calls = True
+        self._suppress_tool_calls = (
+            not self.skip_tool_parsing
+            and getattr(request, "tool_choice", None) == "none"
+            and bool(tools)
+        )
         # The engine needs the suppression state too: recovery
         # transitions must not consume text that will never be allowed
         # to become a tool call.
@@ -1146,7 +1151,7 @@ class ParserEngine(Parser):
             return None
 
         if slot.name:
-            current_json = self._fix_arg_types(current_json, slot.name)
+            current_json = self._fix_arg_types(current_json, slot.name, partial=True)
 
         prev = slot.streamed_json
         safe_json, value_streams = self._safe_arg_prefix(current_json, slot.string_keys)

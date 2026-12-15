@@ -157,6 +157,7 @@ class RequiredToolCallScanner:
     escaped: bool = False
     unicode_remaining: int = 0
     done: bool = False
+    array_end: int | None = None
 
     def _finish_parameters(self, end: int) -> None:
         if len(self.stack) == 2 and self.key == "parameters":
@@ -249,6 +250,7 @@ class RequiredToolCallScanner:
         ):
             self.stack.pop()
             if depth == 1:
+                self.array_end = pos + 1
                 self.done = True
             elif depth == 3:
                 self._finish_parameters(pos + 1)
