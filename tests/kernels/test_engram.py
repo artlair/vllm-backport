@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import bisect
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -647,9 +648,59 @@ def test_engram_head_shards_reconstruct_checkpoint(
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_engram_lookup_reuses_jit_across_token_shapes(monkeypatch):
+    """Runtime token counts and launch grids share one JIT variant per tile
+    size, on either side of the 128-row tile threshold on any SM count."""
+    layer = _make_embedding(cpu_offload=False)
+    kernel = engram_ops._engram_lookup_kernel
+    kernel_cache = kernel.device_caches[torch.accelerator.current_device_index()][0]
+    kernel_cache.clear()
+    launch = Mock(wraps=kernel.run)
+    monkeypatch.setattr(kernel, "run", launch)
+
+    num_heads = layer.part_n_hash_cols
+    cache_sizes = []
+    for background in (False, True):
+        grid = max(1, layer._num_sms // 2) if background else layer._num_sms
+        # The fewest tokens whose rows fill the grid with 128-row tiles.
+        large = -(-128 * grid // num_heads)
+        for num_tokens in (1, 7, large - 1, large, 2 * large):
+            stride = 2 if background else 1
+            ids = torch.randint(
+                layer.part_num_embeddings,
+                (num_tokens, num_heads * stride),
+                dtype=torch.int32,
+                device="cuda",
+            )[:, ::stride]
+            out = torch.empty(
+                num_tokens,
+                num_heads,
+                layer.dim,
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+            layer.lookup(ids, out, background=background)
+            reference = _reference_lookup(
+                layer.weight,
+                layer.weight_scale_inv,
+                ids,
+                layer.vocab_start_idx,
+                layer.vocab_end_idx,
+            )
+            assert torch.equal(out, reference)
+            launch_kwargs = launch.call_args.kwargs
+            expected = (128, 8) if num_tokens >= large else (16, 4)
+            assert (launch_kwargs["BLOCK_R"], launch_kwargs["num_warps"]) == expected
+            cache_sizes.append(len(kernel_cache))
+
+    # 16-row tiles, then 128-row tiles; the background grid adds neither.
+    assert cache_sizes == [1, 1, 1, 2, 2] + [2] * 5
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
 @pytest.mark.parametrize("cpu_offload", [False, True])
 @pytest.mark.parametrize("background", [False, True])
-@pytest.mark.parametrize("num_tokens", [1, 7, 256])
+@pytest.mark.parametrize("num_tokens", [1, 7, 256, 1024])
 def test_engram_lookup_matches_torch(cpu_offload, background, num_tokens):
     """The fused gather must be bit-exact with the torch dequant path it
     replaces, from HBM and from pinned host memory alike, and must contribute

@@ -198,6 +198,7 @@ def _make_handler(rank: int, pp_utils, pp_size: int):
     import torch.distributed as dist
 
     pp_group = SimpleNamespace(
+        rank_in_group=rank,
         is_last_rank=rank == pp_size - 1,
         last_rank=pp_size - 1,
         world_size=pp_size,

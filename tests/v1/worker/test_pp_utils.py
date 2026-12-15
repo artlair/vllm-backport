@@ -5,15 +5,18 @@ sampled-token / draft-token relay under spec decode."""
 
 from collections import deque
 from contextlib import nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
 
 from vllm.distributed.parallel_state import GroupCoordinator, _split_tensor_dict
 from vllm.sequence import IntermediateTensors
+from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker import gpu_model_runner, gpu_worker
 from vllm.v1.worker.gpu import model_runner, pp_utils
 from vllm.v1.worker.gpu.pp_utils import PPHandler
@@ -326,9 +329,11 @@ def make_handler(
     is_last_rank: bool,
     num_speculative_steps: int,
     world_size: int = 2,
+    rank: int = 0,
 ) -> PPHandler:
     """Build a real PPHandler with the PP group stubbed out."""
     pp_group = SimpleNamespace(
+        rank_in_group=world_size - 1 if is_last_rank else rank,
         is_last_rank=is_last_rank,
         last_rank=world_size - 1,
         world_size=world_size,
@@ -1082,3 +1087,279 @@ def test_pp_adaptive_flag_broadcast_uses_the_last_local_rank(monkeypatch):
     assert model_runner.broadcast_pp_adaptive_verification_flag(True) is False
     assert pp_group.src_global_rank == 22
     assert model_runner.broadcast_pp_adaptive_verification_flag(False) is False
+
+
+@requires_cuda
+@pytest.mark.parametrize("depth", [2, 6])
+def test_defer_sampled_receive_until_before_consume(monkeypatch, depth):
+    handler = make_handler(
+        monkeypatch, is_last_rank=False, num_speculative_steps=4, world_size=depth
+    )
+    calls = record_broadcasts(monkeypatch, fill_value=7)
+    handler.get_prev_sampled_outputs()
+    handler.receive(make_input_batch(2))
+    assert len(calls) == 3  # communicator startup
+
+    handler.get_prev_sampled_outputs()
+    handler.receive(make_input_batch(3))
+    assert isinstance(handler.queue[-1], pp_utils.DeferredRecv)
+    for _ in range(depth - 1):
+        assert len(calls) == 3
+        handler.get_prev_sampled_outputs()
+        handler.receive(make_input_batch(needs_sample=False))
+    assert [tuple(tensor.shape) for tensor in calls[3:]] == [(3, 5), (2, 4), (3, 4)]
+    outputs = handler.get_prev_sampled_outputs()
+    assert outputs is not None
+    assert (outputs["broadcast_drafts"] == 7).all()
+
+
+@requires_cuda
+def test_deferred_receive_matches_broadcast_after_free(monkeypatch):
+    handler = make_handler(monkeypatch, is_last_rank=False, num_speculative_steps=4)
+    calls = record_broadcasts(monkeypatch)
+    handler.get_prev_sampled_outputs()
+    handler.receive(make_input_batch(2))
+    assert len(calls) == 3  # communicator startup
+
+    handler.get_prev_sampled_outputs()
+    handler.receive(make_input_batch(2))
+    assert len(calls) == 3  # deferred
+    handler.on_req_idx_freed(0)
+    handler.on_req_idx_freed(1)
+
+    handler.get_prev_sampled_outputs()
+    handler.flush_receives()
+    assert len(calls) == 6
+    assert handler.get_prev_sampled_outputs() is None
+
+
+@requires_cuda
+def test_adaptive_confidences_posts_immediately_without_deferring(monkeypatch):
+    handler = make_adaptive_handler(
+        monkeypatch, is_last_rank=False, num_speculative_steps=4, world_size=4
+    )
+    calls = record_broadcasts(monkeypatch)
+    for step in range(2):
+        handler.get_prev_sampled_outputs()
+        handler.receive(make_input_batch(2))
+        assert len(calls) == 4 * (step + 1)
+        assert isinstance(handler.queue[-1], pp_utils.PendingRecv)
+
+
+@requires_cuda
+@pytest.mark.parametrize("depth,rank", [(2, 0), *((6, rank) for rank in range(5))])
+@pytest.mark.parametrize("pause", [False, True])
+def test_pp_flush_before_idle_and_resume(monkeypatch, depth, rank, pause):
+    handler = make_handler(
+        monkeypatch,
+        is_last_rank=False,
+        num_speculative_steps=4,
+        world_size=depth,
+        rank=rank,
+    )
+    calls = record_broadcasts(monkeypatch, fill_value=7)
+    batches = [1, 3, 5, 2, 6, 4, 7, 2, 1, 5, 4, 2, 6, 3]
+    for step, size in enumerate(batches):
+        prev = handler.get_prev_sampled_outputs()
+        if step >= depth:
+            assert prev["sampled_tokens"].shape == (batches[step - depth], 5)
+        handler.receive(make_input_batch(size))
+        # The first receive initializes the communicator immediately.
+        assert len(calls) == 3 * max(1, step + 1 - (depth - 1 - rank))
+
+    if pause:
+        worker = object.__new__(gpu_worker.Worker)
+        worker.model_runner = SimpleNamespace(pp_handler=handler)
+        worker.synchronize_device()
+    else:
+        runner = Mock(pp_handler=handler)
+        runner._no_forward = model_runner.GPUModelRunner._no_forward.__get__(runner)
+        runner.kv_connector.no_forward.return_value = None
+        runner.ec_connector.no_forward.return_value.ec_connector_output = None
+        runner.req_states.draft_tokens = None
+        runner.update_pp_decode_requests = (
+            model_runner.GPUModelRunner.update_pp_decode_requests.__get__(runner)
+        )
+        model_runner.GPUModelRunner.execute_model(
+            runner, SimpleNamespace(total_num_scheduled_tokens=0)
+        )
+    assert len(calls) == 3 * len(batches)
+    for batch_idx, size in enumerate(batches):
+        tokens, counts, drafts = calls[3 * batch_idx : 3 * batch_idx + 3]
+        assert tokens.shape == (size, 5) and tokens.dtype == torch.int64
+        assert counts.shape == (2, (size + 3) // 4 * 4) and counts.dtype == torch.int32
+        assert drafts.shape == (size, 4) and drafts.dtype == torch.int64
+    # A pause consumes no slot. A zero-token scheduler step consumes one.
+    remaining = depth if pause else depth - 1
+    resumed = list(range(1, depth + 1))
+    for step, size in enumerate(resumed):
+        prev = handler.get_prev_sampled_outputs()
+        if step < remaining:
+            assert prev["sampled_tokens"].shape == (batches[step - remaining], 5)
+        else:
+            assert prev is None
+        handler.receive(make_input_batch(size))
+        due = max(0, step + 1 - (depth - 1 - rank))
+        assert len(calls) == 3 * (len(batches) + due)
+    handler.flush_receives()
+    assert len(calls) == 3 * (len(batches) + depth)
+    for size in resumed:
+        assert handler.get_prev_sampled_outputs()["sampled_tokens"].shape == (size, 5)
+
+
+def _nccl_relay_rank(rank: int, depth: int, port: int):
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=depth,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            handler = make_handler(
+                patch,
+                is_last_rank=rank == depth - 1,
+                num_speculative_steps=4,
+                world_size=depth,
+                rank=rank,
+            )
+            handler.broadcast_group = dist.group.WORLD
+            counts = torch.ones(3, device="cuda", dtype=torch.int32)
+            batch = make_input_batch(3)
+            received = []
+            for step in range(3 * depth):
+                prev = handler.get_prev_sampled_outputs()
+                if handler.is_last_rank:
+                    tokens = torch.full((3, 5), step, device="cuda", dtype=torch.int64)
+                    handler.broadcast(tokens, counts, counts, batch)
+                    handler.broadcast_drafts(tokens[:, :4], batch)
+                else:
+                    if step >= depth:
+                        received.append(prev)
+                    handler.receive(batch)
+
+            # No further forward pass can be relied on to unblock the root.
+            handler.flush_receives()
+            torch.cuda.synchronize()
+            dist.barrier()
+            if not handler.is_last_rank:
+                for _ in range(depth):
+                    received.append(handler.get_prev_sampled_outputs())
+                for step, output in enumerate(received):
+                    assert (output["sampled_tokens"] == step).all()
+                    assert (output["broadcast_drafts"] == step).all()
+                    assert (output["num_sampled"][:3] == 1).all()
+    finally:
+        dist.destroy_process_group()
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "depth",
+    [
+        pytest.param(depth, marks=pytest.mark.distributed(num_gpus=depth))
+        for depth in (2, 4, 6)
+    ],
+)
+def test_deferred_receive_drains_before_nccl_idle(depth):
+    """Wrap the PP queue, go idle and verify the last in-flight drafts."""
+    if torch.cuda.device_count() < depth:
+        pytest.skip(f"Requires {depth} GPUs")
+    torch.multiprocessing.spawn(
+        _nccl_relay_rank, args=(depth, get_open_port()), nprocs=depth
+    )
+
+
+def _call_names(events: Mock) -> list[str]:
+    return [call[0] for call in events.mock_calls]
+
+
+def test_worker_flushes_before_profiler_and_checkpoint(monkeypatch):
+    worker = object.__new__(gpu_worker.Worker)
+    events = Mock()
+    worker.model_runner = SimpleNamespace(pp_handler=events.handler)
+    worker.profiler_config = SimpleNamespace(profiler="torch")
+    worker.profiler = events.profiler
+    worker.profiler.is_active = True
+    worker.profiler.is_running = False
+    monkeypatch.setattr(
+        gpu_worker, "checkpoint_prepare_distributed_state", events.prepare
+    )
+    worker.rank = 0
+    monkeypatch.setattr(
+        "vllm.distributed.utils.get_worker_rank_suffix", lambda **kwargs: "0"
+    )
+    worker.profile(is_start=True)
+    worker.annotate_profile(None)
+    worker.profile(is_start=False)
+    worker.checkpoint_prepare()
+    assert _call_names(events) == [
+        "handler.flush_receives",
+        "profiler.start",
+        "handler.flush_receives",
+        "profiler.step",
+        "handler.flush_receives",
+        "profiler.stop",
+        "handler.flush_receives",
+        "prepare",
+    ]
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_pp_profile_transition_before_activation_receive(pp_worker, active):
+    worker, group = pp_worker
+    # Restore Worker.annotate_profile shadowed by the pp_worker fixture.
+    del worker.annotate_profile
+    worker.use_v2_model_runner = True
+    worker.vllm_config.parallel_config.pipeline_parallel_size = 6
+    group.is_last_rank = False
+    events = Mock()
+    worker.model_runner.pp_handler = events.handler
+    worker.profiler = events.profiler
+    worker.profiler.is_active = active
+    worker.profiler.is_running = False
+    group.irecv_tensor_dict = events.receive
+    events.receive.return_value = ({"__pp_step_id__": 1}, [], [])
+    worker.execute_model(SimpleNamespace(total_num_scheduled_tokens=4))
+    expected = ["handler.flush_receives"] if active else []
+    assert _call_names(events) == expected + [
+        "profiler.step",
+        "receive",
+    ]
+
+
+def test_pp_flush_before_sleep_wake_and_shutdown(monkeypatch):
+    worker = object.__new__(gpu_worker.Worker)
+    events = Mock()
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "synchronize", events.sync)
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda: (0, 0))
+    worker.synchronize_device()  # No runner yet.
+    worker.model_runner = SimpleNamespace(pp_handler=events.handler)
+    worker._sleep_mode_backend = events.backend
+    worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_nccl_comm_suspend=False)
+    )
+    worker._sleep_saved_buffers = {}
+    worker._sleep_saved_draft_buffers = {}
+    worker.sleep()
+    worker.wake_up()
+    assert _call_names(events) == [
+        "sync",
+        "handler.flush_receives",
+        "sync",
+        "backend.suspend",
+        "sync",
+        "backend.resume",
+        "handler.flush_receives",
+        "sync",
+    ]
+    events.reset_mock()
+    monkeypatch.setattr(
+        gpu_worker.gc, "unfreeze", Mock(side_effect=RuntimeError("stop here"))
+    )
+    with pytest.raises(RuntimeError, match="stop here"):
+        worker.shutdown()
+    events.handler.flush_receives.assert_called_once_with()

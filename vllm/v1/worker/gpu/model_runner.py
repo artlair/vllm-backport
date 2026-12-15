@@ -1793,12 +1793,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
         )
 
-    def _merge_ec_connector_no_forward(
-        self, scheduler_output: SchedulerOutput, output: ModelRunnerOutput
-    ) -> ModelRunnerOutput:
-        """Let the EC connector send/recv on a step with no work to run."""
+    def _no_forward(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput:
+        # This may be the last scheduler step before idle.
+        if self.pp_handler is not None:
+            self.pp_handler.flush_receives()
         return ModelRunnerOutput.with_ec_conn_output(
-            output,
+            self.kv_connector.no_forward(scheduler_output),
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
         )
 
@@ -1826,11 +1826,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.update_requests(scheduler_output)
             self.block_tables.apply_staged_writes()
             if scheduler_output.total_num_scheduled_tokens == 0:
-                # No need to run the model.
-                empty_output = self.kv_connector.no_forward(scheduler_output)
-                return self._merge_ec_connector_no_forward(
-                    scheduler_output, empty_output
-                )
+                return self._no_forward(scheduler_output)
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
@@ -1884,8 +1880,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
-            empty_output = self.kv_connector.no_forward(scheduler_output)
-            return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
+            return self._no_forward(scheduler_output)
 
         cudagraph_stats = None
         if not dummy_run:
@@ -2435,6 +2430,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def shutdown(self) -> None:
         """Release GPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
+        if self.pp_handler is not None:
+            self.pp_handler.flush_receives()
         torch.accelerator.synchronize()
         self.cudagraph_manager = None
         if hasattr(self, "kv_caches"):

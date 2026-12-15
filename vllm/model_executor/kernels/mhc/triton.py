@@ -342,3 +342,48 @@ direct_register_custom_op(
     mutates_args=[],
     fake_impl=_hc_collapse_triton_fake,
 )
+
+
+@triton.jit(do_not_specialize=["numel"])
+def _hc_expand_kernel(
+    x_ptr,
+    out_ptr,
+    numel,
+    hidden_size: tl.constexpr,
+    hc_mult: tl.constexpr,
+    x_stride_t: tl.constexpr,
+    x_stride_h: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = index < numel
+    row = index // hidden_size
+    col = index % hidden_size
+    value = tl.load(x_ptr + row * x_stride_t + col * x_stride_h, mask=mask, other=0)
+    for stream in tl.static_range(hc_mult):
+        tl.store(
+            out_ptr + (row * hc_mult + stream) * hidden_size + col,
+            value,
+            mask=mask,
+        )
+
+
+def hc_expand(x: torch.Tensor, hc_mult: int) -> torch.Tensor:
+    """``x.unsqueeze(1).expand(-1, hc_mult, -1).contiguous()``, reading
+    ``x`` once instead of once per copy."""
+    num_tokens, hidden_size = x.shape
+    out = x.new_empty(num_tokens, hc_mult, hidden_size)
+    if out.numel():
+        numel = num_tokens * hidden_size
+        block_size = 1024
+        _hc_expand_kernel[(triton.cdiv(numel, block_size),)](
+            x,
+            out,
+            numel,
+            hidden_size,
+            hc_mult,
+            *x.stride(),
+            BLOCK=block_size,
+            num_warps=4,
+        )
+    return out
