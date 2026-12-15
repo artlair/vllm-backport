@@ -817,7 +817,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             # Map from tool call index to tool_use_id
             tool_index_to_id: dict[int, str] = {}
 
-            def stop_active_block():
+            def stop_active_block(*, truncated: bool = False):
                 events: list[str] = []
                 if state.block_type is None:
                     return events
@@ -837,7 +837,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                     data = chunk.model_dump_json(exclude_unset=True)
                     events.append(wrap_data_with_event(data, "content_block_delta"))
                     state.signature_emitted = True
-                if state.tool_arguments and finish_reason != "length":
+                if state.tool_arguments and not truncated:
                     # Only complete inputs are materialized. Truncated
                     # fragments remain partial JSON and end with max_tokens.
                     _decode_tool_input("".join(state.tool_arguments))
@@ -862,10 +862,14 @@ class AnthropicServingMessages(OpenAIServingChat):
                 state.start(block)
                 return event
 
-            def stop_and_flush() -> list[str]:
+            def stop_and_flush(*, final: bool = False) -> list[str]:
                 buffered = list(state.pending_content)
                 state.pending_content.clear()
-                events = stop_active_block()
+                # A new block or trailing text completes the preceding call,
+                # even if both arrive in the last length-limited chunk.
+                events = stop_active_block(
+                    truncated=final and finish_reason == "length" and not buffered
+                )
                 if not buffered:
                     return events
                 text = "".join(buffered)
@@ -884,7 +888,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                 if item.startswith("data:"):
                     data_str = item[5:].strip().rstrip("\n")
                     if data_str == "[DONE]":
-                        for event in stop_and_flush():
+                        for event in stop_and_flush(final=True):
                             yield event
                         stop_message = AnthropicStreamEvent(
                             type="message_stop",
@@ -950,7 +954,7 @@ class AnthropicServingMessages(OpenAIServingChat):
 
                         # last chunk including usage info
                         if len(origin_chunk.choices) == 0:
-                            for event in stop_and_flush():
+                            for event in stop_and_flush(final=True):
                                 yield event
                             if isinstance(stop_sequence, str):
                                 stop_delta = AnthropicDelta(

@@ -1968,3 +1968,34 @@ async def test_truncated_chat_tool_call_reports_max_tokens(chunk_size):
     result = serving.messages_full_converter(full)
     assert result.stop_reason == "max_tokens"
     assert result.content[0].type == "tool_use"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_chunk", [True, False])
+@pytest.mark.parametrize("trailing_text", [True, False])
+async def test_length_only_exempts_the_last_tool_block(same_chunk, trailing_text):
+    async def sse_input():
+        yield _make_stream_chunk(delta=DeltaMessage(role="assistant"))
+        yield _make_stream_chunk(
+            delta=DeltaMessage(
+                tool_calls=[_tc(id="first", name="stub", args='{"x":1e400}')]
+            )
+        )
+        if trailing_text:
+            delta = DeltaMessage(content="done")
+        else:
+            second = _tc(id="second", name="stub", args='{"x":')
+            second.index = 1
+            delta = DeltaMessage(tool_calls=[second])
+        yield _make_stream_chunk(
+            delta=delta, finish_reason="length" if same_chunk else None
+        )
+        if not same_chunk:
+            yield _make_stream_chunk(finish_reason="length")
+        yield "data: [DONE]"
+
+    stream = _make_stream_converter().message_stream_converter(sse_input())
+    events = _parse_sse_events([event async for event in stream])
+    assert events[-1][0] == "error"
+    assert "finite numbers" in events[-1][1]["error"]["message"]
+    assert not any(event == "content_block_stop" for event, _ in events)
