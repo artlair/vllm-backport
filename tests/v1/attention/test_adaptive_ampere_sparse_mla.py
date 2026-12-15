@@ -186,8 +186,12 @@ def _common_metadata(
     query_start_loc[1:] = torch.tensor(
         query_lens, dtype=torch.int32, device=device
     ).cumsum(0)
-    cpu_query_start_loc = torch.zeros(len(cpu_query_lens) + 1, dtype=torch.int32)
-    cpu_query_start_loc[1:] = torch.tensor(cpu_query_lens, dtype=torch.int32).cumsum(0)
+    cpu_query_start_loc = torch.zeros(
+        len(cpu_query_lens) + 1, dtype=torch.int32, device="cpu"
+    )
+    cpu_query_start_loc[1:] = torch.tensor(
+        cpu_query_lens, dtype=torch.int32, device="cpu"
+    ).cumsum(0)
     seq_lens_t = torch.tensor(seq_lens, dtype=torch.int32, device=device)
     return CommonAttentionMetadata(
         query_start_loc=query_start_loc,
