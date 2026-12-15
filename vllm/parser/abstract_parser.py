@@ -24,6 +24,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.logger import init_logger
+from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
 from vllm.parser.metrics import record_tool_parser_invocation
 from vllm.parser.utils import count_history_tool_calls
 from vllm.reasoning.abs_reasoning_parsers import ReasoningParser
@@ -71,6 +72,7 @@ class StreamState:
 
     reasoning_ended: bool = False
     tool_call_text_started: bool = False
+    json_tool_choice: bool = False
     prompt_reasoning_checked: bool = False
     prompt_token_ids: Sequence[int] | None = None
     finished: bool = False
@@ -156,6 +158,11 @@ class Parser:
         if self.__class__.tool_parser_cls is not None:
             self._tool_parser = self.__class__.tool_parser_cls(tokenizer, tools)
 
+        self._mixed_tool_grammar = (
+            isinstance(self._reasoning_parser, ParserEngineReasoningAdapter)
+            and self._tool_parser is not None
+            and self._reasoning_parser.pair_with_tools(self._tool_parser)
+        )
         self._engine_based = (
             self._reasoning_parser is None
             or self._reasoning_parser.engine_based_streaming
@@ -900,10 +907,29 @@ class DelegatingParser(Parser):
             prompt = state.prompt_token_ids
             # With no prompt, the engine can still recognize an explicit
             # reasoning opener even when its initial state is CONTENT.
-            if self._reasoning_parser is None or (
-                prompt is not None and self.is_reasoning_end(prompt)
-            ):
+            if self._reasoning_parser is None:
                 state.reasoning_ended = True
+            elif prompt is not None and self.is_reasoning_end(prompt):
+                if self._tool_parser is None and isinstance(
+                    self._reasoning_parser, ParserEngineReasoningAdapter
+                ):
+                    self._reasoning_parser.start_in_content()
+                else:
+                    state.reasoning_ended = True
+            elif prompt is None and self._tool_parser is not None:
+                # A mixed tool grammar or standard JSON choice can start
+                # without any terminal known to the reasoning engine.
+                choice = request.tool_choice
+                state.json_tool_choice = (
+                    self._tool_parser.supports_required_and_named
+                    and (
+                        choice == "required"
+                        or isinstance(
+                            choice,
+                            (ToolChoiceFunction, ChatCompletionNamedToolChoiceParam),
+                        )
+                    )
+                )
             elif prompt is not None:
                 # Reasoning is still open at the end of the prompt; let the
                 # reasoning parser adjust its initial parsing state so the
@@ -914,6 +940,7 @@ class DelegatingParser(Parser):
         current_text, current_token_ids = state.advance(delta_text, delta_token_ids)
         delta_message: DeltaMessage | None = None
         reasoning_transitioned = False
+        route_content = False
 
         # Reasoning extraction
         if self._in_reasoning_phase(state):
@@ -927,8 +954,18 @@ class DelegatingParser(Parser):
             )
             reasoning_parser = self._reasoning_parser
             if reasoning_parser is not None and reasoning_parser.engine_based_streaming:
-                should_transition = (
+                # A reasoning-only engine owns the whole stream, including
+                # buffered answer text and any later reasoning openers.
+                should_transition = self._tool_parser is not None and (
                     reasoning_parser.has_engine_confirmed_reasoning_end()
+                    # Standard JSON has no opener in the reasoning grammar.
+                    # Flush the lexer as soon as argument text starts so
+                    # pending characters reach the same tool stream.
+                    or bool(
+                        state.json_tool_choice
+                        and delta_message
+                        and delta_message.content
+                    )
                 )
             else:
                 should_transition = self.is_reasoning_end_streaming(
@@ -955,9 +992,25 @@ class DelegatingParser(Parser):
                         delta_message.content = None
                 else:
                     delta_text = current_text
+                    if state.tool_call_text_started:
+                        current_text = state.previous_text + delta_text
+            elif (
+                self._mixed_tool_grammar
+                and state.prompt_token_ids is None
+                and request.tool_choice != "none"
+            ):
+                # Feed only visible content into the tool parser, keeping
+                # explicit reasoning openers active until a call is emitted.
+                delta_text = (delta_message.content if delta_message else None) or ""
+                route_content = bool(delta_text)
+                if not route_content:
+                    delta_token_ids = []
+                current_text, current_token_ids = state.advance(
+                    delta_text, delta_token_ids
+                )
 
         # Tool call extraction
-        if self._in_tool_call_phase(state):
+        if self._in_tool_call_phase(state) or route_content:
             if not state.tool_call_text_started:
                 state.tool_call_text_started = True
                 state.previous_text = ""
@@ -991,6 +1044,8 @@ class DelegatingParser(Parser):
                     delta_message.reasoning = reasoning_from_this_batch
 
             if delta_message and delta_message.tool_calls:
+                if route_content:
+                    state.reasoning_ended = True
                 state.history_tool_call_cnt += sum(
                     call.id is not None for call in delta_message.tool_calls
                 )

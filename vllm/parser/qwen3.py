@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 import json
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import regex as re
@@ -149,7 +150,7 @@ def qwen3_config(
             # Fallback: <function= without a preceding <tool_call>
             (ParserState.CONTENT, "FUNC_PREFIX"): Transition(
                 ParserState.TOOL_NAME,
-                (EventType.TOOL_CALL_START,),
+                (EventType.REASONING_END, EventType.TOOL_CALL_START),
             ),
             (ParserState.TOOL_PREAMBLE, "TOOL_END"): Transition(
                 ParserState.CONTENT,
@@ -258,7 +259,7 @@ class Qwen3Parser(ParserEngine):
             return None, model_output
         return super().extract_reasoning(model_output, request)
 
-    def is_reasoning_end(self, input_ids: list[int]) -> bool:
+    def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         if super().is_reasoning_end(input_ids):
             return True
         tool_call_id = self._tool_call_token_id

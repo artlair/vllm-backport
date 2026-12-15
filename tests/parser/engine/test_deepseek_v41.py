@@ -1008,3 +1008,135 @@ def test_no_prompt_hands_dsml_from_content_to_tools(wrapped):
     )
     assert not output.content.strip()
     assert [call["name"] for call in output.tool_calls] == ["get_weather", "add"]
+
+
+def _unprompted_stream(parser, request, chunks):
+    return collect_output(
+        [
+            parser.parse_delta(
+                chunk, [], request, None, finished=index == len(chunks) - 1
+            )
+            for index, chunk in enumerate(chunks)
+        ]
+    )
+
+
+@pytest.mark.parametrize("choice", ["required", "named"])
+@pytest.mark.parametrize("reasoning", ["", "<think>plan</think>"])
+@pytest.mark.parametrize("size", [1, 2, 7, 1024])
+def test_missing_prompt_json_tool_choice(choice, reasoning, size):
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+
+    named = choice == "named"
+    raw = '{"x":"ok"}'
+    text = reasoning + (raw if named else '[{"name":"stub","parameters":' + raw + "}]")
+    tokenizer, _ = tokenizer_for(text, False)
+    parser = parser_for(tokenizer, {"thinking": False})
+    parser.tool_parser.supports_required_and_named = True
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "Call stub"}],
+        tools=[_string_tool("stub", "x")],
+        tool_choice={"type": "function", "function": {"name": "stub"}}
+        if named
+        else choice,
+    )
+    output = _unprompted_stream(
+        parser, request, [text[i : i + size] for i in range(0, len(text), size)]
+    )
+    assert output.reasoning == ("plan" if reasoning else "")
+    assert not output.content
+    assert [call["name"] for call in output.tool_calls] == ["stub"]
+    assert output.tool_calls[0]["arguments"] == raw
+
+
+@pytest.mark.parametrize("size", [1, 4, 1024])
+@pytest.mark.parametrize("reasoning", ["", "[THINK]plan[/THINK]"])
+def test_missing_prompt_mixed_reasoning_and_tool_grammar(size, reasoning):
+    text = (
+        reasoning + 'Hi <tool_call>{"name":"stub","arguments":{"x":"ok"}}</tool_call>'
+    )
+    tok = MockTokenizer({"[THINK]": 50, "[/THINK]": 51, "[TOOL_CALLS]": 52}, [])
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="hermes",
+        reasoning_parser_name="mistral",
+        enable_auto_tools=True,
+    )
+    parser = parser_cls(tok)
+    output = _unprompted_stream(
+        parser,
+        _test_request(tools=DUMMY_TOOLS),
+        [text[i : i + size] for i in range(0, len(text), size)],
+    )
+    assert output.reasoning == ("plan" if reasoning else "")
+    assert output.content == "Hi "
+    assert [call["name"] for call in output.tool_calls] == ["stub"]
+    assert json.loads(output.tool_calls[0]["arguments"]) == {"x": "ok"}
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+@pytest.mark.parametrize("size", [1, 7, 1024])
+def test_missing_prompt_keeps_literal_dsml_arguments(foreign, size):
+    value = "a<think>hello</think>b"
+    text = ("<｜DSML｜function_calls>foo" if foreign else "") + CALLS.replace(
+        "杭州", value
+    )
+    tokenizer, _ = tokenizer_for(text, False)
+    parser = parser_for(tokenizer, {"thinking": False})
+    request = _test_request(tools=DUMMY_TOOLS)
+    output = _unprompted_stream(
+        parser, request, [text[i : i + size] for i in range(0, len(text), size)]
+    )
+    assert not output.reasoning
+    assert [call["name"] for call in output.tool_calls] == ["get_weather", "add"]
+    assert json.loads(output.tool_calls[0]["arguments"])["city"] == value
+    reasoning, _, calls = parser.parse(text, request, enable_auto_tools=True)
+    assert not reasoning
+    assert json.loads(calls[0].arguments)["city"] == value
+
+
+@pytest.mark.parametrize("prompt", [None, [55, 51]])
+@pytest.mark.parametrize(
+    "chunks,expected",
+    [
+        (["<think>plan", "</think>\n\n", "Hi"], "\n\nHi"),
+        (["<think>plan</think><", "b>hi</b>"], "<b>hi</b>"),
+        (["<think>plan</think>Hi"], "Hi"),
+        (
+            [
+                'Note: <｜DSML｜ invoke name="foo"> is syntax.\n',
+                "<think>secret</think>Answer",
+            ],
+            'Note: <｜DSML｜ invoke name="foo"> is syntax.\nAnswer',
+        ),
+    ],
+)
+def test_reasoning_only_stream_keeps_parsing_through_final_flush(
+    prompt, chunks, expected
+):
+    tok, _ = tokenizer_for("".join(chunks), False)
+    parser_cls = ParserManager.get_parser(reasoning_parser_name="deepseek_v41")
+    parser = parser_cls(tok, chat_template_kwargs={"thinking": prompt is not None})
+    parser.set_prompt_token_ids(prompt)
+    req = _test_request().model_copy(update={"include_reasoning": False})
+    output = _unprompted_stream(parser, req, chunks)
+    assert not output.reasoning
+    assert output.content == expected
+
+
+def test_missing_prompt_qwen_orphan_function():
+    tok, _ = tokenizer_for("Hi", False)
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="qwen3_coder",
+        reasoning_parser_name="qwen3",
+        enable_auto_tools=True,
+    )
+    parser = parser_cls(tok, chat_template_kwargs={"enable_thinking": False})
+    output = _unprompted_stream(
+        parser,
+        _test_request(tools=DUMMY_TOOLS),
+        ["Hi <func", "tion=stub>\n<parameter=x>\n1\n</parameter>\n</function>"],
+    )
+    assert output.content == "Hi "
+    assert [call["name"] for call in output.tool_calls] == ["stub"]
+    assert json.loads(output.tool_calls[0]["arguments"]) == {"x": "1"}

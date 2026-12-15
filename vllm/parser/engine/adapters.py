@@ -62,6 +62,17 @@ class ParserEngineReasoningAdapter(ReasoningParser):
         finally:
             self._parser_engine.skip_tool_parsing = saved
 
+    def start_in_content(self) -> None:
+        """Start a closed prompt in CONTENT while still parsing later markup."""
+        self._parser_engine.initialize_streaming(initial_state=ParserState.CONTENT)
+
+    def pair_with_tools(self, tool_parser: ToolParser) -> bool:
+        """Forward tool payloads and report whether the two grammars differ."""
+        self._parser_engine._engine.forward_tool_payloads = True
+        return self._parser_engine_cls is not getattr(
+            tool_parser, "_parser_engine_cls", None
+        )
+
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         return self._parser_engine.is_reasoning_end(input_ids)
 

@@ -358,7 +358,7 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
             # parsing for the rest of the response.
             (ParserState.FOREIGN_BLOCK, "TOOL_START"): Transition(
                 ParserState.TOOL_PREAMBLE,
-                (),
+                (EventType.REASONING_END,),
             ),
             (ParserState.TOOL_PREAMBLE, "INVOKE_PREFIX"): Transition(
                 ParserState.TOOL_NAME,
