@@ -13,6 +13,8 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.models.deepseek_v4_1.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4_1.common.ops import dequantize_and_gather_k_cache
 from vllm.models.deepseek_v4_1.sparse_mla import (
@@ -129,8 +131,6 @@ def _combine_topk_swa_indices_kernel(
     COMPRESS_RATIO: tl.constexpr,
     WINDOW_SIZE: tl.constexpr,
     SWA_WIDTH: tl.constexpr,
-    PADDED_WINDOW: tl.constexpr,
-    PADDED_TOP_K: tl.constexpr,
 ):
     batch_idx = tl.program_id(0)
     worker_id = tl.program_id(1)
@@ -165,7 +165,8 @@ def _combine_topk_swa_indices_kernel(
 
         if COMPRESS_RATIO > 0 and TOP_K > 0:
             topk_len = tl.minimum(visible // COMPRESS_RATIO, TOP_K)
-            topk_offset = tl.arange(0, PADDED_TOP_K)
+            padded_top_k: tl.constexpr = triton.next_power_of_2(TOP_K)
+            topk_offset = tl.arange(0, padded_top_k)
             topk_mask = topk_offset < topk_len
             topk_indices = tl.load(
                 topk_indices_ptr + token_idx * topk_indices_stride + topk_offset,
@@ -184,17 +185,69 @@ def _combine_topk_swa_indices_kernel(
         else:
             topk_len = 0
 
-        swa_offset = tl.arange(0, PADDED_WINDOW)
-        tl.store(
-            combined_indices_ptr
-            + token_idx * combined_indices_stride
-            + topk_len
-            + swa_offset,
-            M * batch_idx + N + swa_offset + swa_start - gather_start,
-            mask=swa_offset < swa_len,
-        )
+        # The text-only specialization keeps a single 128-column store.
+        for start in range(0, SWA_WIDTH, 128):
+            swa_offset = start + tl.arange(0, 128)
+            tl.store(
+                combined_indices_ptr
+                + token_idx * combined_indices_stride
+                + topk_len
+                + swa_offset,
+                M * batch_idx + N + swa_offset + swa_start - gather_start,
+                mask=swa_offset < swa_len,
+            )
 
         tl.store(combined_lens_ptr + token_idx, topk_len + swa_len)
+
+
+class _CombineTopkSwaWarmup(VllmJitKernel["_CombineTopkSwaWarmup.CompileKey"]):
+    """Compile the local CUDA combiner for both text and image prefills."""
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        topk: int
+        compress_ratio: int
+        window_size: int
+        swa_width: int
+
+    def dispatch(self, **kwargs: int) -> CompileKey:
+        return self.CompileKey(**kwargs)
+
+    def get_warmup_keys(
+        self, *, topk: int, compress_ratio: int, window_size: int, max_image_tokens: int
+    ) -> list[CompileKey]:
+        return self._trace_dispatch(self.dispatch)(
+            topk=topk,
+            compress_ratio=compress_ratio,
+            window_size=window_size,
+            swa_width=[window_size, window_size + max_image_tokens],
+        )
+
+    def compile(self, compile_key: CompileKey) -> None:
+        ptr = TritonWarmupTensor(torch.int32)
+        visibility = ptr if compile_key.swa_width > compile_key.window_size else None
+        _combine_topk_swa_indices_kernel.warmup(
+            combined_indices_ptr=ptr,
+            combined_indices_stride=1,
+            combined_lens_ptr=ptr,
+            topk_indices_ptr=ptr,
+            topk_indices_stride=1,
+            query_start_loc_ptr=ptr,
+            seq_lens_ptr=ptr,
+            gather_lens_ptr=ptr,
+            left_visible_ptr=visibility,
+            right_visible_ptr=visibility,
+            M=1,
+            N=1,
+            TOP_K=compile_key.topk,
+            COMPRESS_RATIO=compile_key.compress_ratio,
+            WINDOW_SIZE=compile_key.window_size,
+            SWA_WIDTH=compile_key.swa_width,
+            grid=(1, 128),
+        )
+
+
+_COMBINE_TOPK_SWA_WARMUP = _CombineTopkSwaWarmup()
 
 
 def _combine_topk_swa_indices_torch(
@@ -335,8 +388,6 @@ def combine_topk_swa_indices(
             COMPRESS_RATIO=compress_ratio,
             WINDOW_SIZE=window_size,
             SWA_WIDTH=swa_width,
-            PADDED_WINDOW=triton.next_power_of_2(swa_width),
-            PADDED_TOP_K=triton.next_power_of_2(max(1, logical_topk_width)),
         )
         return combined_indices, combined_lens
 
@@ -596,6 +647,18 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     def __init__(self, *args, **kwargs):
         vllm_config = args[0] if args else kwargs["vllm_config"]
         super().__init__(*args, **kwargs)
+        if (
+            current_platform.is_cuda()
+            and vllm_config.kernel_config.enable_jit_warmup
+            and not self.relay_shadow
+            and self.topk_indices_buffer is not None
+        ):
+            _COMBINE_TOPK_SWA_WARMUP.register_warmup(
+                topk=self.topk_indices_buffer.shape[-1] if self.compress_ratio else 0,
+                compress_ratio=self.compress_ratio,
+                window_size=self.window_size,
+                max_image_tokens=self.max_image_tokens,
+            )
         # CUDA executes WO_A with a quantized grouped-BMM kernel.  ROCm's
         # correctness path below dequantizes WO_A once and uses torch.einsum,
         # so retain the ordinary MXFP8 linear kernel for post-load processing

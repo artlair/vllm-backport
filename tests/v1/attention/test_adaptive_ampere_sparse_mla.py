@@ -35,6 +35,7 @@ from tests.v1.attention.utils import create_vllm_config
 from vllm.config import set_current_vllm_config
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.layers import sparse_attn_indexer as indexer
+from vllm.models.deepseek_v4_1.amd import rocm
 from vllm.models.deepseek_v4_1.amd.rocm import (
     DeepseekV4ROCMAiterMLASparseBackend,
     DeepseekV4ROCMAiterSparseSWAMetadataBuilder,
@@ -1015,6 +1016,21 @@ def test_captured_decode_replay_matches_per_request_reference(bucket, monkeypatc
 
 
 @GPU
+@pytest.mark.parametrize("max_image_tokens", [0, 1024])
+def test_prefill_warmup_covers_text_and_image_widths(max_image_tokens):
+    warmup = rocm._COMBINE_TOPK_SWA_WARMUP
+    keys = warmup.get_warmup_keys(
+        topk=512,
+        compress_ratio=2,
+        window_size=WINDOW,
+        max_image_tokens=max_image_tokens,
+    )
+    assert {key.swa_width for key in keys} == {WINDOW, WINDOW + max_image_tokens}
+    for key in keys:
+        warmup.compile(key)
+
+
+@GPU
 @pytest.mark.parametrize("ratio", [0, 1, 2])
 @pytest.mark.parametrize("image_gather", [None, 4, 0])
 def test_mixed_prefill_indices_match_cached_window(ratio, image_gather):
@@ -1032,7 +1048,10 @@ def test_mixed_prefill_indices_match_cached_window(ratio, image_gather):
     left = right = None
     if images:
         left = torch.tensor([0, 1, 2, 4, 5], device="cuda", dtype=torch.int32)
-        right = torch.tensor([2, 1, 0, 3, 2], device="cuda", dtype=torch.int32)
+        # With no gathered KV, end the first query before the empty region.
+        right = torch.tensor(
+            [2, 1, 0, 3 if last_gather else 0, 2], device="cuda", dtype=torch.int32
+        )
     indices, lens = combine_topk_swa_indices(
         topk,
         starts[1:],
@@ -1125,7 +1144,8 @@ def _prefill_layer(config, ratio, topk_indices, chunk_size):
 
 @GPU
 @pytest.mark.parametrize("ratio", [0, 1, 2])
-def test_mixed_image_prefill_output_across_chunks(monkeypatch, ratio):
+@pytest.mark.parametrize("use_torch", [False, True])
+def test_mixed_image_prefill_output_across_chunks(monkeypatch, ratio, use_torch):
     """A decode, two ragged prefills, then a 274-token image in another chunk."""
     device = torch.device("cuda")
     config = _lane_config(adaptive=True)
@@ -1150,6 +1170,9 @@ def test_mixed_image_prefill_output_across_chunks(monkeypatch, ratio):
     topk = torch.arange(512, dtype=torch.int32, device=device).repeat(
         sum(query_lens), 1
     )
+    if ratio:
+        # A misplaced decode or chunk offset must change the compressed rows.
+        topk.masked_fill_(topk >= (positions[:, None] + 1) // ratio, -1)
     layer = _prefill_layer(config, ratio, topk, chunk_size=1)
     manager = workspace.WorkspaceManager(device)
     monkeypatch.setattr(workspace, "_manager", manager)
@@ -1181,6 +1204,13 @@ def test_mixed_image_prefill_output_across_chunks(monkeypatch, ratio):
             _compressed_spec(ratio), ["compressed"], config, device
         ).build(0, replace(common, block_table_tensor=blocks))
 
+    if use_torch:
+        # Exercise the fallback without changing the CUDA gather or attention.
+        monkeypatch.setattr(
+            rocm,
+            "current_platform",
+            SimpleNamespace(is_cuda=lambda: False, is_fp8_fnuz=lambda: False),
+        )
     for images in (True, False):
         common.mm_req_doc_ranges = {2: [(169, 175)], 3: [(3, 276)]} if images else None
         swa = builder.build(0, common)
