@@ -10,6 +10,10 @@
       128 or 256 logits (top-p only: 128). At each level a histogram of the maxima
       picks the best bins that hold enough items, at most the tier's: they hold the
       best items of the next level. Only the tier's logits are sorted.
+      For top-p alone, one program per row makes an extra full pass to sum
+      weights in FP64 against the final maximum. A fixed reduction order
+      keeps near-one cuts stable across split counts. This costs latency,
+      especially in small batches. With top-k, only the kept mass is needed.
    b. Only if a row missed its tier (k > 256, a larger nucleus, crowded ties): rounds
       over each row's span of finite logits (at first all of them, below the row max;
       a row with fewer than k keeps them all). All programs histogram the spans
