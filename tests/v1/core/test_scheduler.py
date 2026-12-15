@@ -7440,7 +7440,8 @@ def test_mm_prefill_duplicate_becomes_hit_during_competition(source):
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_mm_prefill_streaming_pin_holder_can_resume(async_scheduling):
+@pytest.mark.parametrize("queued_update", [False, True])
+def test_mm_prefill_streaming_pin_holder_can_resume(async_scheduling, queued_update):
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
         max_num_batched_tokens=600,
@@ -7449,6 +7450,7 @@ def test_mm_prefill_streaming_pin_holder_can_resume(async_scheduling):
         async_scheduling=async_scheduling,
     )
     scheduler.num_prefill_lookahead = 1
+    offset = 25 if queued_update else 100
     stream, blocked = [
         create_requests(
             1,
@@ -7458,35 +7460,155 @@ def test_mm_prefill_streaming_pin_holder_can_resume(async_scheduling):
             mm_hashes_list=[[name]],
             mm_positions=[[PlaceholderRange(offset=offset, length=576)]],
         )[0]
-        for name, length, offset in [("stream", 576, 0), ("blocked", 680, 100)]
+        for name, length, offset in [
+            ("stream", 576, 0),
+            ("blocked", offset + 580, offset),
+        ]
     ]
     stream.resumable = True
     scheduler.add_request(stream)
     scheduler.add_request(blocked)
     first = scheduler.schedule()
     assert first.num_scheduled_tokens == {"stream": 576, "blocked": 24}
-    _model_output(scheduler, first, [[42], []])
-    assert stream.status == RequestStatus.WAITING_FOR_STREAMING_REQ
-    assert scheduler.encoder_cache_manager.get_cached_input_ids(stream) == {0}
-    second = scheduler.schedule()
-    assert second.num_scheduled_tokens == {"blocked": 75}
-    _model_output(scheduler, second, [[]])
-
-    # Only the continuation can release the lookahead pin. Unrelated
-    # admissions must still wait while the running image cannot advance.
-    (text,) = create_requests(1, 8, max_tokens=1, req_ids=["text"])
     (update,) = create_requests(1, 8, max_tokens=1, req_ids=["stream"])
     update.resumable = True
-    scheduler.add_request(text)
+    if not queued_update:
+        _model_output(scheduler, first, [[42], []])
+        assert stream.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        second = scheduler.schedule()
+        assert second.num_scheduled_tokens == {"blocked": 75}
+        _model_output(scheduler, second, [[]])
+
+    # If the continuation arrives in flight, these requests are ahead of
+    # it in the waiting queue. Skip both without changing their order.
+    for text in create_requests(2, 8, max_tokens=1, req_ids=["t1", "t2"]):
+        scheduler.add_request(text)
     scheduler.add_request(update)
+    if queued_update:
+        _model_output(scheduler, first, [[42], []])
+        assert [req.request_id for req in scheduler.waiting] == ["t1", "t2", "stream"]
+    assert scheduler.encoder_cache_manager.get_cached_input_ids(stream) == {0}
     resumed = scheduler.schedule()
     assert resumed.num_scheduled_tokens == {"stream": 8}
     _model_output(scheduler, resumed, [[42]])
     assert not scheduler.encoder_cache_manager.get_cached_input_ids(stream)
     step = scheduler.schedule()
-    assert step.num_scheduled_tokens == {"blocked": 581, "text": 8}
-    _model_output(scheduler, step, [[42], [42]])
-    assert blocked.is_finished() and text.is_finished()
+    assert list(step.num_scheduled_tokens.items()) == [
+        ("blocked", 581),
+        ("t1", 8),
+        ("t2", 8),
+    ]
+    _model_output(scheduler, step, [[42], [42], [42]])
+    assert blocked.is_finished()
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("queued_update", [False, True])
+@pytest.mark.parametrize("spent", [False, True])
+def test_mm_prefill_waiting_head_allows_pin_holder_to_resume(
+    async_scheduling, queued_update, spent
+):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        max_model_len=2048,
+        disable_chunked_mm_input=True,
+        async_scheduling=async_scheduling,
+    )
+    scheduler.num_prefill_lookahead = 1
+    stream, blocked, other = create_requests(
+        3,
+        576,
+        max_tokens=1,
+        mm_positions=[[PlaceholderRange(offset=0, length=576)] for _ in range(3)],
+    )
+    stream.resumable = True
+    scheduler.add_request(stream)
+    scheduler.add_request(blocked)
+    if spent:
+        (text,) = create_requests(1, 8, max_tokens=1, req_ids=["text"])
+        scheduler.add_request(text)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == (
+        {"0": 576, "text": 8} if spent else {"0": 576}
+    )
+    scheduler.add_request(other)
+    (update,) = create_requests(1, 8, max_tokens=1, req_ids=["0"])
+    update.resumable = True
+    if queued_update:
+        scheduler.add_request(update)
+    _model_output(scheduler, first, [[42] for _ in first.num_scheduled_tokens])
+    if not queued_update:
+        scheduler.add_request(update)
+    assert scheduler.encoder_cache_manager.get_cached_input_ids(stream) == {0}
+    resumed = scheduler.schedule()
+    assert resumed.num_scheduled_tokens == {"0": 8}
+    _model_output(scheduler, resumed, [[42]])
+    assert scheduler.schedule().num_scheduled_tokens == {"1": 576}
+
+
+@pytest.mark.parametrize("fail_kv", [False, True])
+def test_mm_prefill_failed_resume_keeps_pins_and_tries_next_holder(
+    monkeypatch, fail_kv
+):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1200,
+        max_model_len=4096,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    cache = EncoderCacheManager(cache_size=1152)
+    scheduler.encoder_cache_manager = cache
+    s1, s2 = create_requests(
+        2,
+        576,
+        max_tokens=1,
+        req_ids=["s1", "s2"],
+        mm_positions=[[PlaceholderRange(offset=0, length=576)] for _ in range(2)],
+    )
+    for stream in (s1, s2):
+        stream.resumable = True
+        scheduler.add_request(stream)
+    (blocked,) = create_requests(
+        1,
+        1201,
+        max_tokens=1,
+        mm_hashes_list=[["b", "c"]],
+        mm_positions=[[PlaceholderRange(offset=o, length=576) for o in (49, 625)]],
+    )
+    scheduler.add_request(blocked)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"s1": 576, "s2": 576, "0": 48}
+    _model_output(scheduler, first, [[42], [42], []])
+    # s1 needs more encoder space or fails KV admission. Neither failure
+    # should drop its first pin or stop s2 from releasing its own.
+    (update,) = create_requests(
+        1,
+        584,
+        max_tokens=1,
+        req_ids=["s1"],
+        mm_hashes_list=[[s2.mm_features[0].identifier if fail_kv else "next"]],
+        mm_positions=[[PlaceholderRange(offset=8, length=576)]],
+    )
+    (text,) = create_requests(1, 8, max_tokens=1, req_ids=["s2"])
+    for req in (update, text):
+        req.resumable = True
+        scheduler.add_request(req)
+    if fail_kv:
+        allocate = scheduler.kv_cache_manager.allocate_slots
+
+        def fail_first(request, *args, **kwargs):
+            if request is s1:
+                return None
+            return allocate(request, *args, **kwargs)
+
+        monkeypatch.setattr(scheduler.kv_cache_manager, "allocate_slots", fail_first)
+    resumed = scheduler.schedule()
+    assert cache.get_cached_input_ids(s1) == {0}
+    assert resumed.num_scheduled_tokens == {"s2": 8}
+    _model_output(scheduler, resumed, [[42]])
+    assert not cache.get_cached_input_ids(s2)
 
 
 def test_mm_prefill_self_warmed_image_needs_no_second_compute():

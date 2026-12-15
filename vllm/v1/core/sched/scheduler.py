@@ -566,6 +566,22 @@ class Scheduler(SchedulerInterface):
         )
         return blocks, num_local, shared_prefix_boundary, False
 
+    def _ready_encoder_pin_holders(self) -> set[str]:
+        # A parked stream can hold the last image through the drafter's
+        # lookahead. Its continuation must run to release that pin.
+        return {
+            rid
+            for rid in self.encoder_cache_manager.request_cached_ids
+            if (session := self.requests.get(rid)) is not None
+            and session.resumable
+            and session.status == RequestStatus.WAITING
+        }
+
+    def _rollback_encoder_pins(self, request: Request, prior: set[int]) -> None:
+        manager = self.encoder_cache_manager
+        for i in manager.get_cached_input_ids(request) - prior:
+            manager.free_encoder_input(request, i)
+
     def _whole_mm_spans(
         self, request: Request, computed: int
     ) -> Iterator[tuple[int, int]]:
@@ -1059,17 +1075,7 @@ class Scheduler(SchedulerInterface):
         if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
             bypassed: Request | None = None
             step_skipped_waiting = create_request_queue(self.policy)
-            resume_ids: set[str] | None = None
-            if hold_admission:
-                # A parked stream can hold the last image through the
-                # drafter's lookahead. Only its continuation can release it.
-                resume_ids = {
-                    rid
-                    for rid in self.encoder_cache_manager.request_cached_ids
-                    if (session := self.requests.get(rid)) is not None
-                    and session.resumable
-                    and session.status == RequestStatus.WAITING
-                }
+            resume_ids = self._ready_encoder_pin_holders() if hold_admission else None
 
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
                 if (
@@ -1259,6 +1265,7 @@ class Scheduler(SchedulerInterface):
                 external_load_encoder_input = []
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
+                prior_encoder_pins = None
 
                 if load_kv_async:
                     if bypassed is not None:
@@ -1374,6 +1381,12 @@ class Scheduler(SchedulerInterface):
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
+                        if not self.is_encoder_decoder:
+                            prior_encoder_pins = (
+                                self.encoder_cache_manager.get_cached_input_ids(
+                                    request
+                                ).copy()
+                            )
                         (
                             encoder_inputs_to_schedule,
                             num_new_tokens,
@@ -1404,8 +1417,20 @@ class Scheduler(SchedulerInterface):
                         # each other's remaining encoder working space.
                         num_new_tokens = 0
                     if num_new_tokens == 0:
-                        if request.has_encoder_inputs and not self.is_encoder_decoder:
-                            self.encoder_cache_manager.free(request)
+                        if prior_encoder_pins is not None:
+                            self._rollback_encoder_pins(request, prior_encoder_pins)
+                        # A waiting head can block on the same pins as a
+                        # running prefill, even after its text bypass was used.
+                        if whole_mm and resume_ids is None:
+                            holders = self._ready_encoder_pin_holders()
+                            holders.discard(request_id)
+                            if holders:
+                                resume_ids = holders
+                        if resume_ids is not None:
+                            step_skipped_waiting.prepend_request(
+                                request_queue.pop_request()
+                            )
+                            continue
                         if whole_mm and request not in self._mm_text_bypass_used:
                             bypassed = request_queue.pop_request()
                             step_skipped_waiting.prepend_request(bypassed)
@@ -1462,8 +1487,13 @@ class Scheduler(SchedulerInterface):
                     # The request cannot be scheduled.
 
                     # Encoder-decoder inputs are allocated only after admission.
-                    if request.has_encoder_inputs and not self.is_encoder_decoder:
-                        self.encoder_cache_manager.free(request)
+                    if prior_encoder_pins is not None:
+                        self._rollback_encoder_pins(request, prior_encoder_pins)
+                    if resume_ids is not None:
+                        step_skipped_waiting.prepend_request(
+                            request_queue.pop_request()
+                        )
+                        continue
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -2147,8 +2177,7 @@ class Scheduler(SchedulerInterface):
                 if spans is not None:
                     # Roll back just this group. Keeping the safe prefix can
                     # advance far enough to release a preceding image pin.
-                    for pinned in manager.get_cached_input_ids(request) - prior_pins:
-                        manager.free_encoder_input(request, pinned)
+                    self._rollback_encoder_pins(request, prior_pins)
                     return (
                         encoder_inputs_to_schedule[:local_count],
                         span_start - num_computed_tokens,
