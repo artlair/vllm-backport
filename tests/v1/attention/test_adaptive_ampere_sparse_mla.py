@@ -19,6 +19,7 @@ These tests pin the two claims the Ampere builders now make:
 
 import math
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1015,7 +1016,8 @@ def test_captured_decode_replay_matches_per_request_reference(bucket, monkeypatc
 
 @GPU
 @pytest.mark.parametrize("ratio", [0, 1, 2])
-def test_mixed_prefill_indices_match_cached_window(ratio):
+@pytest.mark.parametrize("images", [False, True])
+def test_mixed_prefill_indices_match_cached_window(ratio, images):
     # Slice off a decode request, leaving unaligned pointers and a nonzero base.
     starts = torch.tensor([0, 5, 8, 10], device="cuda", dtype=torch.int32)
     seq = torch.tensor([5, 3, 16], device="cuda", dtype=torch.int32)
@@ -1023,9 +1025,33 @@ def test_mixed_prefill_indices_match_cached_window(ratio):
     topk = torch.tensor([[0, -1, 9, 3]] * 5, device="cuda", dtype=torch.int32)
     n = 8 if ratio else 0
     m = n + 4
-    indices, lens = combine_topk_swa_indices(
-        topk, starts[1:], seq[1:], gather[1:], 3, ratio, 4 if ratio else 0, m, n
+    # Both image spans run to the end of their request. The second starts
+    # at the first gathered KV row, two positions before the first query.
+    left = (
+        torch.tensor([0, 1, 2, 2, 3], device="cuda", dtype=torch.int32)
+        if images
+        else None
     )
+    right = (
+        torch.tensor([2, 1, 0, 1, 0], device="cuda", dtype=torch.int32)
+        if images
+        else None
+    )
+    indices, lens = combine_topk_swa_indices(
+        topk,
+        starts[1:],
+        seq[1:],
+        gather[1:],
+        3,
+        ratio,
+        4 if ratio else 0,
+        m,
+        n,
+        left_visible=left,
+        right_visible=right,
+        max_image_tokens=128,
+    )
+    assert indices.shape[1] == (256 if images else 128)
     expected = torch.full_like(indices, -1)
     lengths = []
     for row, pos in enumerate([0, 1, 2, 14, 15]):
@@ -1033,7 +1059,12 @@ def test_mixed_prefill_indices_match_cached_window(ratio):
         prefix = 12 if row >= 3 else 0
         k = min(4, (pos + 1) // ratio) if ratio else 0
         entries = [base, -1, -1, base + 3][:k]
-        entries.extend(base + n + j - prefix for j in range(max(0, pos - 2), pos + 1))
+        if images:
+            entries.extend(base + n + j for j in range(4 if row >= 3 else 3))
+        else:
+            entries.extend(
+                base + n + j - prefix for j in range(max(0, pos - 2), pos + 1)
+            )
         expected[row, : len(entries)] = torch.tensor(entries, device="cuda")
         lengths.append(len(entries))
     assert lens.tolist() == lengths
@@ -1051,6 +1082,9 @@ def test_mixed_prefill_indices_match_cached_window(ratio):
         4 if ratio else 0,
         m,
         n,
+        left_visible=left,
+        right_visible=right,
+        max_image_tokens=128,
     )
     assert torch_lens.tolist() == lengths
     torch.testing.assert_close(torch_indices, expected)
@@ -1072,6 +1106,110 @@ def test_decode_compacts_holes_before_mapping_physical_slots():
     assert indptr.tolist() == [0, 3, 6, 6]
     assert lengths.tolist() == [3, 3, 0]
     assert slots[:6].tolist() == [13, 9, 14, 17, 5, 18]
+
+
+def _prefill_layer(config, ratio, topk_indices, chunk_size):
+    return SimpleNamespace(
+        topk_indices_buffer=topk_indices,
+        compress_ratio=ratio,
+        compressed_cache_prefix="compressed",
+        is_kv_source=False,
+        PREFILL_CHUNK_SIZE=chunk_size,
+        max_model_len=config.model_config.max_model_len,
+        max_num_batched_tokens=config.scheduler_config.max_num_batched_tokens,
+        max_image_tokens=config.model_config.hf_config.vision_max_n_token,
+        window_size=WINDOW,
+        scale=1.0,
+        head_dim=HEAD_SIZE,
+        nope_head_dim=NOPE_HEAD_DIM,
+        rope_head_dim=ROPE_HEAD_DIM,
+        attn_sink=None,
+    )
+
+
+@GPU
+@pytest.mark.parametrize("ratio", [0, 1, 2])
+def test_mixed_image_prefill_output_across_chunks(monkeypatch, ratio):
+    """A decode, two ragged prefills, then a 274-token image in another chunk."""
+    device = torch.device("cuda")
+    config = _lane_config(adaptive=True)
+    config.scheduler_config.max_num_batched_tokens = 320
+    config.model_config.max_model_len = 384
+    query_lens = [5, 11, 13, 277]
+    seq_lens = [5, 11, 180, 277]
+    positions = torch.cat(
+        [torch.arange(s - q, s, device=device) for s, q in zip(seq_lens, query_lens)]
+    )
+    common = _common_metadata(
+        query_lens,
+        seq_lens,
+        query_lens,
+        torch.arange(48, device=device, dtype=torch.int32).view(4, 12),
+        positions,
+        max_query_len=277,
+    )
+    builder = DeepseekV41AmpereSparseSWAMetadataBuilder(
+        _swa_spec(), ["swa"], config, device
+    )
+    topk = torch.arange(512, dtype=torch.int32, device=device).repeat(
+        sum(query_lens), 1
+    )
+    layer = _prefill_layer(config, ratio, topk, chunk_size=1)
+    manager = workspace.WorkspaceManager(device)
+    monkeypatch.setattr(workspace, "_manager", manager)
+    q = torch.zeros(
+        (sum(query_lens[1:]), NUM_HEADS, HEAD_SIZE), dtype=torch.bfloat16, device=device
+    )
+    out = torch.empty_like(q)
+    with override_forward_context(ForwardContext({}, None, {})):
+        DeepseekV41AmpereMLAAttention.forward_mqa(layer, q, q, positions[5:], out)
+    manager.lock()
+
+    # Zero queries give uniform weights. SWA rows after each image start
+    # contain ones, compressed rows contain twos.
+    rows = torch.zeros((4, 384, HEAD_SIZE), dtype=q.dtype, device=device)
+    rows[2, 170:] = 1
+    rows[3, 4:] = 1
+    slots = torch.arange(4 * 384, device=device)
+    swa_cache = torch.empty((48, SWA_BLOCK_SIZE, 584), dtype=torch.uint8, device=device)
+    quantize_and_insert_k_cache(rows.flatten(0, 1), swa_cache, slots, SWA_BLOCK_SIZE)
+    cache = metadata = None
+    if ratio:
+        block_size = COMPRESSED_BLOCK_SIZE // ratio
+        cache = torch.empty((12, block_size, 584), dtype=torch.uint8, device=device)
+        quantize_and_insert_k_cache(
+            rows.flatten(0, 1).fill_(2), cache, slots[: 12 * block_size], block_size
+        )
+        blocks = torch.arange(12, device=device, dtype=torch.int32).view(4, 3)
+        metadata = DeepseekV41AmpereMLASparseMetadataBuilder(
+            _compressed_spec(ratio), ["compressed"], config, device
+        ).build(0, replace(common, block_table_tensor=blocks))
+
+    for images in (True, False):
+        common.mm_req_doc_ranges = {2: [(169, 175)], 3: [(3, 276)]} if images else None
+        swa = builder.build(0, common)
+        assert swa.num_decode_tokens == 5
+        assert len(swa.get_prefill_chunk_plan(ratio, 1, bool(ratio))) == 2
+        DeepseekV41AmpereMLAAttention._forward_prefill(
+            layer, q, positions[5:], cache, swa_cache, out, metadata, swa
+        )
+        # IMAGE_START sees 273/277 on the SWA-only layer. IMAGE_END must
+        # retain the first image row, beyond the ordinary 128-token window.
+        expected = []
+        for req, start in enumerate([None, 169, 3], 1):
+            seq = seq_lens[req]
+            for pos in range(seq - query_lens[req], seq):
+                lo, hi = max(0, pos + 1 - WINDOW), pos + 1
+                for a, b in (common.mm_req_doc_ranges or {}).get(req, []):
+                    if a <= pos <= b:
+                        lo, hi = min(lo, a), b + 1
+                ones = max(0, hi - max(lo, start + 1)) if start is not None else 0
+                k = (pos + 1) // ratio if ratio else 0
+                expected.append((ones + 2 * k) / (hi - lo + k))
+        ref = torch.tensor(expected, device=device, dtype=q.dtype)
+        torch.testing.assert_close(
+            out, ref[:, None, None].expand_as(out), atol=0, rtol=0
+        )
 
 
 @GPU
@@ -1096,19 +1234,7 @@ def test_relay_consumer_refreshes_compressed_prefill_each_step(monkeypatch):
     builder = DeepseekV41AmpereMLASparseMetadataBuilder(
         _compressed_spec(1), ["compressed"], config, device
     )
-    layer = SimpleNamespace(
-        topk_indices_buffer=positions.int().repeat(tokens, 1),
-        compress_ratio=1,
-        compressed_cache_prefix="compressed",
-        is_kv_source=False,
-        PREFILL_CHUNK_SIZE=4,
-        window_size=WINDOW,
-        scale=1.0,
-        head_dim=HEAD_SIZE,
-        nope_head_dim=NOPE_HEAD_DIM,
-        rope_head_dim=ROPE_HEAD_DIM,
-        attn_sink=None,
-    )
+    layer = _prefill_layer(config, 1, positions.int().repeat(tokens, 1), chunk_size=4)
     manager = workspace.WorkspaceManager(device)
     monkeypatch.setattr(workspace, "_manager", manager)
     q = torch.zeros((tokens, NUM_HEADS, HEAD_SIZE), dtype=torch.bfloat16, device=device)

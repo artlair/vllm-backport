@@ -106,6 +106,8 @@ _SPARSE_PREFILL_TOPK_ALIGNMENT = 128
         "query_start_loc_ptr",
         "seq_lens_ptr",
         "gather_lens_ptr",
+        "left_visible_ptr",
+        "right_visible_ptr",
         "M",
         "N",
     ]
@@ -119,11 +121,14 @@ def _combine_topk_swa_indices_kernel(
     query_start_loc_ptr,
     seq_lens_ptr,
     gather_lens_ptr,
+    left_visible_ptr,
+    right_visible_ptr,
     M,
     N,
     TOP_K: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     WINDOW_SIZE: tl.constexpr,
+    SWA_WIDTH: tl.constexpr,
     PADDED_WINDOW: tl.constexpr,
     PADDED_TOP_K: tl.constexpr,
 ):
@@ -144,7 +149,19 @@ def _combine_topk_swa_indices_kernel(
         token_idx_in_query = token_idx - query_start
         pos = start_pos + token_idx_in_query
         visible = tl.maximum(pos + 1, 0)
-        swa_len = tl.minimum(visible, WINDOW_SIZE)
+        if left_visible_ptr is not None:
+            # Only the sliding window expands. Keep both ends within this
+            # request's gathered rows even if a span crosses a step boundary.
+            left = tl.load(left_visible_ptr + token_idx)
+            right = tl.load(right_visible_ptr + token_idx)
+            swa_start = tl.maximum(
+                pos - tl.maximum(WINDOW_SIZE - 1, left), gather_start
+            )
+            swa_end = tl.minimum(visible + right, seq_len)
+            swa_len = tl.minimum(swa_end - swa_start, SWA_WIDTH)
+        else:
+            swa_len = tl.minimum(visible, WINDOW_SIZE)
+            swa_start = visible - swa_len
 
         if COMPRESS_RATIO > 0 and TOP_K > 0:
             topk_len = tl.minimum(visible // COMPRESS_RATIO, TOP_K)
@@ -173,7 +190,7 @@ def _combine_topk_swa_indices_kernel(
             + token_idx * combined_indices_stride
             + topk_len
             + swa_offset,
-            M * batch_idx + N + swa_offset + pos - swa_len + 1 - gather_start,
+            M * batch_idx + N + swa_offset + swa_start - gather_start,
             mask=swa_offset < swa_len,
         )
 
@@ -192,6 +209,9 @@ def _combine_topk_swa_indices_torch(
     logical_topk_width: int,
     M: int,
     N: int,
+    left_visible: torch.Tensor | None = None,
+    right_visible: torch.Tensor | None = None,
+    max_image_tokens: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Torch fallback used on gfx950 where the 2D Triton grid can OOB."""
     num_tokens, combined_topk = combined_indices.shape
@@ -223,21 +243,27 @@ def _combine_topk_swa_indices_torch(
     else:
         topk_lens = torch.zeros_like(positions)
 
-    swa_lens = torch.minimum(
-        positions + 1, torch.full_like(positions, window_size)
-    ).clamp_min(0)
-    swa_offsets = torch.arange(window_size, device=seq_lens.device)
+    gather_starts = (seq_lens - gather_lens)[req_ids]
+    if left_visible is not None:
+        assert right_visible is not None
+        swa_width = window_size + max_image_tokens
+        swa_starts = torch.maximum(
+            positions - left_visible.clamp_min(window_size - 1), gather_starts
+        )
+        swa_ends = torch.minimum(positions + 1 + right_visible, seq_lens[req_ids])
+        swa_lens = (swa_ends - swa_starts).clamp_max(swa_width)
+    else:
+        swa_width = window_size
+        swa_lens = (positions + 1).clamp(0, window_size)
+        swa_starts = positions + 1 - swa_lens
+    swa_offsets = torch.arange(swa_width, device=seq_lens.device)
     swa_mask = swa_offsets[None, :] < swa_lens[:, None]
     swa_columns = topk_lens[:, None] + swa_offsets[None, :]
-    gather_starts = seq_lens - gather_lens
     swa_values = (
         M * req_ids[:, None]
         + N
         + swa_offsets[None, :]
-        + positions[:, None]
-        - swa_lens[:, None]
-        + 1
-        - gather_starts[req_ids, None]
+        + (swa_starts - gather_starts)[:, None]
     ).to(torch.int32)
     rows = torch.arange(num_tokens, device=seq_lens.device)[:, None].expand_as(
         swa_columns
@@ -258,6 +284,10 @@ def combine_topk_swa_indices(
     topk: int,
     M: int,
     N: int,
+    *,
+    left_visible: torch.Tensor | None = None,
+    right_visible: torch.Tensor | None = None,
+    max_image_tokens: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Combine compressed-attention and sliding-window indices.
 
@@ -268,7 +298,9 @@ def combine_topk_swa_indices(
     """
     topk_indices = topk_indices.flatten(1).contiguous()
     num_tokens = topk_indices.shape[0]
-    combined_topk = round_up(topk + window_size, _SPARSE_PREFILL_TOPK_ALIGNMENT)
+    assert (left_visible is None) == (right_visible is None)
+    swa_width = window_size + (max_image_tokens if left_visible is not None else 0)
+    combined_topk = round_up(topk + swa_width, _SPARSE_PREFILL_TOPK_ALIGNMENT)
     combined_indices = torch.full(
         (num_tokens, combined_topk),
         fill_value=-1,
@@ -290,12 +322,15 @@ def combine_topk_swa_indices(
             query_start_loc,
             seq_lens,
             gather_lens,
+            left_visible,
+            right_visible,
             M,
             N,
             TOP_K=logical_topk_width,
             COMPRESS_RATIO=compress_ratio,
             WINDOW_SIZE=window_size,
-            PADDED_WINDOW=triton.next_power_of_2(window_size),
+            SWA_WIDTH=swa_width,
+            PADDED_WINDOW=triton.next_power_of_2(swa_width),
             PADDED_TOP_K=triton.next_power_of_2(max(1, logical_topk_width)),
         )
         return combined_indices, combined_lens
@@ -312,6 +347,9 @@ def combine_topk_swa_indices(
         logical_topk_width,
         M,
         N,
+        left_visible,
+        right_visible,
+        max_image_tokens,
     )
 
 
@@ -948,6 +986,15 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 query_start_loc_cpu[num_decodes + chunk_end] - prefill_token_base
             )
 
+            # Visibility is indexed over the whole decode-first batch.
+            left = swa_metadata.prefill_left_visible
+            right = swa_metadata.prefill_right_visible
+            if left is not None:
+                assert right is not None
+                tokens = slice(
+                    num_decode_tokens + query_start, num_decode_tokens + query_end
+                )
+                left, right = left[tokens], right[tokens]
             combined_indices, combined_lens = combine_topk_swa_indices(
                 topk_indices[query_start:query_end],
                 query_start_loc[
@@ -960,6 +1007,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 top_k,
                 M,
                 N,
+                left_visible=left,
+                right_visible=right,
+                max_image_tokens=self.max_image_tokens,
             )
             rocm_sparse_attn_prefill(
                 q=q[query_start:query_end],
