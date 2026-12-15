@@ -134,6 +134,7 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_fine_grained_prefix_cache: bool = False,
+        disable_chunked_mm_input: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -165,6 +166,7 @@ class KVCacheManager:
             hash_block_size=hash_block_size,
             metrics_collector=self.metrics_collector,
             num_prefill_lookahead=num_prefill_lookahead,
+            disable_chunked_mm_input=disable_chunked_mm_input,
         )
         # One predicate, read by both sides of the feature, so the scheduler
         # cannot end a chunk at a junction the manager would refuse -- a refused
@@ -244,7 +246,8 @@ class KVCacheManager:
 
     def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int, int]:
         """Get the computed (cached) blocks for the request.
-        Note that the computed blocks must be full.
+        Local prefix hits respect atomic multimodal placeholders. External
+        matches added later by a KV connector are outside this lookup.
 
         Args:
             request: The request to get the computed blocks.
@@ -274,8 +277,8 @@ class KVCacheManager:
         # could slightly improve performance in the future.
         max_cache_hit_length = request.num_tokens - 1
         computed_blocks, num_new_computed_tokens, num_uncached = (
-            self.coordinator.find_longest_cache_hit(
-                request.block_hashes, max_cache_hit_length
+            self.coordinator.find_longest_cache_hit_for_request(
+                request, max_cache_hit_length
             )
         )
 
@@ -288,14 +291,18 @@ class KVCacheManager:
             and getattr(request, "kv_cache_report_mode", "incremental") == "full"
         ):
             for group_idx, group_blocks in enumerate(computed_blocks):
-                num_blocks = len(group_blocks)
-                if num_blocks > 0:
-                    group = self.kv_cache_config.kv_cache_groups[group_idx]
-                    block_size = group.kv_cache_spec.block_size
-                    self.block_pool.emit_cached_block_events(
+                if not group_blocks:
+                    continue
+                block_size = self.coordinator.single_type_managers[group_idx].block_size
+                num_full, tail = divmod(num_new_computed_tokens, block_size)
+                self.block_pool.emit_cached_block_events(
+                    request, min(num_full, len(group_blocks)), block_size, group_idx
+                )
+                if tail and num_full < len(group_blocks):
+                    self.block_pool.emit_cached_partial_block_event(
                         request,
-                        num_blocks,
-                        block_size,
+                        group_blocks[num_full],
+                        num_new_computed_tokens,
                         group_idx,
                     )
 

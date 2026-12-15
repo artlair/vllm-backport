@@ -12,7 +12,9 @@ import pytest
 import torch
 
 from tests.v1.core.test_prefix_caching import make_kv_cache_manager, make_request
+from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
+from vllm.multimodal.inputs import PlaceholderRange
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlockCopy,
@@ -94,6 +96,8 @@ def make_full_mamba_manager(
     use_eagle: bool = False,
     num_speculative_blocks: int = 0,
     num_prefill_checkpoint_blocks: int = 0,
+    disable_chunked_mm_input: bool = False,
+    enable_kv_cache_events: bool = False,
 ):
     mamba_group = KVCacheGroupSpec(
         ["mamba"],
@@ -137,7 +141,214 @@ def make_full_mamba_manager(
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         use_eagle=use_eagle,
+        disable_chunked_mm_input=disable_chunked_mm_input,
+        enable_kv_cache_events=enable_kv_cache_events,
     )
+
+
+@pytest.mark.parametrize("length", [274, 65])
+@pytest.mark.parametrize("use_eagle", [False, True])
+def test_atomic_mm_retry_uses_enclosing_dcp_page(use_eagle, length):
+    manager = make_full_mamba_manager(
+        dcp_world_size=4,
+        hash_block_size=32,
+        full_block_size=32,
+        mamba_block_size=32,
+        num_prefill_checkpoint_blocks=1,
+        use_eagle=use_eagle,
+        disable_chunked_mm_input=True,
+        enable_kv_cache_events=True,
+    )
+    # At length 65 the enclosing page also contains a later checkpoint.
+    # The page proves the hit, but the Mamba state must still be from 192.
+    positions = [PlaceholderRange(192, length)]
+    tokens = list(range(192 + length))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    assert manager.allocate_slots(seed, 192) is not None
+    seed.num_computed_tokens = 192
+    assert manager.allocate_slots(seed, length) is not None
+    original = manager.get_block_ids(seed.request_id)
+    manager.free(seed)
+    manager.new_step_starts()
+    manager.take_events()
+    replay = make_request("replay", tokens, 32, sha256, positions)
+    replay.kv_cache_report_mode = "full"
+    blocks, hit, boundary = manager.get_computed_blocks(replay)
+    # The full page ending at 256 covers both 192 and the draft proof.
+    assert (hit, boundary) == (192, 0)
+    full, mamba = blocks.get_block_ids()
+    assert full == original[0][:2]
+    assert mamba[-1] == original[1][5] != 0
+    # The page ending at 256 has no registered partial key at 192.
+    events = [
+        event
+        for event in manager.take_events()
+        if isinstance(event, BlockStored) and event.group_idx == 0
+    ]
+    assert [(e.block_size, e.token_ids) for e in events] == [(128, tokens[:128])]
+
+
+@pytest.mark.parametrize("prompt_len, image_end", [(193, 192), (192, 128), (256, 128)])
+def test_atomic_mm_retains_dcp_resend_and_extension(prompt_len, image_end):
+    manager = make_full_mamba_manager(
+        dcp_world_size=4,
+        hash_block_size=32,
+        full_block_size=32,
+        mamba_block_size=32,
+        disable_chunked_mm_input=True,
+    )
+    manager.coordinator.retention_interval = 0
+    positions = [PlaceholderRange(2, image_end - 2)]
+    tokens = list(range(prompt_len))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    assert manager.allocate_slots(seed, image_end) is not None
+    seed.num_computed_tokens = image_end
+    assert manager.allocate_slots(seed, prompt_len - image_end) is not None
+    manager.free(seed)
+    manager.new_step_starts()
+    replay = make_request("replay", tokens, 32, sha256, positions)
+    _, hit, _ = manager.get_computed_blocks(replay)
+    # A resend can use a registered partial tail only below the logits cap.
+    assert hit == image_end
+    extension = make_request("extension", tokens + [999], 32, sha256, positions)
+    _, hit, _ = manager.get_computed_blocks(extension)
+    assert hit == prompt_len // 32 * 32
+
+
+@pytest.mark.parametrize("first_end", [128, 140])
+def test_atomic_mm_retention_checks_physical_mamba_boundary(first_end):
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=32,
+        full_block_size=64,
+        mamba_block_size=128,
+        disable_chunked_mm_input=True,
+    )
+    manager.coordinator.retention_interval = 0
+    positions = [PlaceholderRange(100, first_end - 100), PlaceholderRange(160, 130)]
+    seed = make_request("seed", list(range(300)), 32, sha256, positions)
+    # The hash-aligned retry at 160 can pin the 128-token checkpoint
+    # only if the first image has ended there.
+    assert manager.allocate_slots(seed, 128) is not None
+    page = manager.block_pool.get_cached_block(seed.block_hashes[3], [1])
+    assert (page is not None) == (first_end == 128)
+
+
+@pytest.mark.parametrize(
+    "dcp,full_pages,mamba_pages,draft,lookahead,ends,decode,expected",
+    [
+        # Successive full groups reduce the resend cap from 511 to 256 to 192.
+        (2, (256, 192), (32,), None, 0, (192, 384, 512), 0, (192, 512)),
+        # Only 190 tokens are finalized. Drop a hash unit from the 128 proof.
+        (4, (128,), (32,), 0, 4, (96, 160, 193), 0, (96, 96)),
+        # The draft probes through 288, matches 256 and drops to 224.
+        (1, (128, 64), (64,), 1, 1, (192, 256, 320, 352, 384), 0, (192, 320)),
+        # The Mamba pages below 320 share 192 even though the scheduler
+        # alignment including the full group is 960.
+        (1, (160,), (64, 96), None, 0, (192, 320, 427), 0, (192, 192)),
+        # Three decode steps finalize the draft proof at the prompt end.
+        (2, (128, 256), (32,), 0, 4, (2048, 2112, 2144), 3, (0, 2048)),
+        # An unaligned prompt needs the post-decode proof for both hits.
+        (2, (256, 192), (32,), 0, 4, (192, 224, 257), 4, (192, 192)),
+        # The nearest actual state below the draft limit of 352 is at 256.
+        (2, (256, 192), (32,), 1, 4, (256, 480, 512), 0, (0, 256)),
+        (2, (256, 192), (32,), 1, 4, (256, 480, 513), 0, (256, 256)),
+        (2, (256, 192), (32,), 1, 4, (256, 480, 544), 0, (256, 256)),
+        (2, (256, 192), (32,), 1, 4, (256, 480, 545), 0, (256, 256)),
+        # The last draft proof at 512 drops to 480, between chunk ends.
+        (2, (256,), (32,), 0, 4, (256, 512, 768), 0, (256, 256)),
+        (2, (256,), (64,), 0, 4, (256, 512, 769), 0, (256, 256)),
+        # EAGLE stops one whole Mamba page before the last page boundary.
+        (1, (64,), (128,), 0, 1, (128, 288, 321), 0, (128, 128)),
+        (1, (64,), (128,), 0, 4, (128, 288, 323), 0, (128, 128)),
+        # Extension alone can reach the last partial hash at 320. The
+        # following groups reduce its post-drop hit from 288 to 192 to 128.
+        (2, (384, 192, 128), (32,), 0, 1, (128, 320), 0, (0, 128)),
+        (1, (128,), (128,), None, 0, (256, 320), 0, (256, 320)),
+    ],
+)
+def test_atomic_mm_sparse_replay_follows_full_group_limits(
+    dcp, full_pages, mamba_pages, draft, lookahead, ends, decode, expected
+):
+    groups = [
+        KVCacheGroupSpec(
+            [f"full{i}"],
+            FullAttentionSpec(
+                block_size=size // dcp, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            is_eagle_group=i == draft,
+        )
+        for i, size in enumerate(full_pages)
+    ]
+    groups.extend(
+        KVCacheGroupSpec(
+            [f"mamba{i}"],
+            MambaSpec(
+                block_size=size,
+                shapes=((1, 1),),
+                dtypes=(torch.float32,),
+                mamba_cache_mode="align",
+            ),
+        )
+        for i, size in enumerate(mamba_pages)
+    )
+    manager = make_kv_cache_manager(
+        KVCacheConfig(num_blocks=128, kv_cache_tensors=[], kv_cache_groups=groups),
+        max_model_len=4096,
+        dcp_world_size=dcp,
+        scheduler_block_size=lcm(*full_pages, *mamba_pages),
+        hash_block_size=32,
+        retention_interval=0,
+        disable_chunked_mm_input=True,
+        num_prefill_lookahead=lookahead,
+        use_eagle=bool(lookahead),
+    )
+    tokens = list(range(ends[-1]))
+    positions = [PlaceholderRange(2, 62)]
+    if len(mamba_pages) > 1:
+        positions.append(PlaceholderRange(320, 107))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    for end in ends:
+        assert manager.allocate_slots(seed, end - seed.num_computed_tokens) is not None
+        seed.num_computed_tokens = end
+    for _ in range(decode):
+        seed.append_output_token_ids([123])
+        assert manager.allocate_slots(seed, 1) is not None
+        seed.num_computed_tokens += 1
+    manager.free(seed)
+    manager.new_step_starts()
+    for suffix, expected_hit in enumerate(expected):
+        replay = make_request("replay", tokens + [999] * suffix, 32, sha256, positions)
+        _, hit, _ = manager.get_computed_blocks(replay)
+        assert hit == expected_hit
+
+
+def test_full_report_for_hit_shorter_than_one_mamba_page():
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=32,
+        full_block_size=128,
+        mamba_block_size=256,
+        disable_chunked_mm_input=True,
+        enable_kv_cache_events=True,
+    )
+    positions = [PlaceholderRange(2, 126)]
+    tokens = list(range(128))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    assert manager.allocate_slots(seed, 128) is not None
+    manager.free(seed)
+    manager.new_step_starts()
+    manager.take_events()
+    replay = make_request("replay", tokens + [999], 32, sha256, positions)
+    replay.kv_cache_report_mode = "full"
+    _, hit, _ = manager.get_computed_blocks(replay)
+    assert hit == 128
+    events = [
+        event
+        for event in manager.take_events()
+        if isinstance(event, BlockStored) and event.group_idx == 1
+    ]
+    assert [(e.block_size, e.token_ids) for e in events] == [(32, tokens[96:])]
 
 
 def test_dcp_fine_hit_retention_uses_hash_alignment_without_eagle():

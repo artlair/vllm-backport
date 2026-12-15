@@ -3273,6 +3273,31 @@ def create_requests_with_priority(
     return requests
 
 
+def test_priority_scheduler_replays_whole_atomic_image():
+    scheduler = create_scheduler_with_priority(
+        model="llava-hf/llava-1.5-7b-hf",
+        enable_prefix_caching=True,
+        disable_chunked_mm_input=True,
+        block_size=16,
+    )
+    seed, replay = create_requests_with_priority(
+        num_requests=2,
+        priorities=[0, 1],
+        num_tokens=551,
+        max_tokens=1,
+        same_prompt=True,
+        mm_positions=[[PlaceholderRange(277, 274)]] * 2,
+        mm_hashes_list=[["image"], ["image"]],
+    )
+    scheduler.add_request(seed)
+    first = scheduler.schedule()
+    scheduler.update_from_output(first, make_output(scheduler))
+    scheduler.add_request(replay)
+    output = scheduler.schedule()
+    # Reuse 272 text tokens, keeping the whole image in the prefill.
+    assert output.num_scheduled_tokens[replay.request_id] == 279
+
+
 def test_priority_scheduling_basic_ordering():
     """Test that requests are scheduled in priority order
     (lower value = higher priority)."""

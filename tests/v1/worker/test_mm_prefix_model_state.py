@@ -9,6 +9,11 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tests.v1.core.test_prefix_caching import (
+    make_kv_cache_config,
+    make_kv_cache_manager,
+    make_request,
+)
 from vllm.config.compilation import CUDAGraphMode
 from vllm.models.deepseek_v4_1.nvidia.model_state import DeepseekV41ModelState
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
@@ -16,8 +21,10 @@ from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
+from vllm.utils.hashing import sha256
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
-from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+from vllm.v1.core.kv_cache_utils import init_none_hash
+from vllm.v1.kv_cache_interface import KVCacheGroupSpec, SlidingWindowMLASpec
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
@@ -79,7 +86,7 @@ class _RangeBuilder:
         return ranges
 
 
-def _prepare(state, req_ids, query_len, *, context=0, builder=None):
+def _prepare(state, req_ids, query_len, *, context=0, builder=None, block_ids=None):
     device = state.device
     num_reqs = len(req_ids)
     num_tokens = num_reqs * query_len
@@ -90,11 +97,18 @@ def _prepare(state, req_ids, query_len, *, context=0, builder=None):
     batch.is_prefilling_np.fill(True)
     batch.seq_lens += context
     batch.seq_lens_cpu_upper_bound += context
-    blocks = (context + query_len + BLOCK_SIZE - 1) // BLOCK_SIZE
-    table = torch.arange(num_reqs * blocks, dtype=torch.int32, device=device).view(
-        num_reqs, blocks
-    )
-    slots = torch.arange(num_tokens, device=device).view(1, num_tokens) + context
+    positions = torch.arange(num_tokens, device=device).view(1, num_tokens) + context
+    if block_ids is not None:
+        assert num_reqs == 1
+        table = torch.tensor([block_ids], dtype=torch.int32, device=device)
+        block_size = builder.block_size if builder is not None else BLOCK_SIZE
+        slots = table[0, positions // block_size] * block_size + positions % block_size
+    else:
+        blocks = (context + query_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+        table = torch.arange(num_reqs * blocks, dtype=torch.int32, device=device).view(
+            num_reqs, blocks
+        )
+        slots = positions
     group = Mock(layer_names=["swa"])
     group.get_metadata_builder.return_value = (
         builder if builder is not None else _RangeBuilder()
@@ -200,9 +214,9 @@ def test_text_only_model_has_no_mm_ranges():
     assert _prepare(state, ["text"], 7) is None
 
 
-def _swa_builder(state):
+def _swa_builder(state, block_size=BLOCK_SIZE):
     spec = SlidingWindowMLASpec(
-        block_size=BLOCK_SIZE,
+        block_size=block_size,
         num_kv_heads=1,
         head_size=512,
         dtype=torch.bfloat16,
@@ -213,6 +227,59 @@ def _swa_builder(state):
     return DeepseekSparseSWAMetadataBuilder(
         spec, ["swa"], state.vllm_config, state.device
     )
+
+
+@REQUIRES_CUDA
+@pytest.mark.parametrize("start, retention", [(277, 0), (239, None)])
+def test_v41_replayed_image_has_all_swa_slots(start, retention):
+    """A hit at 512 would leave 39 image queries, or one decode query."""
+    full_block_size = 64
+    swa_block_size = 32
+    init_none_hash(sha256)
+    state = _state(False, device="cuda")
+    builder = _swa_builder(state, block_size=swa_block_size)
+    config = make_kv_cache_config(block_size=full_block_size, num_blocks=128)
+    config.kv_cache_groups.append(KVCacheGroupSpec(["swa"], builder.kv_cache_spec))
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        hash_block_size=swa_block_size,
+        disable_chunked_mm_input=True,
+        retention_interval=retention,
+    )
+    position = PlaceholderRange(start, 274)
+    tokens = list(range(start + position.length))
+    seed = make_request("seed", tokens, swa_block_size, sha256, [position])
+    assert manager.allocate_slots(seed, len(tokens)) is not None
+    manager.free(seed)
+
+    replay = make_request("replay", tokens, swa_block_size, sha256, [position])
+    blocks, hit, boundary = manager.get_computed_blocks(replay)
+    assert hit == start // full_block_size * full_block_size
+    assert boundary == 0
+    query_len = len(tokens) - hit
+    assert manager.allocate_slots(replay, query_len, hit, blocks) is not None
+    _, pages = manager.get_block_ids(replay.request_id)
+    _add(state, 0, replay.request_id, position)
+    md = _prepare(
+        state,
+        [replay.request_id],
+        query_len,
+        context=hit,
+        builder=builder,
+        block_ids=pages,
+    )
+    assert md.num_decode_tokens == 0
+    first_key = start - WINDOW + 1
+    assert len(tokens) - md.prefill_gather_lens.item() <= first_key
+    slots = [
+        pages[p // swa_block_size] * swa_block_size + p % swa_block_size
+        for p in range(first_key, len(tokens))
+    ]
+    assert min(slots) >= swa_block_size  # The null block occupies slots 0..31.
+    for row, expected in [(start - hit, slots), (-1, slots[-position.length :])]:
+        assert md.prefill_swa_lens[row].item() == len(expected)
+        assert md.prefill_swa_indices[row, 0, : len(expected)].tolist() == expected
 
 
 @REQUIRES_CUDA

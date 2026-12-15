@@ -488,38 +488,44 @@ class BlockPool:
             num_tokens=num_hash_blocks * self.hash_block_size,
         )
         if self.enable_kv_cache_events and not already_cached:
-            parent_hash, block_start = self._get_partial_block_parent_hash_and_start(
-                request, num_tokens
-            )
-            parent_block_hash = (
-                maybe_convert_block_hash(parent_hash)
-                if parent_hash is not None
-                else None
-            )
-            block_end = num_tokens
-            curr_mm_idx = -1 if block_start > 0 else 0
-            extra_keys, _ = generate_block_hash_extra_keys(
-                request, block_start, block_end, curr_mm_idx
-            )
-            self.kv_event_queue.append(
-                BlockStored(
-                    block_hashes=[maybe_convert_block_hash(block_hash)],
-                    parent_block_hash=parent_block_hash,
-                    token_ids=request.all_token_ids[block_start:block_end],
-                    block_size=block_end - block_start,
-                    lora_id=request.lora_request.adapter_id
-                    if request.lora_request
-                    else None,
-                    medium=MEDIUM_GPU,
-                    lora_name=request.lora_request.name
-                    if request.lora_request
-                    else None,
-                    extra_keys=[extra_keys],
-                    group_idx=kv_cache_group_id,
-                    session_id=request.session_id,
-                )
+            self.emit_cached_partial_block_event(
+                request, block, num_tokens, kv_cache_group_id
             )
         return block_hash_with_group_id
+
+    def emit_cached_partial_block_event(
+        self,
+        request: Request,
+        block: KVCacheBlock,
+        num_tokens: int,
+        kv_cache_group_id: int,
+    ) -> None:
+        """Report the final hash unit of a registered partial prefix."""
+        if not self.enable_kv_cache_events or block.is_null:
+            return
+        block_hash = self._get_partial_block_hash(request, num_tokens)
+        key = make_block_hash_with_group_id(block_hash, kv_cache_group_id)
+        # A longer full page can cover the hit without a key at the hit itself.
+        if not self.cached_block_hash_to_block.contain(key, block.block_id):
+            return
+        parent, start = self._get_partial_block_parent_hash_and_start(
+            request, num_tokens
+        )
+        extra_keys, _ = generate_block_hash_extra_keys(request, start, num_tokens, 0)
+        self.kv_event_queue.append(
+            self._build_block_stored_event(
+                request,
+                block_hashes=[maybe_convert_block_hash(block_hash)],
+                parent_block_hash=maybe_convert_block_hash(parent)
+                if parent is not None
+                else None,
+                start_token_idx=start,
+                end_token_idx=num_tokens,
+                block_size=self.hash_block_size,
+                kv_cache_group_id=kv_cache_group_id,
+                extra_keys_list=[extra_keys],
+            )
+        )
 
     def _get_partial_block_hash(
         self,
