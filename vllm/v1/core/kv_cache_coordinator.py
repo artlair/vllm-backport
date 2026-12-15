@@ -929,25 +929,36 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 )
             )
 
-        # A physical Mamba checkpoint may precede the fine hit by several
-        # images. SWA needs its window at that checkpoint as well.
+        # A chunk can stop on a full-attention page below the draft limit
+        # even when the prompt itself ends between hash units. Retain the
+        # corresponding Mamba state and SWA window at each page granularity.
         pages = {
             group.spec.block_size
             for group in self.attention_groups
             if isinstance(group.spec, MambaSpec)
-            and group.spec.block_size > self.hash_block_size
         }
         if len(pages) > 1:
             # Also cover the last checkpoint all Mamba groups can share.
             pages.add(lcm(*pages))
+        pages.update(
+            self.single_type_managers[group.group_ids[0]].block_size
+            for group in self.attention_groups
+            if isinstance(group.spec, FullAttentionSpec)
+        )
+        pages.add(self.scheduler_block_size)
         fine_boundaries = tuple(reachable)
         for page in pages:
-            reachable.update(
-                align_mm_cache_hit(
-                    request.mm_features, round_down(boundary, page), page
+            if page > self.hash_block_size:
+                reachable.update(
+                    align_mm_cache_hit(
+                        request.mm_features, round_down(boundary, page), page
+                    )
+                    for boundary in fine_boundaries
                 )
-                for boundary in fine_boundaries
-            )
+            if self.eagle_group_ids:
+                # Mirror the coarse stop in _mamba_block_aligned_split.
+                stop = max(0, round_down(prompt, page) - page)
+                reachable.add(align_mm_cache_hit(request.mm_features, stop, page))
         return tuple(sorted(reachable))
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:

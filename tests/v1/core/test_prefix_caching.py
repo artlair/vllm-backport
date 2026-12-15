@@ -2141,7 +2141,13 @@ def test_atomic_mm_swa_retains_mamba_fallback_and_fine_extension():
 
 
 @pytest.mark.parametrize("with_full", [True, False])
-def test_atomic_mm_mtp_window_retains_prefill_checkpoint(with_full):
+@pytest.mark.parametrize(
+    "page,lookahead,ends",
+    [(64, 4, (128, 192, 225)), (128, 1, (128, 288, 321)), (128, 4, (128, 288, 323))],
+)
+def test_atomic_mm_mtp_window_retains_prefill_checkpoint(
+    with_full, page, lookahead, ends
+):
     config = make_kv_cache_config_three_types(32, 64)
     full, swa, mamba = config.kv_cache_groups
     if with_full:
@@ -2150,7 +2156,7 @@ def test_atomic_mm_mtp_window_retains_prefill_checkpoint(with_full):
         config.kv_cache_groups.remove(full)
     swa.is_eagle_group = True
     mamba.kv_cache_spec = replace(
-        mamba.kv_cache_spec, block_size=64, mamba_cache_mode="align"
+        mamba.kv_cache_spec, block_size=page, mamba_cache_mode="align"
     )
     manager = make_kv_cache_manager(
         config,
@@ -2158,20 +2164,19 @@ def test_atomic_mm_mtp_window_retains_prefill_checkpoint(with_full):
         hash_block_size=32,
         retention_interval=0,
         disable_chunked_mm_input=True,
-        num_prefill_lookahead=4,
+        num_prefill_lookahead=lookahead,
         use_eagle=True,
     )
     positions = [PlaceholderRange(2, 62)]
-    tokens = list(range(225))
+    tokens = list(range(ends[-1]))
     seed = make_request("seed", tokens, 32, sha256, positions)
-    for end in (128, 192, 225):
+    for end in ends:
         assert manager.allocate_slots(seed, end - seed.num_computed_tokens) is not None
         seed.num_computed_tokens = end
     manager.free(seed)
     manager.new_step_starts()
 
-    # The final draft proof reaches 192, so the draft drops to 160.
-    # SWA needs the window at the preceding Mamba checkpoint at 128.
+    # SWA needs the window at the last usable Mamba checkpoint, 128.
     for prompt in (tokens, tokens + [999]):
         replay = make_request("replay", prompt, 32, sha256, positions)
         _, hit, _ = manager.get_computed_blocks(replay)

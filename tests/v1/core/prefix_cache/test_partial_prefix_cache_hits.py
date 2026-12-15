@@ -243,14 +243,24 @@ def test_atomic_mm_retention_checks_physical_mamba_boundary(first_end):
         (4, (128,), (32,), 0, 4, (96, 160, 193), 0, (96, 96)),
         # The draft probes through 288, matches 256 and drops to 224.
         (1, (128, 64), (64,), 1, 1, (192, 256, 320, 352, 384), 0, (192, 320)),
-        # The Mamba pages below 320 end at 320 and 288. Both share 192.
-        (1, (64,), (64, 96), None, 0, (192, 320, 427), 0, (192, 192)),
+        # The Mamba pages below 320 share 192 even though the scheduler
+        # alignment including the full group is 960.
+        (1, (160,), (64, 96), None, 0, (192, 320, 427), 0, (192, 192)),
         # Three decode steps finalize the draft proof at the prompt end.
         (2, (128, 256), (32,), 0, 4, (2048, 2112, 2144), 3, (0, 2048)),
         # An unaligned prompt needs the post-decode proof for both hits.
         (2, (256, 192), (32,), 0, 4, (192, 224, 257), 4, (192, 192)),
         # The nearest actual state below the draft limit of 352 is at 256.
         (2, (256, 192), (32,), 1, 4, (256, 480, 512), 0, (0, 256)),
+        (2, (256, 192), (32,), 1, 4, (256, 480, 513), 0, (256, 256)),
+        (2, (256, 192), (32,), 1, 4, (256, 480, 544), 0, (256, 256)),
+        (2, (256, 192), (32,), 1, 4, (256, 480, 545), 0, (256, 256)),
+        # The last draft proof at 512 drops to 480, between chunk ends.
+        (2, (256,), (32,), 0, 4, (256, 512, 768), 0, (256, 256)),
+        (2, (256,), (64,), 0, 4, (256, 512, 769), 0, (256, 256)),
+        # EAGLE stops one whole Mamba page before the last page boundary.
+        (1, (64,), (128,), 0, 1, (128, 288, 321), 0, (128, 128)),
+        (1, (64,), (128,), 0, 4, (128, 288, 323), 0, (128, 128)),
         # Extension alone can reach the last partial hash at 320. The
         # following groups reduce its post-drop hit from 288 to 192 to 128.
         (2, (384, 192, 128), (32,), 0, 1, (128, 320), 0, (0, 128)),
