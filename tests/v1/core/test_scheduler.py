@@ -7657,22 +7657,34 @@ def test_mm_prefill_stream_pin_cycle_replays_one_holder(async_scheduling):
     assert all(s.num_prompt_tokens == 1153 for s in streams)
 
 
-def test_mm_prefill_kv_blocked_head_allows_holder_to_finish():
+@pytest.mark.parametrize("last_slot", [False, True])
+def test_mm_prefill_blocked_head_allows_holder_to_finish(last_slot):
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
         max_num_batched_tokens=600,
         max_model_len=1024,
         disable_chunked_mm_input=True,
-        num_blocks=38,
+        num_blocks=128 if last_slot else 38,
         block_size=16,
+        max_num_seqs=1 if last_slot else 16,
+        use_v2_model_runner=True,
     )
     scheduler.num_prefill_lookahead = 1
-    stream, head = create_requests(
-        2,
+    (stream,) = create_requests(
+        1,
         576,
         max_tokens=1,
-        mm_hashes_list=[["a"], ["a"]],
-        mm_positions=[[PlaceholderRange(offset=0, length=576)] for _ in range(2)],
+        mm_hashes_list=[["a"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=576)]],
+    )
+    offset = 25 if last_slot else 0
+    (head,) = create_requests(
+        1,
+        offset + 576,
+        max_tokens=1,
+        req_ids=["1"],
+        mm_hashes_list=[["b" if last_slot else "a"]],
+        mm_positions=[[PlaceholderRange(offset=offset, length=576)]],
     )
     stream.resumable = True
     scheduler.add_request(stream)
@@ -7683,13 +7695,21 @@ def test_mm_prefill_kv_blocked_head_allows_holder_to_finish():
     scheduler.add_request(update)
     scheduler.add_request(create_requests(1, 1, req_ids=["0"])[0])
     _model_output(scheduler, first, [[42]])
-    # The head hits the encoder cache but cannot get 36 KV blocks until
-    # the continuation uses the last free block and finishes.
+    # A hit cannot get 36 KV blocks until the continuation finishes.
+    # A miss could take the last worker slot just to run its text prefix
+    # and then deadlock on the continuation's encoder pin.
     resumed = scheduler.schedule()
     assert resumed.num_scheduled_tokens == {"0": 8}
     _model_output(scheduler, resumed, [[42]])
     assert stream.is_finished()
-    assert scheduler.schedule().num_scheduled_tokens == {"1": 576}
+    if last_slot:
+        partial = scheduler.schedule()
+        assert partial.num_scheduled_tokens == {"1": 24}
+        _model_output(scheduler, partial, [[]])
+    final = scheduler.schedule()
+    assert final.num_scheduled_tokens == {"1": 577 if last_slot else 576}
+    _model_output(scheduler, final, [[42]])
+    assert head.is_finished()
 
 
 @pytest.mark.parametrize("fail_kv", [False, True])

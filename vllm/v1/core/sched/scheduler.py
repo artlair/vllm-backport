@@ -1230,6 +1230,17 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+                if (
+                    resume_ids is None
+                    and num_running + 1 == self.max_num_running_reqs
+                    and request.has_encoder_inputs
+                    and self.scheduler_config.disable_chunked_mm_input
+                    and not self.is_encoder_decoder
+                ):
+                    # A text prefix of a competing image could take the
+                    # last slot and then wait on a pin whose holder needs
+                    # that very slot to resume.
+                    resume_ids = self._ready_encoder_pin_holders() or None
                 if resume_ids is not None:
                     # Keep strict priority even if no holder can run this
                     # step. A text bypass could take the last KV block a
