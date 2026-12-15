@@ -268,6 +268,9 @@ class SchedulerOutput:
     # Set only in async scheduling case.
     has_structured_output_requests: bool = False
 
+    # Async grammar masks that need actual draft IDs, even after a PP gap.
+    has_structured_output_spec_decode: bool = False
+
     # Whether the scheduled requests have all the output tokens they
     # need to perform grammar bitmask computation.
     pending_structured_output_tokens: bool = False

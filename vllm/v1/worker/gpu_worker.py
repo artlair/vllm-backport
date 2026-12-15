@@ -76,7 +76,11 @@ from vllm.utils.mem_utils import (
     format_gib,
     memory_profiling,
 )
-from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
+from vllm.utils.torch_utils import (
+    current_stream,
+    set_random_seed,
+    set_torch_threads_for_runtime,
+)
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
@@ -447,6 +451,8 @@ class Worker(WorkerBase):
             )
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
+            # Select the dedicated stream before the runner caches main_stream.
+            current_stream()
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 

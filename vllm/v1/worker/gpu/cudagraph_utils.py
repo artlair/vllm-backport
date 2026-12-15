@@ -213,9 +213,12 @@ class CudaGraphManager:
         # Counts above the largest captured case clamp to it.
         return self._lora_dispatch_map.get(num_active_loras, self._max_lora_case)
 
+    def _get_capture_sizes(self) -> list[int] | None:
+        return self.compilation_config.cudagraph_capture_sizes
+
     def _init_candidates(self) -> None:
         """Build priority-ordered candidate lists for each token count."""
-        capture_sizes = self.compilation_config.cudagraph_capture_sizes
+        capture_sizes = self._get_capture_sizes()
         if not (self.cudagraph_mode and capture_sizes):
             return
 

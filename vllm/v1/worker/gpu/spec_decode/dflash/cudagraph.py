@@ -74,6 +74,24 @@ class DFlashCudaGraphManager(CudaGraphManager):
     """DFlash CudaGraphManager for the parallel-drafting query forward,
     building its own attention metadata from scratch."""
 
+    def _get_capture_sizes(self) -> list[int] | None:
+        sizes = super()._get_capture_sizes()
+        # Anchor-first DSpark uses K rows per request, while the target
+        # verifies K+1. Preserve the request counts of a uniform target
+        # ladder. Leave mixed token ladders and dynamic speculation alone.
+        draft_width = self.decode_query_len
+        target_width = draft_width + 1
+        spec_config = self.vllm_config.speculative_config
+        if (
+            sizes
+            and draft_width == self.vllm_config.num_speculative_tokens
+            and spec_config is not None
+            and not spec_config.uses_dynamic_speculative_decoding()
+            and all(size % target_width == 0 for size in sizes)
+        ):
+            return [size // target_width * draft_width for size in sizes]
+        return sizes
+
     def capture(
         self,
         forward_fn: Callable,

@@ -9,8 +9,10 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.sample.ops.topk_topp_sampler import (
+    apply_top_k_top_p,
     apply_top_k_top_p_pytorch,
     random_sample,
+    warmup_top_k_top_p,
 )
 from vllm.v1.sample.sampler import Sampler
 
@@ -240,7 +242,20 @@ def test_flashinfer_sampler():
 # =============================================================================
 
 
-@pytest.mark.skipif(not HAS_TRITON, reason="Triton not available on this platform")
+def _triton_kernel_available() -> bool:
+    if not HAS_TRITON:
+        return False
+    from vllm.v1.sample.ops.topk_topp_triton import is_supported
+
+    return is_supported(2)
+
+
+TRITON_KERNEL_AVAILABLE = _triton_kernel_available()
+
+
+@pytest.mark.skipif(
+    not TRITON_KERNEL_AVAILABLE, reason="requires CUDA SM80+ or ROCm gfx942/gfx950"
+)
 class TestTritonTopkTopp:
     """Tests for the Triton top-k/top-p kernel."""
 
@@ -894,6 +909,556 @@ class TestTritonTopkTopp:
         kept_ties = kept[:, tie_idx]
         num_kept_ties = kept_ties.sum(dim=-1, keepdim=True)
         assert torch.equal(kept_ties, torch.arange(num_ties) < num_kept_ties)
+
+    # Exact selection on every kernel path: the 32 to 256 logit tiers, the
+    # histogram path with a shared gather or refinement (large k, huge nuclei,
+    # ties at the cut), and the radix last resort (heavy ties).
+
+    @pytest.mark.parametrize(
+        "kind,batch,vocab,k,p",
+        [
+            ("normal", 8, 131072, None, 0.95),
+            ("normal", 16, 248320, 20, 0.95),
+            ("normal", 64, 248320, 200, None),
+            ("normal", 8, 131072, 256, 0.9),
+            ("normal", 8, 131072, 1000, 0.9),
+            ("normal", 8, 131072, 5000, None),
+            ("zipf", 8, 131072, None, 0.9),
+            ("zipf", 8, 131072, 100, 0.9),
+            ("zipf", 1, 248320, None, 0.95),
+            ("normal", 8, 248320, None, 0.99),
+            ("huge", 4, 131072, 1000, None),
+            ("huge", 4, 131072, None, 0.5),
+            ("huge", 4, 131072, 1000, 0.95),
+            ("bias", 8, 131072, 1000, None),
+            ("bias", 8, 131072, 1000, 0.95),
+            ("grammar", 8, 151936, 300, None),
+            ("grammar", 8, 151936, 500, 0.95),
+            ("normal", 4, 131072, "max", None),
+            ("bf16", 4, 131072, 300, None),
+            ("bf16", 4, 131072, None, 0.99),
+            ("bf16", 64, 65536, "mixed", "mixed"),
+            ("zeros", 8, 65536, 20, 0.5),
+            ("neginf", 8, 32000, 200, 0.9),
+            ("neginf", 8, 131072, 200, 0.9),
+            ("neginf", 8, 131072, 200, None),
+            ("neginf", 8, 131072, None, 0.9),
+            ("normal", 3, 65537, "mixed", "mixed"),
+            ("normal", 5, 1000, 50, 0.9),
+        ],
+    )
+    def test_exact_selection(self, kind, batch, vocab, k, p):
+        from vllm.v1.sample.ops.topk_topp_triton import (
+            apply_top_k_top_p_triton,
+        )
+
+        source = _make_logits(kind, batch, vocab, self.generator)
+        k = _make_param(k, batch, vocab, self.generator, torch.int32)
+        p = _make_param(p, batch, vocab, self.generator, torch.float32)
+        actual = apply_top_k_top_p_triton(source.clone(), k, p)
+        _assert_exact_filter(source, actual, k, p)
+
+    @pytest.mark.parametrize("max_k", [1, 4, 32, 64])
+    @pytest.mark.parametrize("use_p", [True, False])
+    def test_exact_hazards_at_the_cut(self, max_k, use_p):
+        """Exact cut with ties, signed zeros, underflow, -inf or NaN at the cut."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        vocab = 151936
+        source = torch.randn(12, vocab, generator=self.generator) * 4
+        source = source.bfloat16().float()
+        k = torch.tensor(
+            [1, 64, 17, 20, 20, 20, 20, 20, 20, 20, 0, 0], dtype=torch.int32
+        )
+        k = k.clamp(max=max_k)
+        k[10:] = vocab
+        source[3, ::997] = source[3].topk(int(k[3])).values[-1]
+        source[4] = -30.0
+        source[4, 5:65:3] = 0.5
+        source[4, [9000, 70000, 140000]] = torch.tensor([2.0, 1.5, 1.0])
+        source[5, 7] = 150.0
+        source[6] = float("-inf")
+        source[6, [0, 7, 300]] = torch.tensor([1.0, 3.0, 2.0])
+        source[7] = float("nan")
+        source[8] = -30.0
+        source[8, 0:200:5] = torch.tensor([0.0, -0.0] * 20)
+        source[8, [7, 11]] = torch.tensor([1.0, 0.5])
+        source[9, [3, 50, 500]] = float("nan")
+        source[11, 23] = float("nan")  # No k or p for this row.
+        p = torch.tensor(
+            [0.9, 1 - 1e-6, 1e-6, 0.95, 0.5, 1, 0.95, 0.95, 0.9, 0.9, 0.9, 1]
+        )
+        p = p if use_p else None
+        actual = apply_top_k_top_p_triton(source.clone(), k, p)
+        # NaN is never kept, so the reference orders it as -inf.
+        assert not actual.isnan().any()
+        source = source.masked_fill(source.isnan(), float("-inf"))
+        _assert_exact_filter(source, actual, k, p)
+
+    @pytest.mark.parametrize("k_below_finite", [-40, 0, 1, 10])
+    def test_exact_nan_with_large_k(self, k_below_finite):
+        """NaN orders as -inf, also when the k cut is among the lowest finite logits."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        vocab = 32000
+        source = torch.randn(8, vocab, generator=self.generator) * 10
+        source[:, ::640] = float("nan")
+        k = torch.full((8,), vocab - 50 - k_below_finite, dtype=torch.int32)
+        actual = apply_top_k_top_p_triton(source.clone(), k, None)
+        assert not actual.isnan().any()
+        source = source.masked_fill(source.isnan(), float("-inf"))
+        _assert_exact_filter(source, actual, k, None)
+
+    def test_exact_nucleus_past_a_refined_pick(self):
+        """A top-p-only nucleus of ~120 tokens over 300 near-tied maxima (one per
+        supergroup of 256), each with a runner-up in another group. The tier refines
+        the crowded bin of maxima, so only its best 64 logits are complete, and it
+        used to keep 56 runners-up in place of better maxima."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        vocab, n = 131072, 300
+        source = torch.full((1, vocab), -10.0)
+        maxima = torch.arange(n) * 256
+        source[0, maxima] = 5.0 - 0.01 * torch.randperm(n) / n
+        source[0, maxima + 16] = 5.0 - 0.03
+        p = torch.tensor([0.2])
+        actual = apply_top_k_top_p_triton(source.clone(), None, p)
+        _assert_exact_filter(source, actual, None, p)
+
+    def test_cuda_graph_replay(self):
+        """Device k/p are read at replay time, and the grid barrier resets."""
+        from vllm.v1.sample.ops.topk_topp_triton import (
+            apply_top_k_top_p_triton,
+        )
+
+        batch, vocab = 4, 65536
+        source = torch.randn(batch, vocab, generator=self.generator)
+        k = torch.tensor([1, 20, 2000, vocab], dtype=torch.int32)
+        p = torch.tensor([0.1, 0.5, 0.8, 1.0])
+        logits = source.clone()
+        apply_top_k_top_p_triton(logits, k, p)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            apply_top_k_top_p_triton(logits, k, p)
+        # Replay must not rely on any live eager cache entry.
+        from vllm.v1.sample.ops.topk_topp_triton import reset_buffer_cache
+
+        reset_buffer_cache()
+        for _ in range(4):
+            k.copy_(k.roll(1))
+            p.copy_(p.roll(-1))
+            logits.copy_(source)
+            graph.replay()
+            _assert_exact_filter(source, logits, k, p)
+
+    def test_streams_keep_their_own_winners(self, monkeypatch):
+        """Interleave another stream between the levels and filter launches."""
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        primary, other = torch.cuda.Stream(), torch.cuda.Stream()
+        k = torch.ones(1, dtype=torch.int32)
+        first = torch.zeros(1, 65536)
+        second = torch.zeros_like(first)
+        first[0, 0] = second[0, -1] = 100
+        primary.wait_stream(torch.cuda.current_stream())
+        capacity = tt.capacity
+
+        def interleave(key, args):
+            if torch.cuda.current_stream() == primary:
+                other.wait_stream(primary)
+                with torch.cuda.stream(other):
+                    tt.apply_top_k_top_p_triton(second, k, None)
+                primary.wait_stream(other)
+            return capacity(key, args)
+
+        monkeypatch.setattr(tt, "capacity", interleave)
+        with torch.cuda.stream(primary):
+            tt.apply_top_k_top_p_triton(first, k, None)
+        torch.cuda.current_stream().wait_stream(primary)
+        assert first.isfinite().nonzero().tolist() == [[0, 0]]
+        assert second.isfinite().nonzero().tolist() == [[0, 65535]]
+
+    def test_concurrent_streams_have_bounded_workspaces(self):
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        tt.reset_buffer_cache()
+        streams = [torch.cuda.Stream() for _ in range(8)]
+        results = []
+        for i, stream in enumerate(streams):
+            with torch.cuda.stream(stream):
+                logits = torch.zeros(1, 65536)
+                logits[0, i * 1024] = 1
+                k = torch.ones(1, dtype=torch.int32)
+                tt.reserve_workspace(torch.device("cuda"), 8, logits.shape[1])
+                tt.apply_top_k_top_p_triton(logits, k, None)
+                results.append(logits)
+        for stream in streams:
+            torch.cuda.current_stream().wait_stream(stream)
+        assert torch.cat(results).isfinite().nonzero().tolist() == [
+            [i, i * 1024] for i in range(8)
+        ]
+        assert len(tt._BUFFERS) <= tt._MAX_WORKSPACES
+        tt.reset_buffer_cache()
+
+    def test_warmup_covers_runtime_launch(self):
+        """The startup warmup compiles the variant that every call launches, so
+        no request pays a compile."""
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        kernels = (tt._levels_kernel, tt._filter_kernel)
+        for kernel in kernels:
+            kernel.device_caches.clear()
+        tt.reset_buffer_cache()
+        vocab = 65536
+        warmup_top_k_top_p(torch.device("cuda"), 8, vocab)
+        warmed = [_num_compiled(kernel) for kernel in kernels]
+        assert warmed == [1, 1]
+        for k, p in ((20, 0.9), (None, 0.95), (3000, None)):
+            batch = 8
+            logits = torch.randn(batch, vocab, generator=self.generator)
+            k_rows = None if k is None else torch.full((batch,), k, dtype=torch.int64)
+            p_rows = None if p is None else torch.full((batch,), p)
+            tt.apply_top_k_top_p_triton(logits, k_rows, p_rows)
+        assert [_num_compiled(kernel) for kernel in kernels] == warmed
+
+    def test_empty_batch(self):
+        """Steps with no rows to filter (e.g. no drafts to verify) return as is."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        logits = torch.empty(0, 32000)
+        k = torch.empty(0, dtype=torch.int32)
+        assert apply_top_k_top_p_triton(logits, k, torch.empty(0)) is logits
+
+    def test_reserved_workspace_covers_the_call(self):
+        """Memory profiling reserves the workspace, so a call within the reserved
+        rows allocates nothing after the KV cache is sized."""
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        tt.reset_buffer_cache()
+        batch, vocab = 40, 65536
+        logits = torch.randn(batch, vocab, generator=self.generator)
+        k = torch.full((batch,), 20, dtype=torch.int32)
+        tt.reserve_workspace(torch.device("cuda"), batch, vocab)
+        reserved = torch.accelerator.memory_allocated()
+        tt.apply_top_k_top_p_triton(logits, k, None)
+        assert torch.accelerator.memory_allocated() == reserved
+
+    def test_rows_above_the_cap_share_the_workspace(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """More rows than MAX_ROWS are filtered MAX_ROWS at a time, in the workspace
+        reserved for MAX_ROWS rows (it took 117 KB per row at vocab 248k)."""
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        monkeypatch.setattr(tt, "MAX_ROWS", 4)
+        tt.reset_buffer_cache()
+        batch, vocab = 10, 65536
+        source = torch.randn(batch, vocab, generator=self.generator)
+        k = torch.randint(1, 3000, (batch,), generator=self.generator)
+        p = torch.rand(batch, generator=self.generator)
+        actual = source.clone()
+        tt.reserve_workspace(source.device, batch, vocab)
+        reserved = torch.accelerator.memory_allocated()
+        tt.apply_top_k_top_p_triton(actual, k, p)
+        assert torch.accelerator.memory_allocated() == reserved
+        _assert_exact_filter(source, actual, k, p)
+
+    def test_strided_k_and_p(self):
+        """Strided k and p views (`.to()` keeps the strides of an int32 k)."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        batch, vocab = 8, 32000
+        source = torch.randn(batch, vocab, generator=self.generator)
+        rows = (2 * batch,)
+        k = torch.randint(1, 300, rows, generator=self.generator, dtype=torch.int32)
+        k = k[::2]
+        p = torch.rand(rows, generator=self.generator)[::2]
+        actual = apply_top_k_top_p_triton(source.clone(), k, p)
+        _assert_exact_filter(source, actual, k, p)
+
+    def test_misaligned_logits_after_an_aligned_call(self):
+        """Triton specializes pointers on 16-byte alignment, so logits 4 bytes off
+        it must not run the variant of an aligned call of the same shape (it failed
+        with `CUDA error: misaligned address`)."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        batch, vocab = 8, 65536
+        k = torch.full((batch,), 20, dtype=torch.int32)
+        aligned = torch.randn(batch, vocab, generator=self.generator)
+        apply_top_k_top_p_triton(aligned, k, None)
+        flat = torch.randn(batch * vocab + 1, generator=self.generator)
+        logits = flat[1:].view(batch, vocab)
+        assert logits.data_ptr() % 16 != 0
+        source = logits.clone()
+        apply_top_k_top_p_triton(logits, k, None)
+        _assert_exact_filter(source, logits, k, None)
+
+    @pytest.mark.parametrize("direct_hist", [True, False])
+    @pytest.mark.parametrize("vocab", [65537, 129280])
+    def test_uniform_top_p_keeps_exact_prefix(self, vocab, direct_hist, monkeypatch):
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        monkeypatch.setattr(tt, "use_direct_histogram", lambda device: direct_hist)
+        # Each forced variant has its own resource usage.
+        monkeypatch.setattr(tt, "_CAPACITY", {})
+
+        source = torch.zeros(4, vocab)
+        source[1].fill_(1e9)
+        # The FP32 sum can round to vocab even though the highest index wins.
+        source[2, -1] = 1e-8
+        source[3, 0] = -float("inf")
+        p = torch.tensor([0.95, 0.5, 0.0001, 0.99])
+        actual = tt.apply_top_k_top_p_triton(source.clone(), None, p)
+        _assert_exact_filter(source, actual, None, p)
+
+    def test_top_p_near_one_preserves_small_masses(self):
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        # At the last FP32 probability below one, reducing these weights in
+        # FP32 first can either round away the tail or keep all of it.
+        logits = torch.full((4, 65537), -torch.inf)
+        logits[:, 0] = 0
+        logits[0, 1:3] = -16.6
+        logits[0, 17:30] = -22
+        indices = [2**i for i in range(12)]
+        logits[1, indices] = -16.64
+        # A window larger than the tiers, then a tie too large to gather.
+        logits[2, 1:400] = -10
+        logits[2, 400:402] = -16.6
+        logits[2, 402:415] = -22
+        logits[3, 1:5000] = -16.64
+        k = torch.tensor([65537, 65537, 500, 65537], dtype=torch.int32)
+        p = torch.full((4,), 1 - 2**-24)
+        result = apply_top_k_top_p_triton(logits, k, p)
+        assert result[0].isfinite().nonzero().flatten().tolist() == [0, 1, 2]
+        assert result[1].isfinite().nonzero().flatten().tolist() == [0, *indices[:-1]]
+        assert result[2].isfinite().nonzero().flatten().tolist() == list(range(402))
+        assert result[3].isfinite().nonzero().flatten().tolist() == list(range(4999))
+
+    def test_near_one_rising_max_across_blocks(self):
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        row = torch.full((129280,), -torch.inf)
+        row[:3000] = 0
+        row[3000:3900] = -12
+        for i in range(1, 5):
+            row[4096 * i] = 1e-5 * i
+        p = torch.full((80,), 1 - 2**-24)
+        # Batch size changes the split count and which maxima each split sees.
+        batch = apply_top_k_top_p_triton(row.repeat(80, 1), None, p)
+        single = apply_top_k_top_p_triton(row.view(1, -1), None, p[:1])
+        assert single.isfinite().sum().item() == 3875
+        torch.testing.assert_close(batch, single.expand_as(batch))
+
+    def test_tier_keeps_contiguous_prefix_across_calls(self):
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        source = torch.full((2, 65536), -torch.inf)
+        source[:, 16:23] = 100
+        k = torch.tensor([7, 10], dtype=torch.int32)
+        apply_top_k_top_p_triton(source, k, None)
+        source.fill_(-torch.inf)
+        source[0, :7] = torch.tensor([10, 10, 3, 2, -5, -8, -8])
+        source[1, :10] = 0
+        p = torch.tensor([0.9999999403953552, 0.1])
+        actual = apply_top_k_top_p_triton(source.clone(), k, p)
+        # FP32 0.1 is slightly greater than one tenth.
+        assert actual[1].isfinite().nonzero().flatten().tolist() == [0, 1]
+        assert actual[0].isfinite().nonzero().flatten().tolist() == [0, 1, 2, 3, 4]
+        _assert_exact_filter(source, actual, k, p)
+
+    def test_nonfinite_and_lowest_logits(self):
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        source = torch.zeros(4, 65537)
+        source[0, 23] = torch.nan
+        source[1, 23] = torch.nan
+        source[2, [14, 200, 4097, 65536]] = torch.inf
+        source[3] = torch.finfo(torch.float32).min
+        source[3, 9999] = -3.1e38
+        k = torch.tensor([65537, 20, 3, 65537], dtype=torch.int32)
+        p = torch.tensor([0.5, 1.0, 0.5, 0.5])
+        actual = apply_top_k_top_p_triton(source, k, p)
+        assert not actual.isnan().any()
+        assert actual[0].isfinite().sum().item() == 32768
+        assert actual[1].isfinite().sum().item() == 20
+        assert (actual[2] == 0).nonzero().flatten().tolist() == [14, 200]
+        assert actual[2].isneginf().sum().item() == 65535
+        assert actual[3].isfinite().nonzero().flatten().tolist() == [9999]
+
+    @pytest.mark.parametrize(
+        "top_k,top_p,winners",
+        [(6, None, 4), (2, None, 2), (None, 0.5, 2), (3, 0.5, 2)],
+    )
+    def test_positive_infinities_have_equal_sampleable_scores(
+        self, top_k, top_p, winners
+    ):
+        from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+        from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+
+        batch = 128
+        logits = torch.full((batch, 8192), 10.0)
+        ids = [2, 4, 4097, 8191]
+        logits[:, ids] = torch.inf
+        k = None if top_k is None else torch.full((batch,), top_k, dtype=torch.int32)
+        p = None if top_p is None else torch.full((batch,), top_p)
+        actual = apply_top_k_top_p(logits, k, p)
+        expected = torch.full_like(actual, -torch.inf)
+        expected[:, ids[:winners]] = 0
+        torch.testing.assert_close(actual, expected)
+        assert actual.softmax(-1).isfinite().all()
+
+        sampled = gumbel_sample(
+            actual,
+            torch.arange(batch, dtype=torch.int32),
+            torch.ones(batch),
+            torch.arange(batch, dtype=torch.int64),
+            torch.zeros(batch, dtype=torch.int64),
+            apply_temperature=False,
+            is_drafting=False,
+        )
+        assert sampled.unique().tolist() == ids[:winners]
+        scores = compute_topk_scores(actual, winners, sampled)
+        torch.testing.assert_close(
+            scores.logprobs, torch.full_like(scores.logprobs, 1 / winners).log()
+        )
+
+    def test_disabled_positive_infinity_row_is_unchanged(self):
+        source = torch.tensor([[0.0, torch.inf, 8.0], [0.0, 1.0, 2.0]])
+        assert apply_top_k_top_p(source, None, None) is source
+        actual = apply_top_k_top_p(
+            source.clone(), torch.tensor([3, 1], dtype=torch.int32), torch.ones(2)
+        )
+        torch.testing.assert_close(actual[0], source[0])
+        assert actual[1].isfinite().tolist() == [False, False, True]
+
+    @pytest.mark.parametrize("param", ["k", "p"])
+    def test_invalid_filter_vector_length(self, param):
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        with pytest.raises(ValueError, match="one value per row"):
+            apply_top_k_top_p_triton(
+                torch.zeros(2, 32),
+                torch.ones(1, dtype=torch.int32) if param == "k" else None,
+                torch.ones(1) if param == "p" else None,
+            )
+
+    @pytest.mark.parametrize(
+        "device,dtype", [("cpu", torch.float32), ("cuda", torch.bfloat16)]
+    )
+    def test_unsupported_logits_use_torch(self, device, dtype):
+        logits = torch.tensor([[0, 1, 2, 3]], device=device, dtype=dtype)
+        k = torch.tensor([2], device=device)
+        actual = apply_top_k_top_p(logits, k, None)
+        assert actual.tolist() == [[-torch.inf, -torch.inf, 2, 3]]
+
+    def test_single_token_vocab(self):
+        """The kernel does not compile for a vocab of 1: PyTorch takes it."""
+        source = torch.randn(4, 1, generator=self.generator)
+        k = torch.ones(4, dtype=torch.int32)
+        actual = apply_top_k_top_p(source.clone(), k, torch.full((4,), 0.9))
+        assert torch.equal(actual, source)
+
+    @pytest.mark.parametrize("max_vocab,kernel_calls", [(1 << 20, 1), (1000, 0)])
+    def test_sampler_dispatch(
+        self, max_vocab: int, kernel_calls: int, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Logits that the kernel cannot take (here: too large a vocab) go to the
+        PyTorch implementation."""
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        calls = []
+        real = tt.apply_top_k_top_p_triton
+
+        def spy(logits, k, p):
+            calls.append(logits.shape)
+            return real(logits, k, p)
+
+        monkeypatch.setattr(tt, "_MAX_VOCAB_SIZE", max_vocab)
+        monkeypatch.setattr(tt, "apply_top_k_top_p_triton", spy)
+        source = torch.randn(8, 32000, generator=self.generator)
+        k = torch.full((8,), 50, dtype=torch.int32)
+        actual = apply_top_k_top_p(source.clone(), k, None)
+        assert len(calls) == kernel_calls
+        _assert_exact_filter(source, actual, k, None)
+
+
+def _make_logits(kind: str, batch: int, vocab: int, gen: Generator) -> torch.Tensor:
+    if kind == "zipf":
+        base = -1.1 * torch.arange(1, vocab + 1, dtype=torch.float32).log()
+        return base[torch.rand(batch, vocab, generator=gen).argsort(dim=-1)]
+    if kind == "zeros":
+        return torch.zeros(batch, vocab)
+    logits = torch.randn(batch, vocab, generator=gen)
+    if kind == "tail":  # top-p 0.9995 cuts 16.7 nats below the max, past the 16
+        logits[:, :4] = 18.0
+    if kind == "huge":  # thinking-budget forcing, at a sampled position
+        logits[:, 0] = 1e9
+    if kind == "bias":  # logit_bias of +100: the k-th logit far below the max
+        logits[:, 0] += 100
+    if kind == "grammar":  # structured output: 50 to 257 allowed tokens per row
+        allowed = torch.randint(50, 258, (batch, 1), generator=gen)
+        rank = torch.rand(batch, vocab, generator=gen).argsort(-1).argsort(-1)
+        logits = logits.masked_fill(rank >= allowed, -float("inf"))
+    if kind == "neginf":
+        logits[:, 100:] = -float("inf")
+    return logits.bfloat16().float() if kind == "bf16" else logits
+
+
+def _make_param(kind, batch: int, vocab: int, gen: Generator, dtype: torch.dtype):
+    if kind is None:
+        return None
+    if kind == "max":  # one row's k is vocab - 1, the others' 20
+        value = torch.full((batch,), 20, dtype=dtype)
+        value[0] = vocab - 1
+        return value
+    if kind != "mixed":
+        return torch.full((batch,), kind, dtype=dtype)
+    if dtype == torch.int32:
+        value = torch.randint(1, 300, (batch,), generator=gen, dtype=dtype)
+        value[::3] = vocab
+    else:
+        value = torch.rand(batch, generator=gen) * 0.9 + 0.1
+        value[1::3] = 1.0
+    return value
+
+
+def _assert_exact_filter(
+    source: torch.Tensor,
+    actual: torch.Tensor,
+    k: torch.Tensor | None,
+    p: torch.Tensor | None,
+):
+    """Kept tokens are exactly the prefix of the (logit desc, index asc) order
+    that top-k, then top-p on the renormalized top-k mass, selects."""
+    vocab = source.shape[1]
+    order = source.argsort(dim=-1, descending=True, stable=True)
+    kept = actual.isfinite().gather(-1, order)
+    count = kept.sum(-1)
+    ranks = torch.arange(vocab, device=source.device)
+    assert torch.equal(kept, ranks < count[:, None]), "kept set is not a prefix"
+    assert torch.equal(actual[actual.isfinite()], source[actual.isfinite()])
+    finite = source.isfinite().sum(-1)
+    budget = finite if k is None else torch.minimum(k.long(), finite)
+    assert ((count <= budget) & ((count >= 1) | (finite == 0))).all()
+    if p is None:
+        assert torch.equal(count, budget)
+        return
+    values = source.gather(-1, order).double()
+    prefix = values.masked_fill(ranks >= budget[:, None], -float("inf"))
+    prefix = prefix.softmax(-1).cumsum(-1)
+    mass = prefix.gather(-1, (count - 1).clamp_min(0)[:, None]).squeeze(-1)
+    previous = prefix.gather(-1, (count - 2).clamp_min(0)[:, None]).squeeze(-1)
+    previous = torch.where(count <= 1, 0, previous)
+    target = p.double()
+    ok = torch.where(
+        p >= 1, count == budget, (mass >= target - 1e-7) & (previous <= target + 1e-7)
+    )
+    assert (ok | (finite == 0)).all(), "top-p cutoff outside the FP64 mass bounds"
+
+
+def _num_compiled(kernel) -> int:
+    return sum(len(cache[0]) for cache in kernel.device_caches.values())
 
 
 # =============================================================================

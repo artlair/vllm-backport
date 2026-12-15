@@ -241,6 +241,8 @@ class Request:
 
         # Used for streaming
         self.resumable = resumable
+        # Computed boundary of a completed turn before the next input was appended.
+        self.streaming_turn_start: int | None = None
         # None entry in the queue means finished.
         self.streaming_queue: deque[StreamingUpdate | None] | None = None
 

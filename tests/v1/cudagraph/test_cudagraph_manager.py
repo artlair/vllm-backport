@@ -22,6 +22,7 @@ from vllm.v1.worker.gpu import cudagraph_utils as gpu_cudagraph_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 
 pytestmark = pytest.mark.cpu_test
 
@@ -548,3 +549,34 @@ def test_dispatch_never_serves_a_batch_from_a_too_small_graph(
                 max_query_len=desc.max_query_len,
             )
             assert reached == desc
+
+
+@pytest.mark.parametrize("draft_width", [4, 5])
+def test_dspark_capture_matches_target_request_counts(monkeypatch, draft_width):
+    sizes = [5, 10, 15, 20, 30, 40, 60, 80]
+    target = _make_spec_decode_manager(
+        monkeypatch,
+        decode_query_len=5,
+        capture_sizes=sizes,
+        num_speculative_tokens=4,
+        max_num_seqs=16,
+    )
+    config = target.vllm_config
+    config.speculative_config = MagicMock()
+    config.speculative_config.uses_dynamic_speculative_decoding.return_value = False
+    draft = DFlashCudaGraphManager(
+        config,
+        torch.device("cpu"),
+        CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_len=draft_width,
+    )
+    draft._graphs_captured = True
+    for num_reqs in range(1, 17):
+        target_desc = target.dispatch(num_reqs, 5 * num_reqs, 5, num_active_loras=0)
+        desc = draft.dispatch(
+            num_reqs, draft_width * num_reqs, draft_width, num_active_loras=0
+        )
+        assert desc.cg_mode == CUDAGraphMode.FULL
+        assert desc.num_reqs == target_desc.num_reqs
+        assert desc.num_tokens == target_desc.num_reqs * draft_width
+    assert config.compilation_config.cudagraph_capture_sizes == sizes
