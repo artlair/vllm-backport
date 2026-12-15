@@ -658,22 +658,23 @@ def test_engram_lookup_reuses_jit_across_token_shapes(monkeypatch):
     launch = Mock(wraps=kernel.run)
     monkeypatch.setattr(kernel, "run", launch)
 
+    num_heads = layer.part_n_hash_cols
     cache_sizes = []
     for background in (False, True):
         grid = max(1, layer._num_sms // 2) if background else layer._num_sms
         # The fewest tokens whose rows fill the grid with 128-row tiles.
-        large = -(-128 * grid // 24)
+        large = -(-128 * grid // num_heads)
         for num_tokens in (1, 7, large - 1, large, 2 * large):
             stride = 2 if background else 1
             ids = torch.randint(
                 layer.part_num_embeddings,
-                (num_tokens, 24 * stride),
+                (num_tokens, num_heads * stride),
                 dtype=torch.int32,
                 device="cuda",
             )[:, ::stride]
             out = torch.empty(
                 num_tokens,
-                24,
+                num_heads,
                 layer.dim,
                 dtype=torch.bfloat16,
                 device="cuda",
@@ -687,9 +688,9 @@ def test_engram_lookup_reuses_jit_across_token_shapes(monkeypatch):
                 layer.vocab_end_idx,
             )
             assert torch.equal(out, reference)
-            args = launch.call_args.kwargs
+            launch_kwargs = launch.call_args.kwargs
             expected = (128, 8) if num_tokens >= large else (16, 4)
-            assert (args["BLOCK_R"], args["num_warps"]) == expected
+            assert (launch_kwargs["BLOCK_R"], launch_kwargs["num_warps"]) == expected
             cache_sizes.append(len(kernel_cache))
 
     # 16-row tiles, then 128-row tiles; the background grid adds neither.
