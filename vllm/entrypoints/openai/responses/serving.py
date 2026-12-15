@@ -796,6 +796,11 @@ class OpenAIServingResponses(GenerateBaseServing):
             if final_output.finish_reason == "length":
                 status = "incomplete"
 
+            # Replaying a finished stream starts a fresh parse. Restore the
+            # prompt so a continued answer stays outside the reasoning span.
+            if context.response_parser is not None:
+                context.response_parser.set_prompt_token_ids(final_res.prompt_token_ids)
+
             # TODO: Build final response items from the accumulated streaming
             # parser results instead of reparsing the complete output.
             output = self._make_response_output_items(
@@ -1350,8 +1355,11 @@ class OpenAIServingResponses(GenerateBaseServing):
                     yield event_data
             except GenerationError as e:
                 error_json = self._convert_generation_error_to_streaming_response(e)
+                adapter: TypeAdapter[StreamingResponsesResponse] = TypeAdapter(
+                    cast(Any, StreamingResponsesResponse)
+                )
                 yield _increment_sequence_number_and_return(
-                    TypeAdapter(StreamingResponsesResponse).validate_json(error_json)
+                    adapter.validate_json(error_json)
                 )
                 return
 

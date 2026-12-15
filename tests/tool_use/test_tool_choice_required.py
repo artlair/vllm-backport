@@ -693,6 +693,8 @@ def test_required_surrogate_pair_is_valid():
         r'[{"name":"stub","parameters":{},"parameters":"\ud800"}]',
         '[{"name":"stub","parameters":NaN}]',
         '[{"name":"stub","parameters":Infinity}]',
+        '[{"name":"stub","parameters":{}}] x',
+        "[] []",
         '[{"name":"stub","parameters":{}',
     ],
 )

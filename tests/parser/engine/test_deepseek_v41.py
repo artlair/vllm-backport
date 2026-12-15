@@ -661,18 +661,22 @@ def test_reused_reasoning_adapter_invalidates_streaming_count_on_new_prompt():
 @pytest.mark.parametrize("chunk_size", [1, 7, 10000])
 @pytest.mark.parametrize("dialect", ["deepseek_v32", "deepseek_v4", "deepseek_v41"])
 @pytest.mark.parametrize(
-    ("params", "expected"),
+    ("params", "expected", "string_attr"),
     [
-        ([("x", "first"), ("x", "second")], {"x": "first"}),
-        ([("input", '{"x":"abc"}')], {"x": "abc"}),
-        ([("arguments", '{"x":"abc"}')], {"x": "abc"}),
+        ([("x", "first"), ("x", "second")], {"x": "first"}, "true"),
+        ([("input", '{"x":"abc"}')], {"x": "abc"}, "true"),
+        ([("arguments", '{"x":"abc"}')], {"x": "abc"}, "true"),
+        ([("arguments", '{"x":"abc"}')], {"x": "abc"}, "false"),
         (
             [("arguments", '{"x":"abc"}'), ("x", "next")],
             {"arguments": '{"x":"abc"}', "x": "next"},
+            "true",
         ),
     ],
 )
-def test_dsml_irreversible_prefixes_match_batch(chunk_size, dialect, params, expected):
+def test_dsml_irreversible_prefixes_match_batch(
+    chunk_size, dialect, params, expected, string_attr
+):
     from vllm.parser.deepseek_v4 import DeepSeekV4Parser
     from vllm.parser.deepseek_v32 import DeepSeekV32Parser
 
@@ -683,7 +687,7 @@ def test_dsml_irreversible_prefixes_match_batch(chunk_size, dialect, params, exp
     }[dialect]
     marker = "｜DSML｜ " if dialect == "deepseek_v41" else "｜DSML｜"
     body = "".join(
-        f'<{marker}parameter name="{k}" string="true">{v}</{marker}parameter>'
+        f'<{marker}parameter name="{k}" string="{string_attr}">{v}</{marker}parameter>'
         for k, v in params
     )
     text = (
@@ -691,18 +695,7 @@ def test_dsml_irreversible_prefixes_match_batch(chunk_size, dialect, params, exp
         f"{body}\n</{marker}invoke>\n</{marker}{wrapper}>"
     )
     tokenizer, tokens = tokenizer_for(text, False)
-    tools = [
-        {
-            "type": "function",
-            "function": {
-                "name": "stub",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"x": {"type": "string"}},
-                },
-            },
-        }
-    ]
+    tools = [_string_tool("stub", "x")]
     parser = parser_cls(tokenizer, chat_template_kwargs={"thinking": False})
     stream = collect_output(
         replay_streaming(
@@ -744,3 +737,77 @@ def test_tool_choice_none_expires_after_stream(batch):
             "get_weather",
             "add",
         ]
+
+
+def test_delegating_late_prompt_enables_tool_parsing():
+    tokenizer, _ = tokenizer_for("OK" + CALLS, False)
+    parser = parser_for(tokenizer, {"thinking": False})
+    request = _test_request(tools=DUMMY_TOOLS)
+    parser.parse_delta("OK", [100, 101], request, None, finished=False)
+    delta = parser.parse_delta(CALLS, [], request, [55, 51], finished=True)
+    assert [call.function.name for call in delta.tool_calls] == ["get_weather", "add"]
+
+
+def _string_tool(name, key):
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "parameters": {"type": "object", "properties": {key: {"type": "string"}}},
+        },
+    }
+
+
+def _check_dsml_chunks(chunks, tools, expected):
+    text = "".join(chunks)
+    tokenizer, _ = tokenizer_for(text, False)
+    parser = DeepSeekV41Parser(tokenizer, chat_template_kwargs={"thinking": False})
+    tokens = list(enumerate(chunks, start=100))
+    stream = collect_output(
+        replay_streaming(
+            parser, tokens, chunk_size=1, tools=tools, finished_on_last=True
+        )
+    )
+    _, _, batch = parser.parse(text, _test_request(tools=tools), enable_auto_tools=True)
+    assert [json.loads(call["arguments"]) for call in stream.tool_calls] == expected
+    assert [json.loads(call.arguments) for call in batch] == expected
+
+
+@pytest.mark.parametrize("key", ["arguments", "input"])
+@pytest.mark.parametrize(
+    "value", ["1" * 4400, "[" * 10000 + "0" + "]" * 10000], ids=["integer", "depth"]
+)
+def test_unparsable_wrapper_retains_original_string(key, value):
+    wrapper = '{"x":' + value + "}"
+    chunks = [
+        '<｜DSML｜ calls>\n<｜DSML｜ invoke name="stub">\n',
+        f'<｜DSML｜ parameter name="{key}" string="true">'
+        f"{wrapper}</｜DSML｜ parameter>",
+        "\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+    ]
+    _check_dsml_chunks(chunks, [_string_tool("stub", "x")], [{key: wrapper}])
+
+
+def test_json_string_prefix_can_become_literal_before_parameter_closes():
+    chunks = [
+        '<｜DSML｜ calls>\n<｜DSML｜ invoke name="stub">\n',
+        '<｜DSML｜ parameter name="x" string="false">"hel>lo" ',
+        "world</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+    ]
+    _check_dsml_chunks(chunks, [_string_tool("stub", "x")], [{"x": '"hel>lo" world'}])
+
+
+def test_parallel_identical_dsml_arguments_use_each_slots_schema():
+    tools = [_string_tool("no_wrapper", "x"), _string_tool("has_wrapper", "arguments")]
+    value = '{"x":"a"}'
+    body = (
+        '<｜DSML｜ parameter name="arguments" string="true">'
+        f"{value}</｜DSML｜ parameter>"
+    )
+    chunks = ["<｜DSML｜ calls>\n"]
+    for name in ("no_wrapper", "has_wrapper"):
+        chunks.extend(
+            [f'<｜DSML｜ invoke name="{name}">\n', body, "\n</｜DSML｜ invoke>\n"]
+        )
+    chunks.append("</｜DSML｜ calls>")
+    _check_dsml_chunks(chunks, tools, [{"x": "a"}, {"arguments": value}])

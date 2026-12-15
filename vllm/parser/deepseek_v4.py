@@ -193,8 +193,12 @@ def _dsml_arg_converter(
             if open_param.is_str == "true":
                 params[open_param.name] = open_param.value
             else:
-                with contextlib.suppress(json.JSONDecodeError, ValueError):
-                    params[open_param.name] = json.loads(open_param.value)
+                with contextlib.suppress(ValueError, RecursionError):
+                    decoded = json.loads(open_param.value)
+                    # A later suffix can turn a quoted JSON string back into
+                    # literal text, including its quotes. Wait for the tag.
+                    if not isinstance(decoded, str):
+                        params[open_param.name] = decoded
 
     return json.dumps(params, ensure_ascii=False)
 
@@ -285,7 +289,7 @@ def _unwrap_wrapper_args(
         if isinstance(inner, str):
             try:
                 inner = json.loads(inner)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 return args_json
         if isinstance(inner, dict) and set(inner.keys()).issubset(allowed):
             return json.dumps(inner, ensure_ascii=False)

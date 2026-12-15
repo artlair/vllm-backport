@@ -1160,7 +1160,9 @@ class TestHarmonyPreambleStreaming:
             assert "response.output_item.done" in type_names
 
 
-def _make_simple_context_with_output(text, token_ids, response_parser=None):
+def _make_simple_context_with_output(
+    text, token_ids, response_parser=None, prompt_ids=None
+):
     """Create a SimpleContext with a RequestOutput containing the given text."""
     ctx = SimpleContext(response_parser=response_parser)
     completion = CompletionOutput(
@@ -1175,7 +1177,7 @@ def _make_simple_context_with_output(text, token_ids, response_parser=None):
     req_output = RequestOutput(
         request_id="req",
         prompt="hi",
-        prompt_token_ids=[7, 8],
+        prompt_token_ids=prompt_ids if prompt_ids is not None else [7, 8],
         prompt_logprobs=None,
         outputs=[completion],
         finished=False,
@@ -1209,6 +1211,36 @@ def _make_serving_instance_with_reasoning():
         reasoning_parser="qwen3",
     )
     return serving
+
+
+@pytest.mark.asyncio
+async def test_responses_replay_continued_answer_keeps_prompt():
+    from tests.parser.engine.test_deepseek_v41 import parser_for, tokenizer_for
+
+    serving = _make_serving_instance_with_reasoning()
+    tokenizer, _ = tokenizer_for("12", False)
+    parser = parser_for(tokenizer, {"thinking": True})
+    request = ResponsesRequest(input="hi", stream=True, include_reasoning=False)
+    prompt = [55, 50, 51, 98]  # assistant, empty reasoning, partial answer
+    ids = [100, 101]
+    context = _make_simple_context_with_output("12", ids, parser, prompt)
+    delta = parser.parse_delta("12", ids, request, prompt, finished=True)
+    assert delta.content == "12"
+
+    async def results():
+        yield context
+
+    response = await serving.responses_full_generator(
+        request=request,
+        sampling_params=SamplingParams(max_tokens=16),
+        result_generator=results(),
+        context=context,
+        model_name="test-model",
+        tokenizer=tokenizer,
+        request_metadata=RequestResponseMetadata(request_id="req"),
+    )
+    assert response.output[0].content[0].text == delta.content
+    assert response.usage.output_tokens_details.reasoning_tokens == 0
 
 
 def _identity_increment(event):

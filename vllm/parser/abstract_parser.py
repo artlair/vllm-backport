@@ -890,8 +890,10 @@ class DelegatingParser(Parser):
         self._initialize_history_tool_call_cnt(request)
         state = self._stream_state
         if not state.prompt_reasoning_checked:
-            state.prompt_reasoning_checked = True
             prompt = state.prompt_token_ids
+            state.prompt_reasoning_checked = (
+                self._reasoning_parser is None or prompt is not None
+            )
             if self._reasoning_parser is None or (
                 prompt is not None and self.is_reasoning_end(prompt)
             ):
