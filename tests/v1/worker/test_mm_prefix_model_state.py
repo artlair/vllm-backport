@@ -23,6 +23,9 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 WINDOW = 128
 BLOCK_SIZE = 64
+REQUIRES_CUDA = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"
+)
 
 
 def _state(first_rank, *, vision=True, model_clamp=False, device="cpu", **hf_kwargs):
@@ -58,8 +61,8 @@ def _state(first_rank, *, vision=True, model_clamp=False, device="cpu", **hf_kwa
 
 def _add(state, index, req_id, *positions):
     features = [
-        MultiModalFeatureSpec(None, "image", str(i), pos)
-        for i, pos in enumerate(positions)
+        MultiModalFeatureSpec(None, "image", str(feature_idx), pos)
+        for feature_idx, pos in enumerate(positions)
     ]
     if state.supports_mm_inputs:
         state.encoder_cache.add_request(req_id, features)
@@ -78,18 +81,24 @@ class _RangeBuilder:
 
 def _prepare(state, req_ids, query_len, *, context=0, builder=None):
     device = state.device
-    n = len(req_ids)
-    tokens = n * query_len
-    batch = InputBatch.make_dummy(n, tokens, InputBuffers(n, tokens, device))
+    num_reqs = len(req_ids)
+    num_tokens = num_reqs * query_len
+    batch = InputBatch.make_dummy(
+        num_reqs, num_tokens, InputBuffers(num_reqs, num_tokens, device)
+    )
     batch.req_ids = req_ids
     batch.is_prefilling_np.fill(True)
     batch.seq_lens += context
     batch.seq_lens_cpu_upper_bound += context
     blocks = (context + query_len + BLOCK_SIZE - 1) // BLOCK_SIZE
-    table = torch.arange(n * blocks, dtype=torch.int32, device=device).view(n, blocks)
-    slots = torch.arange(tokens, device=device).view(1, tokens) + context
+    table = torch.arange(num_reqs * blocks, dtype=torch.int32, device=device).view(
+        num_reqs, blocks
+    )
+    slots = torch.arange(num_tokens, device=device).view(1, num_tokens) + context
     group = Mock(layer_names=["swa"])
-    group.get_metadata_builder.return_value = builder or _RangeBuilder()
+    group.get_metadata_builder.return_value = (
+        builder if builder is not None else _RangeBuilder()
+    )
     metadata = state.prepare_attn(
         batch,
         CUDAGraphMode.NONE,
@@ -173,8 +182,12 @@ def test_model_level_clamp_retains_only_visual_ranges():
         mm_prefix_span_leading_pad_modulus=0,
     )
     features = [
-        MultiModalFeatureSpec(None, modality, modality, PlaceholderRange(i * 129, 129))
-        for i, modality in enumerate(("image", "audio", "video", "prompt_embeds"))
+        MultiModalFeatureSpec(
+            None, modality, modality, PlaceholderRange(feature_idx * 129, 129)
+        )
+        for feature_idx, modality in enumerate(
+            ("image", "audio", "video", "prompt_embeds")
+        )
     ]
     state.add_request(0, SimpleNamespace(req_id="mixed", mm_features=features))
     assert _prepare(state, ["mixed"], 516) == {0: [(0, 128), (258, 386)]}
@@ -202,7 +215,7 @@ def _swa_builder(state):
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@REQUIRES_CUDA
 @pytest.mark.parametrize("first_rank", [True, False])
 @pytest.mark.parametrize("length", [5, 274])
 @pytest.mark.parametrize("hf_kwargs", [{}, {"mm_prefix_span_leading_pad_modulus": 0}])
@@ -240,12 +253,7 @@ def test_v41_sparse_swa_sees_entire_image_on_each_pp_stage(
     "device",
     [
         pytest.param("cpu", marks=pytest.mark.cpu_test),
-        pytest.param(
-            "cuda",
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available(), reason="requires CUDA"
-            ),
-        ),
+        pytest.param("cuda", marks=REQUIRES_CUDA),
     ],
 )
 @pytest.mark.parametrize("first_rank", [True, False])
@@ -255,11 +263,15 @@ def test_swa_span_buffer_only_receives_scheduled_images(first_rank, device):
     # just one image with a leading pad at position zero.
     req_ids = ["a", "b", "c"]
     positions = [PlaceholderRange(0, 275)]
-    positions.extend(PlaceholderRange(1 + i * 274, 274) for i in range(1, 350))
-    for i, req_id in enumerate(req_ids):
-        _add(state, i, req_id, *positions)
+    positions.extend(
+        PlaceholderRange(1 + image_idx * 274, 274) for image_idx in range(1, 350)
+    )
+    for req_idx, req_id in enumerate(req_ids):
+        _add(state, req_idx, req_id, *positions)
     if device == "cpu":
-        assert _prepare(state, req_ids, 275) == {i: [(1, 274)] for i in range(3)}
+        assert _prepare(state, req_ids, 275) == {
+            req_idx: [(1, 274)] for req_idx in range(3)
+        }
         return
-    md = _prepare(state, req_ids, 275, builder=_swa_builder(state))
-    assert md.prefill_swa_lens.view(3, 275)[:, :2].tolist() == [[1, 275]] * 3
+    metadata = _prepare(state, req_ids, 275, builder=_swa_builder(state))
+    assert metadata.prefill_swa_lens.view(3, 275)[:, :2].tolist() == [[1, 275]] * 3

@@ -356,7 +356,7 @@ def compute_mm_prefix_ranges(
     leading_pad_modulus: int = 0,
 ) -> list[tuple[int, int]]:
     """Inclusive bidirectional ranges in one request's prompt coordinates."""
-    ranges = []
+    ranges: list[tuple[int, int]] = []
     for feature in mm_features:
         if feature.modality not in ("image", "video"):
             continue

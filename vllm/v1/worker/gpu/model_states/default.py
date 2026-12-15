@@ -64,6 +64,8 @@ class DefaultModelState(ModelState):
         # Every PP stage builds attention metadata. Only the first owns
         # the encoder cache, so keep the ranges with the request instead.
         self.mm_prefix_ranges: dict[str, list[tuple[int, int]]] | None = None
+        self.mm_prefix_max_span_len: int | None = None
+        self.mm_prefix_pad_modulus: int = 0
         if self.model_config.is_mm_prefix_lm:
             self.mm_prefix_ranges = {}
             hf_text_config = self.model_config.hf_text_config
@@ -223,18 +225,23 @@ class DefaultModelState(ModelState):
         req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
         if self.mm_prefix_ranges is not None:
             req_doc_ranges = {}
-            for i, req_id in enumerate(input_batch.req_ids):
+            for req_idx, req_id in enumerate(input_batch.req_ids):
                 spans = self.mm_prefix_ranges.get(req_id)
-                if not spans or not input_batch.num_scheduled_tokens[i]:
-                    req_doc_ranges[i] = []
+                num_scheduled = (
+                    int(input_batch.num_scheduled_tokens[req_idx]) if spans else 0
+                )
+                if not spans or not num_scheduled:
+                    req_doc_ranges[req_idx] = []
                     continue
                 # Sparse SWA budgets one span per scheduled token. Select
                 # intersecting spans but preserve their absolute endpoints.
                 # The CPU upper bound is exact for prefill, even in a ubatch.
-                stop = int(seq_lens_cpu_upper_bound[i])
-                start = stop - int(input_batch.num_scheduled_tokens[i])
-                req_doc_ranges[i] = [
-                    span for span in spans if span[0] < stop and span[1] >= start
+                stop = int(seq_lens_cpu_upper_bound[req_idx])
+                start = stop - num_scheduled
+                req_doc_ranges[req_idx] = [
+                    (span_start, span_end)
+                    for span_start, span_end in spans
+                    if span_start < stop and span_end >= start
                 ]
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
