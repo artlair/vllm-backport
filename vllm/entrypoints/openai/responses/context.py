@@ -183,6 +183,9 @@ class SimpleContext(ConversationContext):
             else None
         )
 
+        # Replay must use the same prompt as the first generated delta.
+        self.parser_prompt_token_ids: list[int] | None = None
+
         # Accumulated final output for streaming mode
         self._accumulated_text: str = ""
         self._accumulated_token_ids: list[int] = []
@@ -204,7 +207,14 @@ class SimpleContext(ConversationContext):
         self.last_output = output
         if not isinstance(output, RequestOutput):
             raise ValueError("SimpleContext only supports RequestOutput.")
-        self.num_prompt_tokens = len(output.prompt_token_ids or [])
+        if (
+            not self._accumulated_text
+            and not self._accumulated_token_ids
+            and output.prompt_token_ids is not None
+        ):
+            self.parser_prompt_token_ids = output.prompt_token_ids
+        if output.prompt_token_ids is not None:
+            self.num_prompt_tokens = len(output.prompt_token_ids)
         self.num_cached_tokens = output.num_cached_tokens or 0
         self.num_output_tokens += len(output.outputs[0].token_ids or [])
         if output.kv_transfer_params is not None:
@@ -220,6 +230,8 @@ class SimpleContext(ConversationContext):
             self._accumulated_logprobs.extend(delta_output.logprobs)
 
         if len(self.input_messages) == 0:
+            if self.response_parser is not None:
+                self.response_parser.set_prompt_token_ids(output.prompt_token_ids)
             output_prompt = output.prompt or ""
             output_prompt_token_ids = output.prompt_token_ids or []
             self.input_messages.append(
@@ -312,7 +324,13 @@ class ParsableContext(ConversationContext):
         self.enable_auto_tools = enable_auto_tools
 
         self.response_parser = response_parser or (
-            parser_cls(tokenizer, request.tools) if parser_cls is not None else None
+            parser_cls(
+                tokenizer,
+                request.tools,
+                chat_template_kwargs=request.chat_template_kwargs,
+            )
+            if parser_cls is not None
+            else None
         )
         self.parser_cls = parser_cls
         self.request = request
@@ -345,6 +363,7 @@ class ParsableContext(ConversationContext):
         self.finish_reason = completion.finish_reason
 
         if self.response_parser is not None:
+            self.response_parser.set_prompt_token_ids(output.prompt_token_ids)
             reasoning, content, tool_calls = self.response_parser.parse(
                 completion.text,
                 self.request,

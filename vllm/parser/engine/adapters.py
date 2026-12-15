@@ -62,11 +62,28 @@ class ParserEngineReasoningAdapter(ReasoningParser):
         finally:
             self._parser_engine.skip_tool_parsing = saved
 
+    def start_in_content(self) -> None:
+        """Start a closed prompt in CONTENT while still parsing later markup."""
+        self._parser_engine.initialize_streaming(initial_state=ParserState.CONTENT)
+
+    def pair_with_tools(self, tool_parser: ToolParser) -> bool:
+        """Forward tool payloads and report whether the two grammars differ."""
+        self._parser_engine._engine.forward_tool_payloads = True
+        return self._parser_engine_cls is not getattr(
+            tool_parser, "_parser_engine_cls", None
+        )
+
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
-        return self._parser_engine.is_reasoning_end(list(input_ids))
+        return self._parser_engine.is_reasoning_end(input_ids)
 
     def find_reasoning_end_offset(self, token_ids: Sequence[int]) -> int | None:
         return self._parser_engine.find_reasoning_end_offset(token_ids)
+
+    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int] | None) -> None:
+        self._streaming_count_valid = False
+        self._parser_engine.set_prompt_token_ids(prompt_token_ids)
+        if self._counting_parser_engine is not None:
+            self._counting_parser_engine.set_prompt_token_ids(prompt_token_ids)
 
     def adjust_initial_state_from_prompt(self, prompt_token_ids: Sequence[int]) -> None:
         self._parser_engine.adjust_initial_state_from_prompt(prompt_token_ids)
@@ -144,6 +161,9 @@ class ParserEngineReasoningAdapter(ReasoningParser):
             self._counting_parser_engine = self._parser_engine_cls(
                 self.model_tokenizer, **self._parser_engine_kwargs
             )  # type: ignore[call-arg]
+            self._counting_parser_engine._prompt_closes_reasoning = (
+                self._parser_engine._prompt_closes_reasoning
+            )
         self._counting_parser_engine._single_pass_parse(
             self.model_tokenizer.decode(token_ids), token_ids
         )

@@ -83,7 +83,19 @@ def vllm_topk_softplus_sqrt(
     routed_scaling_factor: float = 1.0,
     bias_vl: torch.Tensor | None = None,
     image_sentinel_lo: int = 0,
+    image_sentinel_count: int = 5,
 ) -> tuple[torch.Tensor, ...]:
+    # The native kernel has a fixed five-id interval. Preserve its ABI on
+    # older wheels by excluding neighboring text ids from the routing copy.
+    # V4.1 has no hash table, so only the image predicate uses these ids.
+    if image_sentinel_count not in (1, 5):
+        raise ValueError("Native image routing supports one or five sentinels")
+    if bias_vl is not None and image_sentinel_lo > 0 and image_sentinel_count == 1:
+        if hash_indices_table is not None or input_tokens is None:
+            raise ValueError(
+                "Single-sentinel routing requires token ids without a hash table"
+            )
+        input_tokens = input_tokens.masked_fill(input_tokens != image_sentinel_lo, 0)
     ops.topk_hash_softplus_sqrt(
         topk_weights,
         topk_indices,
@@ -128,6 +140,7 @@ def fused_topk_bias(
     routed_scaling_factor: float = 1.0,
     bias_vl: torch.Tensor | None = None,
     image_sentinel_lo: int = 0,
+    image_sentinel_count: int = 5,
 ):
     if (
         input_tokens is not None
@@ -137,7 +150,7 @@ def fused_topk_bias(
         input_tokens = input_tokens.to(dtype=hash_indices_table.dtype)
 
     if bias_vl is not None:
-        # Image tokens carry five consecutive in-vocab sentinel ids starting
+        # Image tokens carry consecutive in-vocab sentinel ids starting
         # at image_sentinel_lo and select experts with bias_vl instead of the
         # regular routing path. image_sentinel_lo == 0 disables this.
         assert input_tokens is not None, "bias_vl routing requires input_tokens"
@@ -173,6 +186,7 @@ def fused_topk_bias(
                 input_ids=input_tokens,
                 bias_vl=bias_vl,
                 image_sentinel_lo=image_sentinel_lo,
+                image_sentinel_count=image_sentinel_count,
             )
 
         M, _ = hidden_states.size()
@@ -226,6 +240,7 @@ def fused_topk_bias(
                 routed_scaling_factor,
                 bias_vl=bias_vl,
                 image_sentinel_lo=image_sentinel_lo,
+                image_sentinel_count=image_sentinel_count,
             )
         else:
             raise ValueError(f"Unsupported scoring function: {scoring_func}")
@@ -283,6 +298,7 @@ def fused_topk_bias(
             routed_scaling_factor,
             bias_vl=bias_vl,
             image_sentinel_lo=image_sentinel_lo,
+            image_sentinel_count=image_sentinel_count,
         )
 
     n_routed_experts = gating_output.shape[-1]
@@ -300,13 +316,14 @@ def fused_topk_bias(
         scores_for_choice = scores.view(-1, n_routed_experts)
     image_mask = None
     if bias_vl is not None and image_sentinel_lo > 0:
-        # Image tokens (five consecutive sentinel ids starting at
+        # Image tokens (consecutive sentinel ids starting at
         # image_sentinel_lo) select experts with bias_vl instead of
         # e_score_correction_bias / the hash table. Ids above the sentinel
         # block are regular special tokens and must not match.
         assert input_tokens is not None, "bias_vl routing requires input_tokens"
         image_mask = (
-            (input_tokens >= image_sentinel_lo) & (input_tokens < image_sentinel_lo + 5)
+            (input_tokens >= image_sentinel_lo)
+            & (input_tokens < image_sentinel_lo + image_sentinel_count)
         ).unsqueeze(-1)
         text_bias = (
             e_score_correction_bias
@@ -365,6 +382,7 @@ class FusedTopKBiasRouter(BaseRouter):
         shared_expert_weight: float = 1.0,
         bias_vl: torch.Tensor | None = None,
         image_sentinel_lo: int = 0,
+        image_sentinel_count: int = 5,
     ):
         super().__init__(
             top_k=top_k,
@@ -376,12 +394,19 @@ class FusedTopKBiasRouter(BaseRouter):
         self.scoring_func = scoring_func
         self.routed_scaling_factor = routed_scaling_factor
         self.scoring_func = scoring_func
+        if (
+            image_sentinel_lo
+            and image_sentinel_count == 1
+            and hash_indices_table is not None
+        ):
+            raise ValueError("Single-sentinel vision routing cannot use a hash table")
         self._hash_indices_table = hash_indices_table
-        # Vision bias: image sentinel tokens (five consecutive in-vocab ids
+        # Vision bias: image sentinel tokens (consecutive in-vocab ids
         # starting at image_sentinel_lo) select experts with bias_vl instead
         # of e_score_correction_bias / the hash table.
         self.bias_vl = bias_vl
         self.image_sentinel_lo = image_sentinel_lo
+        self.image_sentinel_count = image_sentinel_count
         # Fused shared experts: append constant slots (ids immediately after
         # the routed experts, [global, global+n)) routed to by every token at
         # ``shared_expert_weight``, AFTER the routed top-k is renormalized.
@@ -423,6 +448,7 @@ class FusedTopKBiasRouter(BaseRouter):
             routed_scaling_factor=self.routed_scaling_factor,
             bias_vl=self.bias_vl.data if self.bias_vl is not None else None,
             image_sentinel_lo=self.image_sentinel_lo,
+            image_sentinel_count=self.image_sentinel_count,
         )
 
         if self.num_fused_shared_experts > 0:

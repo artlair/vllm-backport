@@ -30,6 +30,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionToolsParam,
 )
 from vllm.logger import init_logger
+from vllm.utils.jsontree import decode_tool_arguments
 
 Tool: TypeAlias = ChatCompletionToolsParam | ResponsesTool
 
@@ -146,20 +147,6 @@ def is_complete_json(input_str: str) -> bool:
         json.loads(input_str)
         return True
     except JSONDecodeError:
-        return False
-
-
-def _is_json_finite(obj: Any) -> bool:
-    """Whether *obj* can be serialized to valid JSON.
-
-    ``json.dumps(..., allow_nan=False)`` raises ``ValueError`` on any
-    non-finite float (``inf``/``-inf``/``nan``) anywhere in the value, so this
-    detects non-finite floats nested inside parsed lists/dicts too.
-    """
-    try:
-        json.dumps(obj, allow_nan=False)
-        return True
-    except (ValueError, TypeError):
         return False
 
 
@@ -1159,26 +1146,14 @@ def coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
                 return False
             continue
         if candidate_type in ("object", "array"):
-            try:
-                parsed = json.loads(value)
-            except (json.JSONDecodeError, ValueError, TypeError):
-                continue
-            if _is_json_finite(parsed):
-                return parsed
-            # Non-finite floats (e.g. "[1e999]" -> [inf]) cannot be
-            # serialized back to valid JSON; preserve the raw string.
-            continue
+            # Both container types and the fallback use the same decoder.
+            break
 
     try:
-        parsed = json.loads(value)
-    except (json.JSONDecodeError, ValueError):
+        return decode_tool_arguments(value)
+    except (ValueError, TypeError):
+        # Preserve literal text if decoding or materialization is unsafe.
         return value
-    # Reject non-finite results (e.g. json.loads("1e999") -> inf, or nested
-    # inf/nan inside a parsed list/dict) which json.dumps would render as
-    # invalid JSON (Infinity/NaN). Preserve the raw string instead.
-    if not _is_json_finite(parsed):
-        return value
-    return parsed
 
 
 def compute_tool_delta(

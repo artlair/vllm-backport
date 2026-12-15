@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DeepSeek V4 parser: ``<think>``/``</think>``
+"""DeepSeek V4 parser: `<think>`/`</think>`
 reasoning plus DSML tool calls in a single state machine.
 
 DeepSeek V4 output format::
@@ -18,9 +18,9 @@ DeepSeek V4 output format::
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import regex as re
@@ -28,11 +28,13 @@ import regex as re
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import (
+    ArgValueExtender,
     ParserEngineConfig,
     ParserState,
     Transition,
 )
 from vllm.tool_parsers.utils import find_tool_properties
+from vllm.utils.jsontree import decode_tool_arguments
 
 if TYPE_CHECKING:
     from vllm.tokenizers import TokenizerLike
@@ -59,58 +61,193 @@ DSML_TOOL_START_VARIANTS: tuple[str, ...] = (
     f"<{_DSML}tool>",
 )
 
-_ESCAPED_DSML = re.escape(_DSML)
-_PARAM_RE = re.compile(
-    rf'<{_ESCAPED_DSML}parameter\s+name="([^"]+)"\s+string="(true|false)">'
-    rf"(.*?)"
-    rf"(?:</{_ESCAPED_DSML}parameter>|(?=<{_ESCAPED_DSML}parameter\s+name=))",
-    re.DOTALL,
-)
-_PARTIAL_PARAM_RE = re.compile(
-    rf'<{_ESCAPED_DSML}parameter\s+name="([^"]+)"\s+string="(true|false)">'
-    rf"(.*)$",
-    re.DOTALL,
-)
+
+def _param_patterns(
+    param_start_re: str, param_close_re: str
+) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """Complete and trailing-partial parameter regexes for one DSML dialect.
+
+    The `string` attribute is optional: the model sometimes omits it, and
+    dropping such a parameter hands the client a tool call with no arguments.
+    The trailing-partial regex captures the open value up to the end of the
+    text; `_match_open_param` holds back an unfinished next parameter tag
+    so a streamed string value never includes it.
+    """
+    head = rf'{param_start_re}\s+name="([^"]+)"(?:\s+string="([^"]*)")?\s*>'
+    return (
+        re.compile(
+            rf"{head}(.*?)(?:{param_close_re}|(?={param_start_re}\s+name=))",
+            re.DOTALL,
+        ),
+        re.compile(rf"{head}(.*)\Z", re.DOTALL),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _DsmlParamDialect:
+    """Parameter regexes and tag prefixes for one DSML dialect."""
+
+    param_re: re.Pattern[str]
+    partial_param_re: re.Pattern[str]
+    param_start: str
+    param_close: str
+
+    @classmethod
+    def from_tags(cls, param_start: str, param_close: str) -> _DsmlParamDialect:
+        param_re, partial_param_re = _param_patterns(
+            re.escape(param_start), re.escape(param_close)
+        )
+        return cls(
+            param_re=param_re,
+            partial_param_re=partial_param_re,
+            param_start=param_start,
+            param_close=param_close,
+        )
+
+    @classmethod
+    def from_patterns(
+        cls,
+        param_start_re: str,
+        param_close_re: str,
+        *,
+        param_start: str,
+        param_close: str,
+    ) -> _DsmlParamDialect:
+        param_re, partial_param_re = _param_patterns(param_start_re, param_close_re)
+        return cls(
+            param_re=param_re,
+            partial_param_re=partial_param_re,
+            param_start=param_start,
+            param_close=param_close,
+        )
+
+
+_V4_PARAM_DIALECT = _DsmlParamDialect.from_tags(DSML_PARAM_START, DSML_PARAM_CLOSE)
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenParam:
+    """Trailing open DSML parameter captured during streaming."""
+
+    name: str
+    is_str: str | None
+    value: str
+    held_back: bool
+
+
+def _pending_tag(text: str, dialect: _DsmlParamDialect) -> str:
+    """Keep a partial delimiter flushed by the lexer across a token-id match."""
+    start = text.rfind("<", text.rfind(">") + 1)
+    if start >= 0:
+        fragment = text[start:]
+        for tag in (dialect.param_start, dialect.param_close):
+            if tag.startswith(fragment) or fragment.startswith(tag):
+                return fragment
+    return ""
+
+
+def _match_open_param(
+    raw_args: str, pos: int, dialect: _DsmlParamDialect
+) -> _OpenParam | None:
+    """Return the trailing open param, cutting any unfinished next parameter tag."""
+    pm = dialect.partial_param_re.search(raw_args, pos)
+    if pm is None:
+        return None
+    value = pm.group(3)
+    pending = _pending_tag(value, dialect)
+    if pending:
+        return _OpenParam(
+            pm.group(1), pm.group(2), value[: -len(pending)], held_back=True
+        )
+    return _OpenParam(pm.group(1), pm.group(2), value, held_back=False)
 
 
 def _dsml_arg_converter(
     raw_args: str,
     partial: bool,
     *,
-    param_re: re.Pattern = _PARAM_RE,
-    partial_param_re: re.Pattern = _PARTIAL_PARAM_RE,
+    dialect: _DsmlParamDialect = _V4_PARAM_DIALECT,
 ) -> str:
     params: dict[str, object] = {}
 
     last_end = 0
-    for m in param_re.finditer(raw_args):
+    # A missing ``string`` attribute is treated like ``string="false"``: try
+    # JSON, fall back to the literal text.
+    for m in dialect.param_re.finditer(raw_args):
         name, is_str, value = m.group(1), m.group(2), m.group(3)
+        last_end = m.end()
+        # Earlier values may already have reached the stream.
+        if name in params:
+            continue
         if is_str == "true":
             params[name] = value
         else:
             try:
-                params[name] = json.loads(value)
-            except (json.JSONDecodeError, ValueError):
+                params[name] = decode_tool_arguments(value)
+            except ValueError:
                 params[name] = value
-        last_end = m.end()
 
     if partial:
-        pm = partial_param_re.search(raw_args, last_end)
-        if pm:
-            name, is_str, value = pm.group(1), pm.group(2), pm.group(3)
-            if is_str == "true":
-                params[name] = value
-            else:
-                with contextlib.suppress(json.JSONDecodeError, ValueError):
-                    params[name] = json.loads(value)
+        open_param = _match_open_param(raw_args, last_end, dialect)
+        # Only literal strings have a stable prefix. Even a valid JSON
+        # number can change its spelling under schema coercion as it grows.
+        if (
+            open_param is not None
+            and open_param.name not in params
+            and open_param.is_str == "true"
+        ):
+            params[open_param.name] = open_param.value
 
     return json.dumps(params, ensure_ascii=False)
+
+
+@dataclass(slots=True)
+class _DsmlValueExtender:
+    """Incremental extender for a trailing open DSML parameter value."""
+
+    dialect: _DsmlParamDialect
+    streams: bool
+    tail: str = ""
+
+    def __call__(self, delta: str) -> str | None:
+        text = self.tail + delta
+        if self.dialect.param_start in text or self.dialect.param_close in text:
+            return None
+        self.tail = _pending_tag(text, self.dialect)
+        if not self.streams:
+            return ""
+        confirmed = text[: -len(self.tail)] if self.tail else text
+        return json.dumps(confirmed, ensure_ascii=False)[1:-1]
+
+
+def _dsml_arg_value_extender(
+    raw_args: str,
+    *,
+    dialect: _DsmlParamDialect = _V4_PARAM_DIALECT,
+) -> ArgValueExtender | None:
+    # ``arg_structural_chars`` skips every delta without ``>``, so a long
+    # string value would wait for its closing tag. Extend the open trailing
+    # value instead. Hold every nonliteral until the closing tag. Keep a
+    # tail because the lexer can flush a partial tag as text across deltas.
+    names = set()
+    last_end = 0
+    for m in dialect.param_re.finditer(raw_args):
+        names.add(m.group(1))
+        last_end = m.end()
+    open_param = _match_open_param(raw_args, last_end, dialect)
+    if open_param is None:
+        return None
+    if open_param.name in names or open_param.held_back:
+        return None
+    return _DsmlValueExtender(dialect=dialect, streams=open_param.is_str == "true")
 
 
 def _unwrap_wrapper_args(
     args_json: str,
     tools: list[Tool] | None,
     func_name: str | None,
+    *,
+    partial: bool = False,
 ) -> str:
     if not tools or not func_name:
         return args_json
@@ -127,11 +264,15 @@ def _unwrap_wrapper_args(
     for wrapper in ("arguments", "input"):
         if set(args.keys()) != {wrapper} or wrapper in allowed:
             continue
+        # A lone wrapper can still become a JSON object or acquire a
+        # sibling parameter. Neither representation is safe to emit yet.
+        if partial:
+            return ""
         inner = args[wrapper]
         if isinstance(inner, str):
             try:
-                inner = json.loads(inner)
-            except json.JSONDecodeError:
+                inner = decode_tool_arguments(inner)
+            except ValueError:
                 return args_json
         if isinstance(inner, dict) and set(inner.keys()).issubset(allowed):
             return json.dumps(inner, ensure_ascii=False)
@@ -186,9 +327,11 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
                 ParserState.TOOL_PREAMBLE,
                 (EventType.REASONING_END,),
             ),
+            # Hand off to the tool adapter even when the engine began
+            # in CONTENT without seeing a reasoning block.
             (ParserState.CONTENT, "TOOL_START"): Transition(
                 ParserState.TOOL_PREAMBLE,
-                (),
+                (EventType.REASONING_END,),
             ),
             # Orphan invoke: at long context the model may omit the
             # <｜DSML｜tool_calls> wrapper and emit the invoke directly.
@@ -197,7 +340,7 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
             # Only names the request declared are accepted.
             (ParserState.CONTENT, "INVOKE_PREFIX"): Transition(
                 ParserState.TOOL_NAME,
-                (EventType.TOOL_CALL_START,),
+                (EventType.REASONING_END, EventType.TOOL_CALL_START),
                 validate_tool_name=True,
             ),
             # V3.2-style function_calls wrapper is foreign to V4: pass
@@ -215,7 +358,7 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
             # parsing for the rest of the response.
             (ParserState.FOREIGN_BLOCK, "TOOL_START"): Transition(
                 ParserState.TOOL_PREAMBLE,
-                (),
+                (EventType.REASONING_END,),
             ),
             (ParserState.TOOL_PREAMBLE, "INVOKE_PREFIX"): Transition(
                 ParserState.TOOL_NAME,
@@ -258,12 +401,25 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
         },
         arg_converter=_dsml_arg_converter,
         arg_structural_chars=frozenset(">"),
+        arg_value_extender=_dsml_arg_value_extender,
         strip_content_whitespace_with_tools=False,
         tool_args_json=False,
     )
 
 
-class DeepSeekV4Parser(ParserEngine):
+class _DsmlParser(ParserEngine):
+    def _fix_arg_types(
+        self, args_json: str, func_name: str, *, partial: bool = False
+    ) -> str:
+        # Use the slot's function name even when parallel calls have identical
+        # arguments and their schemas disagree about wrapper keys.
+        unwrapped = _unwrap_wrapper_args(
+            args_json, self._tools, func_name, partial=partial
+        )
+        return super()._fix_arg_types(unwrapped, func_name) if unwrapped else ""
+
+
+class DeepSeekV4Parser(_DsmlParser):
     parser_config = staticmethod(deepseek_v4_config)
 
     def __init__(
@@ -278,7 +434,10 @@ class DeepSeekV4Parser(ParserEngine):
         # A parser default that disagrees with the template leaves the state
         # machine in CONTENT while the model is inside an open <think> block,
         # so reasoning streams out as content.
-        if "thinking" in chat_kwargs or "enable_thinking" in chat_kwargs:
+        if (
+            chat_kwargs.get("thinking") is not None
+            or chat_kwargs.get("enable_thinking") is not None
+        ):
             thinking = bool(
                 chat_kwargs.get("thinking") or chat_kwargs.get("enable_thinking")
             )
@@ -291,13 +450,3 @@ class DeepSeekV4Parser(ParserEngine):
             parser_engine_config=self.parser_config(thinking=thinking),
             **kwargs,
         )
-        self._arg_converter = self._convert_args
-
-    def _convert_args(self, raw_args: str, partial: bool) -> str:
-        converter = self.parser_engine_config.arg_converter
-        assert converter is not None
-        result = converter(raw_args, partial)
-        if not self._tools:
-            return result
-        func_name = next((s.name for s in self._tool_slots if s.args == raw_args), None)
-        return _unwrap_wrapper_args(result, self._tools, func_name)

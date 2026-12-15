@@ -169,6 +169,7 @@ class StreamingParserEngine:
         )
 
         self.skip_tool_parsing = False
+        self.forward_tool_payloads = False
         self.skip_reasoning_parsing = False
         # Function names declared by the request, or None when unknown.
         # Consulted only by transitions with ``validate_tool_name``;
@@ -442,7 +443,12 @@ class StreamingParserEngine:
                 self._in_skipped_tool_span = False
             return self._emit_for_state(value, token_count)
 
-        if self.skip_reasoning_parsing and terminal in self._reasoning_markup_terminals:
+        # When forwarding a call to a separate tool parser, reasoning tags
+        # inside its payload are data, including in the opener's own delta.
+        if terminal in self._reasoning_markup_terminals and (
+            self.skip_reasoning_parsing
+            or (self.forward_tool_payloads and self._in_skipped_tool_span)
+        ):
             return self._emit_for_state(value, token_count)
 
         if self.skip_tool_parsing and terminal in self._tool_terminals:

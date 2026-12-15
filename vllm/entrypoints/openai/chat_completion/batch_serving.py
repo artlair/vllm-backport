@@ -265,6 +265,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                     logprobs = None
 
                 if parser is not None:
+                    parser.set_prompt_token_ids(final_res.prompt_token_ids)
                     reasoning, content, _ = parser.parse(
                         output.text,
                         request=request,  # type: ignore[arg-type]

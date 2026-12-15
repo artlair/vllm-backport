@@ -447,6 +447,10 @@ class OpenAIServingChat(GenerateBaseServing):
         """
         return message
 
+    def _tool_call_finish_reason(self, finish_reason: str | None) -> str:
+        """How this API reports the end of an auto or required tool call."""
+        return "tool_calls"
+
     async def chat_completion_stream_generator(
         self,
         request: ChatCompletionRequest,
@@ -512,11 +516,15 @@ class OpenAIServingChat(GenerateBaseServing):
         )
 
         last_res: RequestOutput | None = None
+        # Parallel sampling can return only a subset of choices in prefill.
+        # Every choice shares the same prompt, even if its first delta is late.
+        prompt_ids: list[int] | None = None
         try:
             async for res in result_generator:
                 last_res = res
                 if res.prompt_token_ids is not None:
-                    num_prompt_tokens = len(res.prompt_token_ids)
+                    prompt_ids = res.prompt_token_ids
+                    num_prompt_tokens = len(prompt_ids)
                     if res.encoder_prompt_token_ids is not None:
                         num_prompt_tokens += len(res.encoder_prompt_token_ids)
 
@@ -647,7 +655,6 @@ class OpenAIServingChat(GenerateBaseServing):
                         and not output.token_ids
                         and not previous_num_tokens[i]
                     ):
-                        # Chunked prefill case, don't return empty chunks
                         continue
 
                     delta_message: DeltaMessage | None
@@ -657,7 +664,7 @@ class OpenAIServingChat(GenerateBaseServing):
                             delta_text=delta_text,
                             delta_token_ids=as_list(output.token_ids),
                             request=request,
-                            prompt_token_ids=res.prompt_token_ids,
+                            prompt_token_ids=prompt_ids,
                             finished=output.finish_reason is not None,
                         )
                         if delta_message is not None and delta_message.tool_calls:
@@ -757,7 +764,9 @@ class OpenAIServingChat(GenerateBaseServing):
                         # "tool_calls" for "auto" or "required" tool calls,
                         # and "stop" for named tool calls.
                         if tools_streamed[i] and not tool_choice_function_name:
-                            finish_reason_ = "tool_calls"
+                            finish_reason_ = self._tool_call_finish_reason(
+                                output.finish_reason
+                            )
                         else:
                             finish_reason_ = (
                                 output.finish_reason if output.finish_reason else "stop"
@@ -967,6 +976,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 logprobs = None
 
             if parser is not None:
+                parser.set_prompt_token_ids(final_res.prompt_token_ids)
                 reasoning, content, tool_calls = parser.parse(
                     output.text,
                     request,
@@ -1084,7 +1094,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 index=output.index,
                 message=message,
                 logprobs=logprobs,
-                finish_reason="tool_calls"
+                finish_reason=self._tool_call_finish_reason(output.finish_reason)
                 if is_finish_reason_tool_calls
                 else output.finish_reason
                 if output.finish_reason

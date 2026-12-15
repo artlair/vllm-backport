@@ -17,7 +17,10 @@ models because:
 
 import pytest
 
-from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    BatchChatCompletionRequest,
+    ChatCompletionRequest,
+)
 
 
 def _make_tool_call(tc_id: str, name: str, args: str) -> dict:
@@ -148,3 +151,88 @@ def test_multiple_tool_calls_materialised(num_tool_calls: int):
     # Verify after model_dump_json too
     _ = req.model_dump_json()
     assert len(assistant_msg.get("tool_calls", [])) == num_tool_calls
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"arguments": None},
+        {"arguments": ""},
+        {"arguments": "null"},
+        {"arguments": '""'},
+        {"arguments": ' { "x": 1.20e3 } '},
+    ],
+)
+def test_assistant_tool_arguments_before_validation(fields):
+    import copy
+    import json
+
+    call = {"type": "function", "id": "id", "function": {"name": "time", **fields}}
+    body = {
+        "model": "test-model",
+        "tools": [{"type": "function", "function": {"name": "time"}}],
+        "messages": [
+            {"role": "assistant", "tool_calls": [call], "reasoning_content": "plan"}
+        ],
+    }
+    original = copy.deepcopy(body)
+    expected = fields.get("arguments")
+    for request in (
+        ChatCompletionRequest.model_validate(body),
+        ChatCompletionRequest.model_validate_json(json.dumps(original)),
+    ):
+        msg = request.messages[0]
+        assert msg["tool_calls"][0]["function"]["arguments"] == (
+            "{}" if expected is None else expected
+        )
+        assert msg["reasoning"] == "plan"
+        assert request.tool_choice == "auto"
+    assert body == original
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"id": "call", "type": "function", "function": {"arguments": None}},
+        {"id": "call", "type": "function", "function": None},
+        {
+            "id": "call",
+            "type": "function",
+            "function": {"name": "stub", "arguments": []},
+        },
+        {"id": "call", "type": "invalid", "function": {"name": "stub"}},
+    ],
+)
+def test_invalid_tool_calls_still_fail_validation(call):
+    with pytest.raises(ValueError):
+        _make_request([{"role": "assistant", "tool_calls": [call]}])
+
+
+@pytest.mark.parametrize("invalid", [123, True, "", {}, {"name": "stub"}])
+@pytest.mark.parametrize("batch", [True, False])
+def test_invalid_tool_calls_container_fails_during_validation(invalid, batch):
+    from pydantic import ValidationError
+
+    messages = [{"role": "assistant", "tool_calls": invalid}]
+    with pytest.raises(ValidationError, match="tool_calls"):
+        if batch:
+            BatchChatCompletionRequest(model="test", messages=[messages])
+        else:
+            _make_request(messages)
+
+
+@pytest.mark.parametrize("fields", [{}, {"arguments": None}, {"arguments": "null"}])
+def test_batch_history_normalizes_before_validation_and_survives_fanout(fields):
+    call = {"type": "function", "id": "c1", "function": {"name": "stub", **fields}}
+    msg = {"role": "assistant", "tool_calls": [call]}
+    batch = BatchChatCompletionRequest(
+        model="test", messages=[[msg], [{**msg, "tool_calls": iter([call])}]]
+    )
+    batch.model_dump_json()
+    for conversation in batch.messages:
+        chat = batch.to_chat_completion_request(conversation)
+        assert chat.messages[0]["tool_calls"][0]["function"]["arguments"] == (
+            fields.get("arguments") or "{}"
+        )
+    assert call["function"] == {"name": "stub", **fields}

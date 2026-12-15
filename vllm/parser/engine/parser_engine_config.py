@@ -24,6 +24,10 @@ from functools import cached_property
 
 from vllm.parser.engine.events import EventType
 
+# Maps a raw argument delta to the JSON text it appends to the open trailing
+# value, or returns None when the delta may change anything else.
+ArgValueExtender = Callable[[str], str | None]
+
 
 class ParserState(Enum):
     CONTENT = auto()
@@ -90,6 +94,16 @@ class ParserEngineConfig:
 
     arg_structural_chars: frozenset[str] | None = None
 
+    # After conversion, an extender can consume further deltas of an open
+    # value without re-parsing all arguments. For a streamable trailing string
+    # it must return exactly the escaped JSON fragment to append. In hold mode
+    # its output is ignored, e.g. for a dropped non-JSON value or an empty
+    # or divergent safe prefix. Returning None requests reconversion even
+    # before a closing tag. The lexer can flush a partial delimiter as text
+    # before a token-id terminal, so extenders must hold ambiguous suffixes.
+    # Requires arg_converter and stream_arg_deltas.
+    arg_value_extender: Callable[[str], ArgValueExtender | None] | None = None
+
     # Special tokens exempt from auto-drop but not state-machine terminals.
     preserve_tokens: frozenset[str] = field(default_factory=frozenset)
 
@@ -108,6 +122,15 @@ class ParserEngineConfig:
 
     # Reject tool calls whose names are absent from the request tools.
     validate_tool_names: bool = False
+
+    def __post_init__(self) -> None:
+        if self.arg_value_extender is not None and (
+            self.arg_converter is None or not self.stream_arg_deltas
+        ):
+            raise ValueError(
+                f"{self.name}: arg_value_extender requires arg_converter "
+                "and stream_arg_deltas=True"
+            )
 
     def terminal_literal(self, name: str) -> str | None:
         """Canonical spelling of terminal *name*, or ``None`` if undeclared."""

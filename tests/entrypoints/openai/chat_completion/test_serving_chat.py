@@ -2445,3 +2445,54 @@ def test_make_request_with_harmony_reuses_kv_transfer_prompt_token_ids():
     assert engine_input["prompt_token_ids"] == [10, 20, 30]
     # The reuse key is consumed and other kv_transfer_params are preserved.
     assert request.kv_transfer_params == {"do_remote_prefill": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefill_index,n", [(0, 1), (0, 2), (1, 2)])
+@pytest.mark.parametrize("include_reasoning", [False, True])
+async def test_chat_keeps_prompt_ids_from_empty_prefill(
+    prefill_index, n, include_reasoning
+):
+    from tests.parser.engine.test_deepseek_v41 import tokenizer_for
+    from vllm.parser.parser_manager import ParserManager
+
+    serving = _build_minimal_metrics_serving_chat(False)
+    serving.model_config = MagicMock()
+    serving.parser_cls = ParserManager.get_parser(reasoning_parser_name="deepseek_v41")
+    tokenizer, _ = tokenizer_for("Hello", False)
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "Test"}],
+        stream=True,
+        include_reasoning=include_reasoning,
+        n=n,
+    )
+    prefill = _make_metrics_request_output(token_ids=())
+    prefill.outputs[0].index = prefill_index
+    prefill.prompt_token_ids = [55, 51]
+    prefill.outputs[0].text = ""
+    prefill.outputs[0].finish_reason = None
+    prefill.finished = False
+    answers = [_make_metrics_request_output() for _ in range(n)]
+    for index, answer in enumerate(answers):
+        answer.outputs[0].index = index
+        answer.prompt_token_ids = None
+    stream = serving.chat_completion_stream_generator(
+        request,
+        _stream_request_outputs(prefill, *answers),
+        "req",
+        "test",
+        conversation=request.messages,
+        tokenizer=tokenizer,
+        request_metadata=RequestResponseMetadata(request_id="req"),
+        chat_template_kwargs={"thinking": True},
+    )
+    chunks = [
+        json.loads(line[6:]) async for line in stream if line.strip() != "data: [DONE]"
+    ]
+    contents = [""] * n
+    for chunk in chunks:
+        for choice in chunk["choices"]:
+            assert not choice["delta"].get("reasoning")
+            contents[choice["index"]] += choice["delta"].get("content") or ""
+    assert contents == ["Hello"] * n

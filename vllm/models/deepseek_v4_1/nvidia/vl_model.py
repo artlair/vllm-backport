@@ -38,22 +38,22 @@ from vllm.model_executor.models.vision import is_vit_use_data_parallel
 from vllm.models.deepseek_v4.common.vision import (
     DeepseekV4Aligner,
     DeepseekV4ViT,
+    encode_images,
     run_dp_sharded_vision_tower,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from ..common.mm_preprocess import (
     IMAGE,
     IMAGE_END,
     IMAGE_NEW_LINE,
-    IMAGE_PAD_ID,
     IMAGE_PLACEHOLDER,
-    IMAGE_SENTINEL_BASE_ID,
-    IMAGE_START,
     DeepseekV4VLDummyInputsBuilder,
     DeepseekV4VLMultiModalProcessor,
     DeepseekV4VLProcessingInfo,
+    num_image_tokens,
 )
 from .model import (
     DeepseekV41LLMForCausalLM,
@@ -112,6 +112,24 @@ def _make_deepseek_v4_vl_weights_mapper(
     )
 
 
+def stream_language_model_first(
+    weights: Iterable[tuple[str, torch.Tensor]],
+) -> Iterable[tuple[str, torch.Tensor]]:
+    """Yield ``language_model.*`` weights as they arrive, then the rest.
+
+    Keeps the language model's weights in one contiguous group without
+    materializing the stream. Deferred weights are cloned so they do not keep
+    the loader's per-shard storage alive until the end of the load.
+    """
+    rest = []
+    for name, tensor in weights:
+        if name.startswith("language_model."):
+            yield name, tensor
+        else:
+            rest.append((name, tensor.clone()))
+    yield from rest
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     DeepseekV4VLMultiModalProcessor,
     info=DeepseekV4VLProcessingInfo,
@@ -125,6 +143,7 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP, Supports
     """
 
     supports_encoder_tp_data = True
+    supports_mm_device_do_normalize = True
 
     # The MoE router needs raw token ids to detect image-span tokens
     # (all carrying image_token_id, see common/mm_preprocess.py) and apply
@@ -133,7 +152,7 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP, Supports
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
-        if modality == "image":
+        if modality in ("image", "image_embeds"):
             return IMAGE_PLACEHOLDER
         raise ValueError(f"Unsupported modality: {modality!r}")
 
@@ -162,6 +181,8 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP, Supports
             )
             self.vision.to(dtype=model_config.dtype)
             self.aligner.to(dtype=model_config.dtype)
+            if self.multimodal_config.mm_device_do_normalize:
+                self.vision.enable_mm_device_normalize()
 
         with self._mark_language_model(vllm_config):
             self.language_model = DeepseekV41LLMForCausalLM(
@@ -198,34 +219,32 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP, Supports
             resolve_bindings={"p": self.config.vision_patch_size},
         )
 
-    def _encode_image(
-        self,
-        patches: torch.Tensor,
-        n_vit_h: int,
-        n_vit_w: int,
-    ) -> torch.Tensor:
-        # Aligner rows in reading order, one per IMAGE slot.
-        return self.aligner(self.vision(patches, n_vit_h, n_vit_w), n_vit_h, n_vit_w)
-
     def _build_image_span(
         self, image_embeds: torch.Tensor, types: torch.Tensor
     ) -> torch.Tensor:
         """Full image span: aligner rows at IMAGE slots, the learned
         delimiter vectors at IMAGE_START/IMAGE_NEW_LINE/IMAGE_END."""
-        types = types.to(image_embeds.device)
-        span = image_embeds.new_empty(types.numel(), image_embeds.shape[-1])
-        dtype = image_embeds.dtype
-        span[types == IMAGE_START] = self.image_start.to(dtype)
-        span[types == IMAGE_END] = self.image_end.to(dtype)
-        span[types == IMAGE_NEW_LINE] = self.image_newline.to(dtype)
-        span[types == IMAGE] = image_embeds
-        return span
+        n_rows = image_embeds.shape[0]
+        is_image = types == IMAGE
+        src_idx = torch.where(
+            is_image,
+            is_image.cumsum(0) - 1,
+            n_rows + (types == IMAGE_NEW_LINE).long() + 2 * (types == IMAGE_END).long(),
+        )
+        if src_idx.device != image_embeds.device:
+            if src_idx.is_cpu:
+                src_idx = async_tensor_h2d(src_idx, image_embeds.device)
+            else:
+                src_idx = src_idx.to(device=image_embeds.device, non_blocking=True)
+        delims = torch.stack([self.image_start, self.image_newline, self.image_end])
+        src = torch.cat([image_embeds, delims.to(image_embeds.dtype)])
+        return src[src_idx]
 
     def _process_image_input(
         self,
         image_input: DeepseekV4VLImagePixelInputs,
     ) -> tuple[torch.Tensor, ...]:
-        patches = image_input.patches.to(self.aligner.w1.weight.dtype)
+        patches = image_input.patches
         vit_grid = image_input.vit_grid.tolist()
 
         image_embeds_list: list[torch.Tensor]
@@ -236,23 +255,16 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP, Supports
                 self.vision, self.aligner, patches, vit_grid
             )
         else:
-            image_embeds_list = []
-            vit_offset = 0
-            for n_vit_h, n_vit_w in vit_grid:
-                n_vit = n_vit_h * n_vit_w
-                image_embeds_list.append(
-                    self._encode_image(
-                        patches[vit_offset : vit_offset + n_vit], n_vit_h, n_vit_w
-                    )
-                )
-                vit_offset += n_vit
+            image_embeds_list = encode_images(
+                self.vision, self.aligner, patches, vit_grid
+            )
 
         embeds: list[torch.Tensor] = []
         span_offset = 0
         for image_embeds, (n_llm_h, n_llm_w) in zip(
             image_embeds_list, image_input.llm_grid.tolist(), strict=True
         ):
-            span_len = n_llm_h * (n_llm_w + 1) + 2
+            span_len = num_image_tokens(n_llm_h, n_llm_w)
             embeds.append(
                 self._build_image_span(
                     image_embeds,
@@ -263,6 +275,13 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP, Supports
         return tuple(embeds)
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
+        image_embeds = kwargs.get("image_embeds")
+        if image_embeds is not None:
+            llm_grid = kwargs["llm_grid"]
+            assert isinstance(image_embeds, torch.Tensor)
+            assert isinstance(llm_grid, torch.Tensor)
+            sizes = [num_image_tokens(h, w) for h, w in llm_grid.tolist()]
+            return image_embeds.split(sizes)
         image_input = self._parse_and_validate_image_input(**kwargs)
         if image_input is None:
             return []
@@ -277,12 +296,6 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP, Supports
     ) -> torch.Tensor:
         from vllm.model_executor.models.utils import _merge_multimodal_embeddings
 
-        # Compressor-alignment pads borrow a reserved id; embed them as the
-        # plain image token (the checkpoint has no image_pad vector).
-        # Branch-free: safe inside compiled/captured regions.
-        input_ids = input_ids.masked_fill(
-            input_ids == IMAGE_PAD_ID, IMAGE_SENTINEL_BASE_ID
-        )
         inputs_embeds = self.language_model.embed_input_ids(input_ids)
 
         if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
@@ -336,12 +349,9 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsMultiModal, SupportsPP, Supports
         return self.language_model.get_mtp_target_hidden_states()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        # Map HF names into this wrapper's namespace up front and sort, so
-        # the "language_model." group reaches the child loader as one
-        # contiguous block (AutoWeightsLoader delegates per contiguous group,
-        # and the child's load_weights finalizes fused expert weights, which
-        # must not run on a partially loaded model).
-        mapped = sorted(self.hf_to_vllm_mapper.apply(weights), key=lambda x: x[0])
+        # The child finalizes in load_weights, so its weights must reach it as
+        # one contiguous group.
+        mapped = stream_language_model_first(self.hf_to_vllm_mapper.apply(weights))
         loader = AutoWeightsLoader(self)
         loaded_params = loader.load_weights(mapped)
         # The child's load_weights already ran its post-load finalization.
