@@ -199,6 +199,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         *,
         merge_inline_system: bool = False,
         inline_tool_images: bool = False,
+        default_chat_template_kwargs: dict[str, Any] | None = None,
     ) -> ChatCompletionRequest:
         """Convert Anthropic message format to OpenAI format"""
         openai_messages: list[dict[str, Any]] = []
@@ -221,9 +222,15 @@ class AnthropicServingMessages(OpenAIServingChat):
             controls = req.chat_template_kwargs
             assert controls is not None
             flags = (controls.get("thinking"), controls.get("enable_thinking"))
-            enabled = all(flag for flag in flags if flag is not None)
+            enabled = any(flags) and all(flag for flag in flags if flag is not None)
             controls["thinking"] = controls["enable_thinking"] = enabled
-            if enabled and controls.get("reasoning_effort") is None:
+            # Only a server default of "none" would disable explicit thinking.
+            defaults = default_chat_template_kwargs or {}
+            if (
+                enabled
+                and controls.get("reasoning_effort") in (None, "auto")
+                and defaults.get("reasoning_effort") == "none"
+            ):
                 controls["reasoning_effort"] = "high"
         cls._handle_streaming_options(req, anthropic_request)
         cls._handle_output_config(req, anthropic_request)
@@ -661,6 +668,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             request,
             merge_inline_system=self._merge_inline_system,
             inline_tool_images=self.model_config.tokenizer_mode == "deepseek_v41",
+            default_chat_template_kwargs=self.default_chat_template_kwargs,
         )
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("Convert to OpenAI request %s", chat_req.model_dump_json())
@@ -1109,6 +1117,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             request,
             merge_inline_system=self._merge_inline_system,
             inline_tool_images=self.model_config.tokenizer_mode == "deepseek_v41",
+            default_chat_template_kwargs=self.default_chat_template_kwargs,
         )
         result = await self.render_chat_request(chat_req)
         if isinstance(result, ErrorResponse):

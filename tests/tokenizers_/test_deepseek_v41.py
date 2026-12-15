@@ -18,7 +18,10 @@ from tokenizers import AddedToken, Tokenizer, models
 from transformers import TokenizersBackend
 
 from tests.tokenizers_.test_deepseek_v4 import FakeHfTokenizer
-from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+from vllm.entrypoints.anthropic.protocol import (
+    AnthropicCountTokensRequest,
+    AnthropicMessagesRequest,
+)
 from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
 from vllm.entrypoints.chat_utils import BaseMultiModalItemTracker
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -1044,6 +1047,7 @@ def test_scale_out_interleaved_tool_media(render_with_media):
     server = SimpleNamespace(
         model_config=SimpleNamespace(tokenizer_mode="deepseek_v41"),
         _merge_inline_system=False,
+        online_renderer=SimpleNamespace(default_chat_template_kwargs={}),
         render_chat_request=AsyncMock(),
     )
     asyncio.run(ServingRender.render_messages_request(server, request))
@@ -1137,18 +1141,53 @@ def test_anthropic_thinking_pins_both_aliases(controls, thinking, expected, effo
         chat_template_kwargs=controls,
         output_config=effort,
     )
+    defaults = {
+        "thinking": not expected,
+        "enable_thinking": not expected,
+        "reasoning_effort": "none",
+    }
     chat = AnthropicServingMessages.to_chat_completion_request(
-        request, inline_tool_images=True
+        request, inline_tool_images=True, default_chat_template_kwargs=defaults
     )
-    params = chat.build_chat_params(None, "auto").with_defaults(
-        {
-            "thinking": not expected,
-            "enable_thinking": not expected,
-            "reasoning_effort": "none",
-        }
-    )
+    params = chat.build_chat_params(None, "auto").with_defaults(defaults)
     kwargs = params.get_apply_chat_template_kwargs()
     assert kwargs["thinking"] is kwargs["enable_thinking"] is expected
     assert render(chat.messages, **kwargs).endswith(
         "<think>" if expected else "</think>"
     )
+
+
+@pytest.mark.parametrize(
+    "effort,budget", [("max", 100), ("low", 50), (42, 42), ("none", 75)]
+)
+def test_anthropic_messages_and_count_tokens_honor_server_effort(effort, budget):
+    from unittest.mock import AsyncMock
+
+    from vllm.entrypoints.serve.exception_handling.error_response import (
+        create_error_response,
+    )
+
+    defaults = {"reasoning_effort": effort}
+    stop = create_error_response("stop after conversion")
+    server = SimpleNamespace(
+        model_config=SimpleNamespace(tokenizer_mode="deepseek_v41"),
+        _merge_inline_system=False,
+        default_chat_template_kwargs=defaults,
+        to_chat_completion_request=AnthropicServingMessages.to_chat_completion_request,
+        create_chat_completion=AsyncMock(return_value=stop),
+        render_chat_request=AsyncMock(return_value=stop),
+    )
+    request = AnthropicMessagesRequest(
+        model="test", messages=[_USER], max_tokens=128, thinking={"type": "enabled"}
+    )
+    count = AnthropicCountTokensRequest(
+        model="test", messages=[_USER], thinking=request.thinking
+    )
+    asyncio.run(AnthropicServingMessages.create_messages(server, request))
+    asyncio.run(AnthropicServingMessages.count_tokens(server, count))
+    for endpoint in (server.create_chat_completion, server.render_chat_request):
+        chat = endpoint.await_args.args[0]
+        params = chat.build_chat_params(None, "auto").with_defaults(defaults)
+        prompt = render(chat.messages, **params.get_apply_chat_template_kwargs())
+        assert f"Reasoning Effort: {budget} " in prompt
+        assert prompt.endswith("<think>")
