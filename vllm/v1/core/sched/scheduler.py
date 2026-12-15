@@ -2027,6 +2027,8 @@ class Scheduler(SchedulerInterface):
             and not self.is_encoder_decoder
         )
         if whole_mm:
+            # Check positions before deduplication or cache hits. Reusing an
+            # embedding still requires complete KV for each image occurrence.
             num_new_tokens = self._mm_chunk_boundary(
                 request, num_computed_tokens, num_new_tokens, extend=False
             )

@@ -6803,8 +6803,51 @@ def test_update_draft_token_ids_in_output_strips_padding(monkeypatch):
     assert scheduler_output.num_invalid_spec_tokens == {request.request_id: 2}
 
 
+@pytest.mark.parametrize("lookahead,first_count", [(0, 1875), (1, 1600)])
+@pytest.mark.parametrize("cached", [False, True])
+def test_mm_prefill_repeated_images_stay_whole(cached, lookahead, first_count):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=2048,
+        max_model_len=4096,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = lookahead
+    (request,) = create_requests(
+        1,
+        2149,
+        max_tokens=1,
+        mm_hashes_list=[["image", "image"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=1601, length=274),
+                PlaceholderRange(offset=1875, length=274),
+            ]
+        ],
+    )
+    if cached:
+        cache = scheduler.encoder_cache_manager
+        cache.allocate(request, 0)
+        cache.free(request)
+    scheduler.add_request(request)
+
+    # Bidirectional attention needs the whole second image, even on a hit.
+    # With lookahead there is no safe split between adjacent images.
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {request.request_id: first_count}
+    _model_output(scheduler, first, [[]])
+    second = scheduler.schedule()
+    assert second.num_scheduled_tokens == {request.request_id: 2149 - first_count}
+    encode = {} if cached else {request.request_id: [0]}
+    assert first.scheduled_encoder_inputs == ({} if lookahead else encode)
+    assert second.scheduled_encoder_inputs == (encode if lookahead else {})
+    _model_output(scheduler, second, [[42]])
+    assert list(request.output_token_ids) == [42]
+
+
 @pytest.mark.parametrize("computed", [400, 600])
-def test_no_mm_input_chunking_from_cached_prefix(computed):
+@pytest.mark.parametrize("cached", [False, True])
+def test_no_mm_input_chunking_from_cached_prefix(computed, cached):
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
         max_num_batched_tokens=1024,
@@ -6816,8 +6859,13 @@ def test_no_mm_input_chunking_from_cached_prefix(computed):
         num_tokens=1200,
         mm_positions=[[PlaceholderRange(offset=400, length=800)]],
     )
+    if cached:
+        cache = scheduler.encoder_cache_manager
+        cache.allocate(req, 0)
+        cache.free(req)
     # A cached prefix may end exactly at the image or partway through it.
     assert scheduler._try_schedule_encoder_inputs(req, computed, 500, 1024)[1] == 0
+    assert not scheduler.encoder_cache_manager.get_cached_input_ids(req)
     rest = 1200 - computed
     assert scheduler._try_schedule_encoder_inputs(req, computed, rest, 1024)[1] == rest
 
