@@ -275,33 +275,10 @@ class KVCacheManager:
         # could slightly improve performance in the future.
         max_cache_hit_length = request.num_tokens - 1
         computed_blocks, num_new_computed_tokens, num_uncached = (
-            self.coordinator.find_longest_cache_hit(
-                request.block_hashes, max_cache_hit_length
+            self.coordinator.find_longest_cache_hit_for_request(
+                request, max_cache_hit_length
             )
         )
-        if self.kv_cache_config.disable_chunked_mm_input and request.mm_features:
-            while num_new_computed_tokens:
-                limit = self.coordinator.align_mm_cache_hit(
-                    request, num_new_computed_tokens
-                )
-                if limit == num_new_computed_tokens:
-                    break
-                # A shorter hit needs its own SWA window or Mamba checkpoint.
-                # Eviction can push that hit into yet another placeholder.
-                computed_blocks, num_new_computed_tokens, num_uncached = (
-                    self.coordinator.find_longest_cache_hit(
-                        request.block_hashes,
-                        max_cache_hit_length,
-                        hit_length_limit=limit,
-                    )
-                )
-            if num_uncached:
-                # A sparse group may already stop at the adjusted boundary
-                # while full attention still reports a junction inside the image.
-                junction = self.coordinator.align_mm_cache_hit(
-                    request, num_new_computed_tokens + num_uncached
-                )
-                num_uncached = junction - num_new_computed_tokens
 
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers
