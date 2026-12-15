@@ -51,8 +51,16 @@ from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
 from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.utils.jsontree import decode_tool_arguments
 
 logger = logging.getLogger(__name__)
+
+
+def _decode_tool_input(arguments: str) -> dict[str, Any]:
+    value = decode_tool_arguments(arguments)
+    if not isinstance(value, dict):
+        raise ValueError("Anthropic tool input must be a JSON object")
+    return value
 
 
 def _build_anthropic_usage(
@@ -730,7 +738,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                 type="tool_use",
                 id=tool_call.id,
                 name=tool_call.function.name,
-                input=json.loads(tool_call.function.arguments),
+                input=_decode_tool_input(tool_call.function.arguments),
             )
             content += [anthropic_tool_call]
 
@@ -759,6 +767,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                     self.signature_emitted: bool = False
                     self.tool_use_id: str | None = None
                     self.pending_content: list[str] = []
+                    self.tool_arguments: list[str] = []
 
                 def reset(self) -> None:
                     self.block_type = None
@@ -767,6 +776,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                     self.signature_emitted = False
                     self.tool_use_id = None
                     self.pending_content.clear()
+                    self.tool_arguments.clear()
 
                 def start(self, block: AnthropicContentBlock) -> None:
                     self.block_type = block.type
@@ -813,6 +823,15 @@ class AnthropicServingMessages(OpenAIServingChat):
                     data = chunk.model_dump_json(exclude_unset=True)
                     events.append(wrap_data_with_event(data, "content_block_delta"))
                     state.signature_emitted = True
+                if state.tool_arguments:
+                    # Keep deltas incremental and validate once, before
+                    # reporting a successfully completed tool block.
+                    try:
+                        _decode_tool_input("".join(state.tool_arguments))
+                    except json.JSONDecodeError:
+                        # An interrupted generation can end mid-argument.
+                        if finish_reason != "length":
+                            raise
                 stop_chunk = AnthropicStreamEvent(
                     index=state.block_index,
                     type="content_block_stop",
@@ -1043,6 +1062,9 @@ class AnthropicServingMessages(OpenAIServingChat):
                                         and tool_call.function.arguments
                                         and state.tool_use_id == tool_call.id
                                     ):
+                                        state.tool_arguments.append(
+                                            tool_call.function.arguments
+                                        )
                                         chunk = AnthropicStreamEvent(
                                             index=(
                                                 state.block_index
@@ -1068,6 +1090,9 @@ class AnthropicServingMessages(OpenAIServingChat):
                                         and tool_call.function.arguments
                                         and state.tool_use_id == tool_use_id
                                     ):
+                                        state.tool_arguments.append(
+                                            tool_call.function.arguments
+                                        )
                                         chunk = AnthropicStreamEvent(
                                             index=(
                                                 state.block_index

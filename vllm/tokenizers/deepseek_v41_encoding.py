@@ -18,6 +18,8 @@ import copy
 import json
 from typing import Any, Dict, List, Optional, Union
 
+from vllm.utils.jsontree import decode_tool_arguments, validate_tool_arguments
+
 bos_token: str = "<｜begin▁of▁sentence｜>"
 eos_token: str = "<｜end▁of▁sentence｜>"
 thinking_start_token: str = "<think>"
@@ -276,14 +278,19 @@ def parse_tool_call_arguments(arguments: Any) -> Dict[str, Any]:
     escapes the keys and strings of the result before rendering, with this same
     function.
     """
-    if isinstance(arguments, dict):
-        return arguments
+    if not isinstance(arguments, str):
+        validate_tool_arguments(arguments)
+        return arguments if isinstance(arguments, dict) else {"arguments": arguments}
     parsed = arguments
-    for _ in range(2):
-        if not isinstance(parsed, str):
+    for attempt in range(2):
+        # Only an object can be unwrapped on the second decode. Leave JSON
+        # strings such as '"1e400"' alone.
+        if attempt and not (
+            isinstance(parsed, str) and parsed.lstrip().startswith("{")
+        ):
             break
         try:
-            parsed = json.loads(parsed)
+            parsed = decode_tool_arguments(parsed)
         except json.JSONDecodeError:
             break
     if isinstance(parsed, dict):

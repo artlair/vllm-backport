@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Helper functions to work with nested JSON structures."""
 
+import json
+import math
 from collections.abc import Callable, Iterable
 from functools import reduce
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, overload
@@ -31,6 +33,35 @@ _JSONTree: TypeAlias = (
 """
 Same as `JSONTree` but with additional `Union` members to satisfy overloads.
 """
+
+
+def validate_tool_arguments(value: Any, *, depth: int = 0) -> None:
+    """Check values before recursive prompt rendering or API serialization.
+
+    Leave room for the response envelope below the serializer's recursion
+    limit. Raw OpenAI argument strings do not need these consumer limits.
+    """
+    if isinstance(value, (dict, list, tuple)):
+        if depth >= 128:
+            raise ValueError("Tool arguments exceed 128 levels of nesting")
+        for child in value.values() if isinstance(value, dict) else value:
+            validate_tool_arguments(child, depth=depth + 1)
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("Tool arguments must contain only finite numbers")
+
+
+def decode_tool_arguments(text: str) -> Any:
+    """Decode JSON within the limits of consumers that materialize arguments."""
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        # Some prompt encoders support plain strings as well as JSON.
+        raise
+    except (ValueError, RecursionError, OverflowError) as exc:
+        # Includes Python's integer digit limit and decoder recursion limit.
+        raise ValueError("Tool arguments exceed JSON decoder limits") from exc
+    validate_tool_arguments(value)
+    return value
 
 
 def json_iter_leaves(value: JSONTree[_T]) -> Iterable[_T]:

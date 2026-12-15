@@ -401,10 +401,10 @@ def render_with_media(request, monkeypatch):
     renderer.tokenizer = _TOK
     renderer._apply_chat_template_async = make_async(renderer._apply_chat_template)
 
-    def run(messages, **kwargs):
+    def run(messages, *, check_expected=True, **kwargs):
         expected = (
             render(messages, **kwargs)
-            if not isinstance(messages[0].get("content"), Iterator)
+            if check_expected and not isinstance(messages[0].get("content"), Iterator)
             else None
         )
         params = ChatParams(chat_template_kwargs={"tokenize": False, **kwargs})
@@ -587,7 +587,7 @@ def test_deepseek_v41_unknown_role_raises_value_error():
 
 
 _TINY_CHARS = sorted(
-    set(string.ascii_letters + string.digits + " \n\"'`\\(){}[]:,.-_=*#!?/<>|｜▁")
+    set(string.ascii_letters + string.digits + " \n\"'`\\(){}[]:,.-+_=*#!?/<>|｜▁")
 )
 REF = "<｜ref｜>"
 # The reserved tokens under test.
@@ -1096,7 +1096,9 @@ def test_inline_anthropic_tool_results_join_adjacent_text_only(render_with_media
     )
 
 
-@pytest.mark.parametrize("argument", ["[1]", '"hello"', "false", "null", "123"])
+@pytest.mark.parametrize(
+    "argument", ["[1]", '"hello"', "false", "null", "123", "1.250e+2", '"1e400"']
+)
 def test_renderer_preserves_openai_json_argument_history(render_with_media, argument):
     messages = _tool_turn(tool_call("stub", argument))
     _, text = render_with_media(messages)
@@ -1191,3 +1193,16 @@ def test_anthropic_messages_and_count_tokens_honor_server_effort(effort, budget)
         prompt = render(chat.messages, **params.get_apply_chat_template_kwargs())
         assert f"Reasoning Effort: {budget} " in prompt
         assert prompt.endswith("<think>")
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["1e400", "-1e400", "9" * 4400, "[" * 1100 + "0" + "]" * 1100],
+    ids=["overflow", "negative-overflow", "integer", "depth"],
+)
+def test_renderer_rejects_unsupported_json_arguments(render_with_media, value):
+    arguments = '{"x":' + value + "}"
+    messages = _tool_turn(tool_call("stub", arguments))
+    with pytest.raises(ValueError, match="Tool arguments"):
+        render_with_media(messages, check_expected=False)
+    assert messages[1]["tool_calls"][0]["function"]["arguments"] == arguments

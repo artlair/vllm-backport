@@ -1783,3 +1783,81 @@ class TestThinkingConfigMapping:
         kwargs = self._kwargs(chat_template_kwargs={"enable_thinking": True})
         assert "thinking" not in kwargs
         assert kwargs["enable_thinking"] is True
+
+
+_TOOL_VALUES = [
+    pytest.param("1e400", id="overflow"),
+    pytest.param("9" * 4400, id="integer"),
+    pytest.param("[" * 1100 + "0" + "]" * 1100, id="depth"),
+]
+
+
+@pytest.mark.parametrize("value", _TOOL_VALUES + ["1.250e+2"])
+def test_tool_input_limits_at_anthropic_api(value):
+    arguments = '{"x":' + value + "}"
+    message = ChatMessage(
+        role="assistant",
+        tool_calls=[
+            {
+                "id": "call",
+                "type": "function",
+                "function": {"name": "stub", "arguments": arguments},
+            }
+        ],
+    )
+    completion = ChatCompletionResponse(
+        id="test",
+        model="test",
+        choices=[
+            ChatCompletionResponseChoice(
+                index=0, message=message, finish_reason="tool_calls"
+            )
+        ],
+        usage=UsageInfo(prompt_tokens=1, total_tokens=2),
+    )
+    handler = _make_full_converter()
+    handler.create_messages.side_effect = lambda *_: handler.messages_full_converter(
+        completion
+    )
+    app = TestClientErrorResponses._make_api_app(handler)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/messages", json=TestClientErrorResponses._request_body()
+        )
+    if value == "1.250e+2":
+        assert response.status_code == HTTPStatus.OK
+        assert response.json()["content"][0]["input"] == {"x": 125}
+    else:
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        assert "Tool arguments" in response.json()["error"]["message"]
+    assert message.tool_calls[0].function.arguments == arguments
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", _TOOL_VALUES + ["1.250e+2"])
+async def test_tool_input_limits_at_anthropic_stream_end(value):
+    async def sse_input():
+        yield _make_stream_chunk(delta=DeltaMessage(role="assistant"))
+        yield _make_stream_chunk(
+            delta=DeltaMessage(tool_calls=[_tc(id="call", name="stub", args='{"x":')])
+        )
+        yield _make_stream_chunk(delta=DeltaMessage(tool_calls=[_tc(args=value + "}")]))
+        yield _make_stream_chunk(finish_reason="tool_calls")
+        yield "data: [DONE]"
+
+    stream = _make_stream_converter().message_stream_converter(sse_input())
+    events = _parse_sse_events([event async for event in stream])
+    if value == "1.250e+2":
+        assert events[-1][0] == "message_stop"
+        assert (
+            "".join(
+                data["delta"]["partial_json"]
+                for event, data in events
+                if event == "content_block_delta"
+            )
+            == '{"x":1.250e+2}'
+        )
+    else:
+        assert events[-1][0] == "error"
+        assert "Tool arguments" in events[-1][1]["error"]["message"]
+        assert not any(event == "content_block_stop" for event, _ in events)
