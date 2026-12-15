@@ -7294,6 +7294,29 @@ def test_mm_prefill_pins_later_hit_before_planning_earlier_miss():
     assert step.free_encoder_mm_hashes == ["stale"]
 
 
+def _check_mm_prefill_progress(
+    scheduler: Scheduler, requests: list[Request], first_chunk: int
+):
+    for request in requests:
+        scheduler.add_request(request)
+    for iteration in range(16):
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens
+        if not iteration:
+            assert step.num_scheduled_tokens == {"0": first_chunk}
+        _model_output(
+            scheduler,
+            step,
+            [
+                [] if scheduler.requests[r].is_prefill_chunk else [42]
+                for r in step.num_scheduled_tokens
+            ],
+        )
+        if all(req.is_finished() for req in requests):
+            break
+    assert [list(req.output_token_ids) for req in requests] == [[42]] * len(requests)
+
+
 @pytest.mark.parametrize("offsets", [(577, 576, 577), (577, 577)])
 def test_mm_prefill_reserves_room_to_finish_held_images(offsets):
     scheduler = create_scheduler(
@@ -7316,23 +7339,120 @@ def test_mm_prefill_reserves_room_to_finish_held_images(offsets):
             for offset in offsets
         ],
     )
-    for request in requests:
-        scheduler.add_request(request)
-    for iteration in range(16):
-        step = scheduler.schedule()
-        if not iteration:
-            assert step.num_scheduled_tokens == {"0": 576}
-        _model_output(
-            scheduler,
-            step,
-            [
-                [] if scheduler.requests[r].is_prefill_chunk else [42]
-                for r in step.num_scheduled_tokens
-            ],
+    _check_mm_prefill_progress(scheduler, requests, first_chunk=576)
+
+
+@pytest.mark.parametrize("source", ["retained", "released", "other_request"])
+def test_mm_prefill_duplicate_becomes_hit_during_competition(source):
+    # Both duplicate pairs can run in one batch, but each then needs a
+    # second image while holding its last hit. Only two images fit.
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=2400,
+        max_model_len=4096,
+        long_prefill_token_threshold=100,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=1200)
+    scheduler.num_prefill_lookahead = 1
+    if source == "other_request":
+        # Two short requests can warm the cache after the initial text chunk.
+        start = 101
+        prefix = []
+    else:
+        # The first span warms the cache. A text gap releases its pin.
+        start = 577 if source == "retained" else 677
+        prefix = [0]
+    offsets = [*prefix, start, start + 576, start + 1153]
+    requests = create_requests(
+        2,
+        offsets[-1] + 580,
+        max_tokens=1,
+        mm_hashes_list=[[key] * (len(offsets) - 1) + [key + "2"] for key in ("a", "d")],
+        mm_positions=[
+            [PlaceholderRange(offset=o, length=576) for o in offsets] for _ in range(2)
+        ],
+    )
+    if source == "other_request":
+        requests.extend(
+            create_requests(
+                2,
+                576,
+                req_ids=["warm_a", "warm_d"],
+                max_tokens=1,
+                mm_hashes_list=[["a"], ["d"]],
+                mm_positions=[
+                    [PlaceholderRange(offset=0, length=576)] for _ in range(2)
+                ],
+            )
         )
-        if all(req.is_finished() for req in requests):
-            break
-    assert [list(req.output_token_ids) for req in requests] == [[42]] * len(offsets)
+    _check_mm_prefill_progress(
+        scheduler, requests, first_chunk=100 if source == "other_request" else 576
+    )
+
+
+def test_mm_prefill_rejects_impossible_cross_span_reuse_at_admission():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1200,
+        max_model_len=4096,
+        long_prefill_token_threshold=256,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    # A is still pinned at the start of the second span. Both occurrences
+    # there will hit, keeping A pinned when the last span needs B and C.
+    (request,) = create_requests(
+        1,
+        2887,
+        mm_hashes_list=[["a", "a", "a", "b", "c"]],
+        mm_positions=[
+            [PlaceholderRange(offset=o, length=576) for o in (0, 577, 1153, 1730, 2306)]
+        ],
+    )
+    scheduler.add_request(request)
+    step = scheduler.schedule()
+    assert not step.num_scheduled_tokens
+    _model_output(scheduler, step, [])
+    assert request.status == RequestStatus.FINISHED_ERROR
+
+
+def test_mm_prefill_async_kv_load_cannot_bypass_blocked_image(monkeypatch):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=576,
+        max_model_len=1024,
+        disable_chunked_mm_input=True,
+        enable_prefix_caching=True,
+        num_blocks=65,
+        use_kv_connector=mock_kv(matched_tokens=256, is_async=True),
+    )
+    (active,) = create_requests(1, 2, max_tokens=2, req_ids=["active"])
+    (image,) = create_requests(
+        1,
+        585,
+        req_ids=["image"],
+        max_tokens=1,
+        mm_positions=[[PlaceholderRange(offset=0, length=576)]],
+    )
+    texts = create_requests(2, 272, max_tokens=1)
+    monkeypatch.setattr(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        lambda req, local: (256, True) if req in texts else (0, False),
+    )
+    scheduler.add_request(active)
+    _model_output(scheduler, scheduler.schedule(), [[42]])
+    for request in [image, *texts]:
+        scheduler.add_request(request)
+
+    # The final decode leaves only 575 rows. Two async loads would hold
+    # 32 of 64 blocks behind the image, which needs at least 36 to resume.
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {"active": 1}
+    assert all(req.status == RequestStatus.WAITING for req in texts)
+    _model_output(scheduler, step, [[42]])
+    assert scheduler.schedule().num_scheduled_tokens == {"image": 576}
 
 
 def test_mm_prefill_text_bypass_is_bounded():

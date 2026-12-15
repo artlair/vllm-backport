@@ -599,10 +599,11 @@ class Scheduler(SchedulerInterface):
     def _whole_mm_encoder_peak(
         self, request: Request, computed: int, target_capacity: int
     ) -> int | None:
-        """Peak encoder slots across whole spans, or None if one cannot fit.
+        """Encoder reservation across whole spans, or None if one cannot fit.
 
-        Count only this request's live pins and uncached compute demand.
-        Other requests can temporarily consume target rows or encoder space.
+        Check feasibility using actual pin lifetimes and uncached compute.
+        Reserve for the longer lifetimes possible if an earlier span or
+        another request warms the cache before a duplicate is scheduled.
         """
         cache = self.encoder_cache_manager
         lookahead = self.num_prefill_lookahead
@@ -615,12 +616,16 @@ class Scheduler(SchedulerInterface):
             pin = pos.offset + pos.length, request.get_num_encoder_embeds(i)
             pinned[feature.identifier] = max(pinned.get(feature.identifier, pin), pin)
 
-        peak = 0
+        hit_pins = pinned.copy()
+        reservation = 0
         for start, end in self._whole_mm_spans(request, computed):
             if end - start > target_capacity:
                 return None
             pinned = {
                 key: pin for key, pin in pinned.items() if pin[0] + lookahead > start
+            }
+            hit_pins = {
+                key: pin for key, pin in hit_pins.items() if pin[0] + lookahead > start
             }
             lo, hi = get_mm_features_in_window(features, start=start, end=end)
             compute = 0
@@ -635,23 +640,29 @@ class Scheduler(SchedulerInterface):
                     )
                     if first == last:
                         continue
-                # A miss allocates just the first occurrence in the group.
-                # On a hit check_and_update_cache pins each occurrence.
+                # Hits pin every occurrence. A miss only allocates the first
+                # occurrence in this span, even when the identifier repeats.
+                embeds = request.get_num_encoder_embeds(i)
+                hit_pins[key] = pos.offset + pos.length, embeds
                 if key in scheduled:
                     continue
-                embeds = request.get_num_encoder_embeds(i)
-                if key not in cache.cached:
+                if key not in cache.cached and key not in pinned:
                     scheduled.add(key)
-                    if key not in pinned and (
+                    if (
                         self.ec_connector is None
                         or not self.ec_connector.has_cache_item(key)
                     ):
                         compute += embeds
-                pinned[key] = pos.offset + pos.length, embeds
-            peak = max(peak, sum(slots for _, slots in pinned.values()))
-            if peak > cache.cache_size or compute > self.max_num_encoder_input_tokens:
+                pinned[key] = hit_pins[key]
+            if (
+                sum(slots for _, slots in pinned.values()) > cache.cache_size
+                or compute > self.max_num_encoder_input_tokens
+            ):
                 return None
-        return peak
+            reservation = max(reservation, sum(slots for _, slots in hit_pins.values()))
+        # A cold request may fit even if the all-hit case would not. Give
+        # it exclusive space in that case and recheck if it stops advancing.
+        return min(reservation, cache.cache_size)
 
     def _mm_chunk_boundary(
         self, request: Request, computed: int, count: int, *, extend: bool
@@ -1225,6 +1236,10 @@ class Scheduler(SchedulerInterface):
                 pad_spec_decode = False
 
                 if load_kv_async:
+                    if bypassed is not None:
+                        # A remote load can hold KV blocks behind the blocked
+                        # image without running to completion to release them.
+                        break
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
