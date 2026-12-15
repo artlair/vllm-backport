@@ -361,6 +361,12 @@ def warmup_top_k_top_p(device: torch.device, rows: int, vocab: int) -> None:
 def apply_top_k_top_p(
     logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
 ) -> torch.Tensor:
+    """Apply the requested filters to each row.
+
+    When both k and p are None, this returns the original logits without
+    scanning them. Nonfinite logits, including NaNs and positive infinities,
+    are left unchanged and can produce undefined probabilities or scores.
+    """
     if p is None and k is None:
         return logits
 

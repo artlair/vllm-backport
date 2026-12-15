@@ -96,9 +96,11 @@ def apply_top_k_top_p_triton(
 ) -> torch.Tensor:
     """Mask logits outside the per-row top-k, then outside the top-p nucleus.
 
-    In an actively filtered row containing +inf, only the +inf tokens compete
-    and the surviving tokens receive zero logits. Rows with both filters
-    disabled retain their positive infinities.
+    With both k and p omitted, the whole batch passes through unchanged,
+    including any nonfinite logits. When either vector is supplied, the
+    kernel masks NaNs in every row. A row with both filters disabled still
+    retains positive infinities. In an actively filtered row containing +inf,
+    only the +inf tokens compete and the surviving tokens receive zero logits.
 
     Args:
         logits: [batch_size, vocab_size] float32 CUDA tensor.
