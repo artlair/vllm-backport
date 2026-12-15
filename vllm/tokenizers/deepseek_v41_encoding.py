@@ -73,7 +73,7 @@ def tool_calls_from_openai_format(tool_calls):
     return [
         {
             "name": tool_call["function"]["name"],
-            "arguments": tool_call["function"]["arguments"],
+            "arguments": tool_call["function"].get("arguments"),
         }
         for tool_call in tool_calls
     ]
@@ -273,11 +273,14 @@ def render_tools(tools: List[Dict[str, Union[str, Dict[str, Any]]]]) -> str:
 def parse_tool_call_arguments(arguments: Any) -> Dict[str, Any]:
     """Parse tool call arguments into the dict the encoder renders.
 
-    Tolerates JSON strings, including double-encoded ones, and wraps anything
-    that is not an object as {"arguments": <original value>}. The V4.1 tokenizer
+    Missing arguments and raw empty strings mean no parameters. Decode
+    objects, including double-encoded ones, and wrap other supplied values
+    as {"arguments": <original value>}. The V4.1 tokenizer
     escapes the keys and strings of the result before rendering, with this same
     function.
     """
+    if arguments is None or arguments == "":
+        return {}
     if not isinstance(arguments, str):
         validate_tool_arguments(arguments)
         return arguments if isinstance(arguments, dict) else {"arguments": arguments}

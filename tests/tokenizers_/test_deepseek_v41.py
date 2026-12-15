@@ -1096,8 +1096,20 @@ def test_inline_anthropic_tool_results_join_adjacent_text_only(render_with_media
     )
 
 
+@pytest.mark.parametrize("fields", [{}, {"arguments": None}, {"arguments": ""}])
+def test_renderer_parameterless_tool_history(render_with_media, fields):
+    call = tool_call("stub")
+    call["function"] = {"name": "stub", **fields}
+    messages = _tool_turn(call)
+    _, text = render_with_media(messages)
+    empty_invoke = '<｜DSML｜ invoke name="stub">\n\n</｜DSML｜ invoke>'
+    assert empty_invoke in text
+    assert empty_invoke in encode_messages(messages, thinking_mode="chat")
+    assert call["function"] == {"name": "stub", **fields}
+
+
 @pytest.mark.parametrize(
-    "argument", ["[1]", '"hello"', "false", "null", "123", "1.250e+2", '"1e400"']
+    "argument", ["[1]", '"hello"', '""', "false", "null", "123", "1.250e+2", '"1e400"']
 )
 def test_renderer_preserves_openai_json_argument_history(render_with_media, argument):
     messages = _tool_turn(tool_call("stub", argument))
