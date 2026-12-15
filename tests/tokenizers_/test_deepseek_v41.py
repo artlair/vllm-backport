@@ -1090,3 +1090,65 @@ def test_inline_anthropic_tool_results_join_adjacent_text_only(render_with_media
         f"<tool_result>first\ncaption\n\n{IMAGE_PLACEHOLDER}"
         "\n\nsecond\n\ncaption</tool_result>" in text
     )
+
+
+@pytest.mark.parametrize("argument", ["[1]", '"hello"', "false", "null", "123"])
+def test_renderer_preserves_openai_json_argument_history(render_with_media, argument):
+    messages = _tool_turn(tool_call("stub", argument))
+    _, text = render_with_media(messages)
+    assert messages[1]["tool_calls"][0]["function"]["arguments"] == argument
+    assert f'name="arguments" string="true">{argument}</｜DSML｜ parameter>' in text
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    "kind", ["array", "string", "boolean", "number", "null", ["object", "array"]]
+)
+def test_anthropic_rejects_non_object_tool_inputs_before_generation(stream, kind):
+    with pytest.raises(ValueError, match="input_schema must describe an object"):
+        AnthropicMessagesRequest(
+            model="test",
+            max_tokens=128,
+            messages=[_USER],
+            tools=[{"name": "stub", "input_schema": {"type": kind}}],
+            stream=stream,
+        )
+
+
+@pytest.mark.parametrize(
+    "controls,thinking,expected",
+    [
+        ({}, None, False),
+        ({"thinking": False}, None, False),
+        ({"enable_thinking": False}, {"type": "enabled"}, False),
+        ({"thinking": False, "enable_thinking": True}, None, False),
+        ({"enable_thinking": True}, None, True),
+        ({}, {"type": "adaptive"}, True),
+        ({}, {"type": "enabled"}, True),
+    ],
+)
+@pytest.mark.parametrize("effort", [None, {"effort": "high"}])
+def test_anthropic_thinking_pins_both_aliases(controls, thinking, expected, effort):
+    request = AnthropicMessagesRequest(
+        model="test",
+        max_tokens=128,
+        messages=[_USER],
+        thinking=thinking,
+        chat_template_kwargs=controls,
+        output_config=effort,
+    )
+    chat = AnthropicServingMessages.to_chat_completion_request(
+        request, inline_tool_images=True
+    )
+    params = chat.build_chat_params(None, "auto").with_defaults(
+        {
+            "thinking": not expected,
+            "enable_thinking": not expected,
+            "reasoning_effort": "none",
+        }
+    )
+    kwargs = params.get_apply_chat_template_kwargs()
+    assert kwargs["thinking"] is kwargs["enable_thinking"] is expected
+    assert render(chat.messages, **kwargs).endswith(
+        "<think>" if expected else "</think>"
+    )

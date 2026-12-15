@@ -109,6 +109,7 @@ class DeepseekV4Renderer(BaseRenderer[DeepseekV4Tokenizer]):
             content_format=self._content_format,
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            preserve_tool_arguments=self._content_format == "openai",
         )
 
         rendered = self._apply_chat_template(
@@ -131,6 +132,7 @@ class DeepseekV4Renderer(BaseRenderer[DeepseekV4Tokenizer]):
             content_format=self._content_format,
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            preserve_tool_arguments=self._content_format == "openai",
         )
 
         rendered = await self._apply_chat_template_async(

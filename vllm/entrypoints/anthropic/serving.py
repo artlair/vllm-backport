@@ -215,19 +215,16 @@ class AnthropicServingMessages(OpenAIServingChat):
             merge_inline_system=merge_inline_system,
         )
         req = cls._build_base_request(anthropic_request, openai_messages)
-        # The V4.1 renderer reads either thinking alias. Pin both when the
-        # Anthropic setting is explicit so defaults and effort cannot override it.
-        controls = anthropic_request.chat_template_kwargs or {}
-        if (
-            inline_tool_images
-            and anthropic_request.thinking is not None
-            and controls.get("thinking") is None
-            and controls.get("enable_thinking") is None
-        ):
-            assert req.chat_template_kwargs is not None
-            req.chat_template_kwargs["enable_thinking"] = req.chat_template_kwargs[
-                "thinking"
-            ]
+        if inline_tool_images:
+            # V4.1 accepts either alias. Pin both so effort and server defaults
+            # cannot opt an Anthropic request into extended thinking.
+            controls = req.chat_template_kwargs
+            assert controls is not None
+            flags = (controls.get("thinking"), controls.get("enable_thinking"))
+            enabled = all(flag for flag in flags if flag is not None)
+            controls["thinking"] = controls["enable_thinking"] = enabled
+            if enabled and controls.get("reasoning_effort") is None:
+                controls["reasoning_effort"] = "high"
         cls._handle_streaming_options(req, anthropic_request)
         cls._handle_output_config(req, anthropic_request)
         cls._convert_tool_choice(anthropic_request, req)

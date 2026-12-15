@@ -85,9 +85,10 @@ class AnthropicTool(BaseModel):
     def validate_input_schema(cls, v):
         if not isinstance(v, dict):
             raise ValueError("input_schema must be a dictionary")
-        if "type" not in v:
-            v["type"] = "object"  # Default to object type
-        return v
+        # Both full and streamed tool_use inputs must be JSON objects.
+        if v.get("type", "object") not in ("object", ["object"]):
+            raise ValueError("Anthropic tool input_schema must describe an object")
+        return {**v, "type": "object"}
 
 
 class AnthropicToolChoice(BaseModel):
@@ -121,7 +122,7 @@ class AnthropicOutputConfig(BaseModel):
 class AnthropicThinkingConfig(BaseModel):
     """Extended thinking configuration (Anthropic Messages API).
 
-    Anthropic semantics: extended thinking is off only when the request
+    Extended thinking is off when omitted or when the request
     carries ``thinking: {"type": "disabled"}``. ``type`` is deliberately an
     open string: clients ship new modes (e.g. ``adaptive``) faster than this
     model is updated, and rejecting an unknown mode with a 400 breaks the
