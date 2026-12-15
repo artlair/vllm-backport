@@ -1016,18 +1016,72 @@ def test_captured_decode_replay_matches_per_request_reference(bucket, monkeypatc
 
 
 @GPU
+@pytest.mark.parametrize("ratio", [0, 1, 2])
 @pytest.mark.parametrize("max_image_tokens", [0, 1024])
-def test_prefill_warmup_covers_text_and_image_widths(max_image_tokens):
+def test_prefill_warmup_covers_text_and_image_widths(ratio, max_image_tokens):
+    topk = 512 if ratio else 0
     warmup = rocm._COMBINE_TOPK_SWA_WARMUP
     keys = warmup.get_warmup_keys(
-        topk=512,
-        compress_ratio=2,
+        topk=topk,
+        compress_ratio=ratio,
         window_size=WINDOW,
         max_image_tokens=max_image_tokens,
     )
     assert {key.swa_width for key in keys} == {WINDOW, WINDOW + max_image_tokens}
-    for key in keys:
-        warmup.compile(key)
+    # Start cold even if an earlier test has already compiled these signatures.
+    kernel = rocm._combine_topk_swa_indices_kernel
+    with patch.dict(kernel.device_caches, clear=True):
+        for key in keys:
+            warmup.compile(key)
+        cache = kernel.device_caches[torch.accelerator.current_device_index()][0]
+        warmed = set(cache)
+        assert len(warmed) == len(keys)
+        # A mixed batch offsets the per-request and visibility pointers.
+        starts = torch.tensor([0, 5, 21], device="cuda", dtype=torch.int32)
+        seq = torch.tensor([5, 16], device="cuda", dtype=torch.int32)
+        rows = torch.arange(512, device="cuda", dtype=torch.int32).repeat(21, 1)
+        offsets = torch.arange(-5, 16, device="cuda", dtype=torch.int32)
+        n = 16 // ratio if ratio else 0
+        for images in [False, True] if max_image_tokens else [False]:
+            combine_topk_swa_indices(
+                rows[5:],
+                starts[1:],
+                seq[1:],
+                seq[1:],
+                WINDOW,
+                ratio,
+                topk,
+                n + 16,
+                n,
+                left_visible=offsets[5:] if images else None,
+                right_visible=(15 - offsets)[5:] if images else None,
+                max_image_tokens=max_image_tokens,
+            )
+            assert set(cache) == warmed
+
+
+@GPU
+def test_full_image_keeps_the_last_swa_tile():
+    # 127 cached text positions and a full image occupy all but one column.
+    left = torch.arange(1024, device="cuda", dtype=torch.int32)
+    starts = torch.tensor([0, 1024], device="cuda", dtype=torch.int32)
+    seq = torch.tensor([1151], device="cuda", dtype=torch.int32)
+    indices, lens = combine_topk_swa_indices(
+        left[:, None],
+        starts,
+        seq,
+        seq,
+        WINDOW,
+        0,
+        0,
+        1151,
+        0,
+        left_visible=left,
+        right_visible=left.flip(0),
+        max_image_tokens=1024,
+    )
+    assert lens[0].item() == 1151
+    assert indices[0].tolist() == [*range(1151), -1]
 
 
 @GPU
