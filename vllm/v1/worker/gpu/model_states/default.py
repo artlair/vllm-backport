@@ -74,8 +74,8 @@ class DefaultModelState(ModelState):
             self.mm_prefix_max_span_len = (
                 None if clamp_in_kernel else self.model_config.get_sliding_window()
             )
-            self.mm_prefix_pad_modulus = getattr(
-                hf_text_config, "mm_prefix_span_leading_pad_modulus", 0
+            self.mm_prefix_pad_modulus = (
+                getattr(hf_text_config, "mm_prefix_span_leading_pad_modulus", 0) or 0
             )
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
@@ -222,10 +222,20 @@ class DefaultModelState(ModelState):
             max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
         req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
         if self.mm_prefix_ranges is not None:
-            req_doc_ranges = {
-                i: self.mm_prefix_ranges.get(req_id, [])
-                for i, req_id in enumerate(input_batch.req_ids)
-            }
+            req_doc_ranges = {}
+            for i, req_id in enumerate(input_batch.req_ids):
+                spans = self.mm_prefix_ranges.get(req_id)
+                if not spans or not input_batch.num_scheduled_tokens[i]:
+                    req_doc_ranges[i] = []
+                    continue
+                # Sparse SWA budgets one span per scheduled token. Select
+                # intersecting spans but preserve their absolute endpoints.
+                # The CPU upper bound is exact for prefill, even in a ubatch.
+                stop = int(seq_lens_cpu_upper_bound[i])
+                start = stop - int(input_batch.num_scheduled_tokens[i])
+                req_doc_ranges[i] = [
+                    span for span in spans if span[0] < stop and span[1] >= start
+                ]
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,

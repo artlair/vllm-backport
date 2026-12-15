@@ -11,6 +11,10 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.models.deepseek_v4_1.nvidia.model_state import DeepseekV41ModelState
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
+from vllm.transformers_utils.model_arch_config_convertor import (
+    ModelArchConfigConvertorBase,
+)
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
 from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -23,25 +27,27 @@ BLOCK_SIZE = 64
 def _state(
     first_rank, *, vision=True, clamp=True, model_clamp=False, device="cpu", **hf_kwargs
 ):
-    hf = SimpleNamespace(
+    hf = DeepseekV41Config(
+        text_config={"sliding_window": WINDOW},
+        vision_config={"num_hidden_layers": int(vision)},
+    )
+    text = SimpleNamespace(
         sliding_window=WINDOW,
-        vision_n_layers=int(vision),
-        vision_max_n_token=1024,
         mm_prefix_clamp_sliding_window=clamp,
         **hf_kwargs,
     )
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             hf_config=hf,
-            hf_text_config=hf,
-            max_model_len=1024,
+            hf_text_config=text,
+            max_model_len=100_000,
             get_inputs_embeds_size=Mock(return_value=4),
             get_sliding_window=Mock(return_value=WINDOW),
             dtype=torch.bfloat16,
             enforce_eager=True,
             uses_mrope=False,
             enable_prompt_embeds=False,
-            is_mm_prefix_lm=vision,
+            is_mm_prefix_lm=ModelArchConfigConvertorBase(hf, text).is_mm_prefix_lm(),
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=1024),
         observability_config=None,
@@ -100,9 +106,10 @@ def test_mm_ranges_follow_request_across_batches_and_reuse(first_rank):
     state = _state(first_rank)
     _add(state, 0, "images", PlaceholderRange(2, 274), PlaceholderRange(276, 274))
     _add(state, 1, "text")
-    spans = [(2, 275), (276, 549)]
-    assert _prepare(state, ["text", "images"], 276) == {0: [], 1: spans}
-    assert _prepare(state, ["images"], 274, context=276) == {0: spans}
+    assert _prepare(state, ["text", "images"], 276) == {0: [], 1: [(2, 275)]}
+    assert _prepare(state, ["images"], 274, context=276) == {0: [(276, 549)]}
+    # A prefix-cache hit inside an image still needs the full span.
+    assert _prepare(state, ["images"], 38, context=512) == {0: [(276, 549)]}
 
     state.remove_request("images")
     # Dummy batches may contain IDs without a live request.
@@ -119,6 +126,7 @@ def test_mm_ranges_follow_request_across_batches_and_reuse(first_rank):
     ("hf_kwargs", "expected"),
     [
         ({"mm_prefix_span_leading_pad_modulus": 2}, [(3, 7), (9, 13)]),
+        ({"mm_prefix_span_leading_pad_modulus": None}, [(4, 6), (10, 12)]),
         ({}, [(4, 6), (10, 12)]),
     ],
 )
@@ -133,6 +141,17 @@ def test_aligned_image_block_or_embed_mask(hf_kwargs, expected):
         PlaceholderRange(9, 5, is_embed=mask[1:]),
     )
     assert _prepare(state, ["images"], 14) == {0: expected}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("first_rank", [True, False])
+@pytest.mark.parametrize("pad", [0, 1])
+def test_v41_streaming_append_preserves_emitted_padding(first_rank, pad):
+    state = _state(first_rank, mm_prefix_span_leading_pad_modulus=2)
+    # Appending after three tokens flips the original alignment parity.
+    mask = torch.tensor([False] * pad + [True] * 274, device="cpu")
+    _add(state, 0, "stream", PlaceholderRange(6 - pad, 274 + pad, mask))
+    assert _prepare(state, ["stream"], 277, context=3) == {0: [(6, 279)]}
 
 
 @pytest.mark.cpu_test
@@ -160,11 +179,7 @@ def test_text_only_model_has_no_mm_ranges():
     assert _prepare(state, ["text"], 7) is None
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("first_rank", [True, False])
-@pytest.mark.parametrize("length", [5, 274])
-def test_v41_sparse_swa_sees_entire_image_on_each_pp_stage(first_rank, length):
-    state = _state(first_rank, device="cuda")
+def _swa_builder(state):
     spec = SlidingWindowMLASpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=1,
@@ -174,9 +189,17 @@ def test_v41_sparse_swa_sees_entire_image_on_each_pp_stage(first_rank, length):
         cache_dtype_str="auto",
         model_version="deepseek_v4",
     )
-    builder = DeepseekSparseSWAMetadataBuilder(
+    return DeepseekSparseSWAMetadataBuilder(
         spec, ["swa"], state.vllm_config, state.device
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("first_rank", [True, False])
+@pytest.mark.parametrize("length", [5, 274])
+def test_v41_sparse_swa_sees_entire_image_on_each_pp_stage(first_rank, length):
+    state = _state(first_rank, device="cuda")
+    builder = _swa_builder(state)
     _add(
         state,
         0,
@@ -188,3 +211,18 @@ def test_v41_sparse_swa_sees_entire_image_on_each_pp_stage(first_rank, length):
     assert first.prefill_swa_lens[:3].tolist() == [1, 2, 2 + length]
     second = _prepare(state, ["images"], length, context=2 + length, builder=builder)
     assert second.prefill_swa_lens[0].item() == min(WINDOW, 3 + length) + length - 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("first_rank", [True, False])
+def test_swa_span_buffer_only_receives_scheduled_images(first_rank):
+    state = _state(first_rank, device="cuda", mm_prefix_span_leading_pad_modulus=2)
+    # 1050 images exceed the 1024-token step budget. Each request schedules
+    # just one image with a leading pad at position zero.
+    req_ids = ["a", "b", "c"]
+    positions = [PlaceholderRange(0, 275)]
+    positions.extend(PlaceholderRange(1 + i * 274, 274) for i in range(1, 350))
+    for i, req_id in enumerate(req_ids):
+        _add(state, i, req_id, *positions)
+    md = _prepare(state, req_ids, 275, builder=_swa_builder(state))
+    assert md.prefill_swa_lens.view(3, 275)[:, :2].tolist() == [[1, 275]] * 3

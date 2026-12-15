@@ -361,9 +361,12 @@ def compute_mm_prefix_ranges(
         if feature.modality not in ("image", "video"):
             continue
         pos = feature.mm_position
-        if leading_pad_modulus:
-            # DeepSeek's aligned image block includes both sentinels but
-            # excludes the leading compressor alignment tokens.
+        if not pos.length:
+            continue
+        # V4.1 embeds the end sentinel, so its mask describes the exact
+        # block even after a streaming append shifts the placeholder.
+        # V4 masks the sentinels and needs alignment to recover the block.
+        if leading_pad_modulus and (pos.is_embed is None or not pos.is_embed[-1]):
             pad = leading_pad_modulus - 1 - pos.offset % leading_pad_modulus
             spans = [(pos.offset + pad, pos.offset + pos.length - 1)]
         else:
