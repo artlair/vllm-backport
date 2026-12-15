@@ -143,6 +143,10 @@ def test_prepare_dflash_inputs_excludes_rejected_context_suffix():
     assert out.sample_indices[:3].tolist() == [0, 1, 2]
     assert out.sample_pos[:3].tolist() == [13, 14, 15]
     assert out.sample_idx_mapping[:3].tolist() == [2, 2, 2]
+    assert out.sample_idx_mapping[3:].eq(-1).all()
+    assert out.query_slot_mapping[3:].eq(PAD_SLOT_ID).all()
+    assert out.input_buffers.query_start_loc.tolist() == [0, 3, 3, 3, 3]
+    assert out.input_buffers.seq_lens[1:].eq(0).all()
     assert out.temperature[2].item() == 1.0
     assert out.seeds[2].item() == 17
 
@@ -288,6 +292,18 @@ def test_prepare_dflash_inputs_never_writes_the_null_block():
         PAD_SLOT_ID,
         PAD_SLOT_ID,
     ]
+
+
+def test_prepare_dflash_inputs_never_writes_past_the_context_limit():
+    # The block table ends at the 128-token context limit. The last query row
+    # is at position 128; a clamped block lookup would give it slot 160, which
+    # holds the KV of position 124.
+    out = _run_prepare(
+        target_positions=[124, 125, 126, 127],
+        block_table_values=list(range(9, 41)),
+    )
+
+    assert out.query_slot_mapping[:3].tolist() == [162, 163, PAD_SLOT_ID]
 
 
 def test_prepare_dflash_inputs_compiles_once_for_all_query_lengths():

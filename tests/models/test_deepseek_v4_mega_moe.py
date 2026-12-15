@@ -19,7 +19,6 @@ from vllm.models.deepseek_v4.nvidia.model import (
 from vllm.models.deepseek_v4.nvidia.mtp import DeepSeekV4MTP
 from vllm.models.deepseek_v4.nvidia.ops.prepare_megamoe import prepare_megamoe_inputs
 from vllm.models.deepseek_v4_1.common.mm_preprocess import (
-    IMAGE_PAD_ID,
     IMAGE_SENTINEL_BASE_ID,
 )
 from vllm.models.deepseek_v4_1.nvidia.model import DeepseekV4MoE as DeepseekV41MoE
@@ -79,7 +78,7 @@ def test_deepseek_v41_moe_routes_without_hash_table(
         moe = DeepseekV41MoE(v41_moe_config, prefix=f"model.layers.{layer_id}.ffn")
         hidden_states = torch.randn(4, config.hidden_size)
         input_ids = (
-            torch.tensor([42, IMAGE_SENTINEL_BASE_ID, IMAGE_PAD_ID, 129257])
+            torch.tensor([129263, IMAGE_SENTINEL_BASE_ID, 129265, 129268])
             if vision
             else None
         )
@@ -101,7 +100,7 @@ def test_deepseek_v41_moe_routes_without_hash_table(
     ).sqrt()
     bias = moe.gate.e_score_correction_bias
     if vision:
-        image_mask = (input_ids == IMAGE_SENTINEL_BASE_ID) | (input_ids == IMAGE_PAD_ID)
+        image_mask = input_ids == IMAGE_SENTINEL_BASE_ID
         bias = torch.where(image_mask[:, None], moe.gate.bias_vl, bias)
     expected_ids = (scores + bias).topk(top_k, dim=-1).indices
     expected_weights = scores.gather(1, expected_ids)
@@ -819,3 +818,47 @@ def test_deepseek_v4_mega_moe_fused_input_staging_masks_padding():
         fused_topk_weights.view(torch.uint8),
         ref_topk_weights.view(torch.uint8),
     )
+
+
+@pytest.mark.parametrize("base,count", [(129257, 5), (129264, 1)])
+@pytest.mark.parametrize("experts,topk", [(8, 2), (256, 6)])
+def test_v4_router_sentinel_neighbors(base, count, experts, topk):
+    """Check the native and Triton paths on each side of the image range."""
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+        fused_topk_bias,
+    )
+
+    tokens = torch.arange(base - 1, base + 6, device="cuda")
+    logits = torch.zeros(len(tokens), experts, device="cuda")
+    bias = torch.arange(experts, dtype=torch.float32, device="cuda")
+    _, ids = fused_topk_bias(
+        logits,
+        logits,
+        "sqrtsoftplus",
+        bias,
+        topk,
+        True,
+        input_tokens=tokens,
+        bias_vl=-bias,
+        image_sentinel_lo=base,
+        image_sentinel_count=count,
+    )
+    assert ids[:, 0].tolist() == [experts - 1] + [0] * count + [experts - 1] * (
+        6 - count
+    )
+
+
+def test_single_sentinel_rejects_hash_routing_on_construction():
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+        FusedTopKBiasRouter,
+    )
+
+    with pytest.raises(ValueError, match="hash table"):
+        FusedTopKBiasRouter(
+            top_k=2,
+            global_num_experts=8,
+            image_sentinel_lo=129264,
+            image_sentinel_count=1,
+            bias_vl=torch.zeros(8),
+            hash_indices_table=torch.zeros(8, 2),
+        )

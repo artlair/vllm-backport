@@ -30,10 +30,9 @@ from vllm.parser.deepseek_v4 import (
     DSML_TOOL_END,
     DSML_TOOL_START,
     _dsml_arg_converter,
-    _unwrap_wrapper_args,
+    _DsmlParser,
 )
 from vllm.parser.engine.events import EventType
-from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import (
     ParserEngineConfig,
     ParserState,
@@ -148,7 +147,7 @@ def deepseek_v32_config() -> ParserEngineConfig:
     )
 
 
-class DeepSeekV32Parser(ParserEngine):
+class DeepSeekV32Parser(_DsmlParser):
     def __init__(
         self,
         tokenizer: TokenizerLike,
@@ -162,11 +161,3 @@ class DeepSeekV32Parser(ParserEngine):
             parser_engine_config=deepseek_v32_config(),
             **kwargs,
         )
-        self._arg_converter = self._convert_args
-
-    def _convert_args(self, raw_args: str, partial: bool) -> str:
-        result = _dsml_arg_converter(raw_args, partial)
-        if not self._tools:
-            return result
-        func_name = next((s.name for s in self._tool_slots if s.args == raw_args), None)
-        return _unwrap_wrapper_args(result, self._tools, func_name)

@@ -76,7 +76,11 @@ from vllm.utils.mem_utils import (
     format_gib,
     memory_profiling,
 )
-from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
+from vllm.utils.torch_utils import (
+    current_stream,
+    set_random_seed,
+    set_torch_threads_for_runtime,
+)
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
@@ -241,8 +245,18 @@ class Worker(WorkerBase):
             )
         return self._sleep_mode_backend
 
+    def _flush_pp_receives(self) -> None:
+        # Lifecycle calls can synchronize CUDA without a zero-token step.
+        handler = getattr(getattr(self, "model_runner", None), "pp_handler", None)
+        if handler is not None:
+            handler.flush_receives()
+
+    def synchronize_device(self) -> None:
+        self._flush_pp_receives()
+        super().synchronize_device()
+
     def sleep(self, level: int = 1) -> None:
-        torch.accelerator.synchronize()
+        self.synchronize_device()
         free_bytes_before_sleep = torch.accelerator.get_memory_info()[0]
 
         # Save the buffers before level 2 sleep
@@ -303,6 +317,7 @@ class Worker(WorkerBase):
         self.synchronize_device()
 
     def checkpoint_prepare(self) -> None:
+        self._flush_pp_receives()
         checkpoint_prepare_distributed_state()
 
     def checkpoint_restore(self) -> None:
@@ -436,6 +451,8 @@ class Worker(WorkerBase):
             )
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
+            # Select the dedicated stream before the runner caches main_stream.
+            current_stream()
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -1057,6 +1074,10 @@ class Worker(WorkerBase):
         if not self.profiler:
             return nullcontext()
 
+        # A scheduled step may start or stop the profiler and synchronize CUDA.
+        # During profiling, prioritize matching broadcasts over deferring them.
+        if self.profiler.is_active:
+            self._flush_pp_receives()
         self.profiler.step()
         if not self.profiler.is_running:
             return nullcontext()
@@ -1220,6 +1241,10 @@ class Worker(WorkerBase):
                 )
             }
 
+        # Advance profiling before a blocking receive of activation metadata.
+        # Otherwise a peer waiting in profiler synchronization can be waiting
+        # for a broadcast this rank has yet to post.
+        profile_context = self.annotate_profile(scheduler_output)
         if forward_pass and not get_pp_group().is_first_rank:
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(
@@ -1247,7 +1272,7 @@ class Worker(WorkerBase):
                 comm_postprocess=comm_postprocess,
             )
 
-        with self.annotate_profile(scheduler_output):
+        with profile_context:
             if not self.use_v2_model_runner:
                 self.model_runner._pp_step_id = self._pp_step_id
             output = self.model_runner.execute_model(
@@ -1337,12 +1362,14 @@ class Worker(WorkerBase):
                         f"Invalid profiler value of {self.profiler_config.profiler}"
                     )
 
+            self._flush_pp_receives()
             self.profiler.start()
         else:
             if self.profiler is None:
                 logger.warning("Profiler was not started, nothing to stop.")
                 return
             try:
+                self._flush_pp_receives()
                 self.profiler.stop()
             finally:
                 if self.profiler_config.profiler == "proton":
@@ -1515,6 +1542,7 @@ class Worker(WorkerBase):
             self.model_runner.reset_lora_state()
 
     def shutdown(self) -> None:
+        self._flush_pp_receives()
         gc.unfreeze()
 
         # has_kv_transfer_group can be None during interpreter shutdown.

@@ -330,7 +330,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.kv_event_publisher = Mock()
     scheduler.finished_req_ids = set()
     scheduler.finished_req_ids_dict = None
-    scheduler.grammar_compile_error_reqs = set()
+    scheduler.admission_error_reqs = set()
     scheduler.vllm_config = Mock()
     scheduler.vllm_config.model_config.enable_return_routed_experts = False
     scheduler.enable_return_routed_experts = False
@@ -524,7 +524,7 @@ def _create_async_pp_scheduler(
     # pipeline_parallel_size>1 requires that many visible GPUs. Drive with
     # queue_size=pp_size+1 (V2 async PP runs pp_size+1 concurrent batches).
     scheduler.pp_size = pp_size
-    scheduler.use_pp = pp_size > 1
+    scheduler.use_pp = scheduler.skip_idle_steps = pp_size > 1
     return scheduler
 
 
@@ -845,3 +845,51 @@ def test_kv_pressure_preempt_mid_handoff(kv_role: str):
     else:
         assert handoff.is_finished()
         assert handoff.num_output_tokens == 1
+
+
+@pytest.mark.parametrize("drain_prefill", [True, False])
+def test_pp_grammar_needs_drafts_even_after_prefill_drains(drain_prefill: bool):
+    scheduler = _create_async_pp_scheduler(num_spec=4, pp_size=6)
+    (request,) = create_requests(num_requests=1, num_tokens=8, max_tokens=16)
+    scheduler.add_request(request)
+    prefill = scheduler.schedule()
+    assert not prefill.has_structured_output_spec_decode
+    if drain_prefill:
+        scheduler.update_from_output(prefill, _make_model_runner_output(prefill))
+
+    request.structured_output_request = Mock()
+    for _ in range(5):
+        assert scheduler.schedule().total_num_scheduled_tokens == 0
+    decode = scheduler.schedule()
+    assert decode.pending_structured_output_tokens == (not drain_prefill)
+    assert decode.has_structured_output_spec_decode
+
+
+@pytest.mark.parametrize("max_tokens", [1, 4])
+def test_should_schedule_skips_idle_steps(max_tokens: int):
+    """PP: after an empty step that no request needs, no more are scheduled until
+    a request arrives or that step completes. A request that will decode needs
+    them, to advance the PP cadence."""
+    scheduler = _create_async_pp_scheduler(num_spec=0, pp_size=4)
+    (request,) = create_requests(
+        num_requests=1, num_tokens=8, max_tokens=max_tokens, ignore_eos=True
+    )
+    scheduler.add_request(request)
+    prefill = scheduler.schedule()
+    assert prefill.num_scheduled_tokens[request.request_id] == 8
+    assert scheduler.should_schedule()
+
+    # Nothing is schedulable until the cadence elapses or the step returns.
+    idle = scheduler.schedule()
+    assert idle.total_num_scheduled_tokens == 0
+    assert scheduler.should_schedule() == (max_tokens > 1)
+
+    if max_tokens == 1:
+        (other,) = create_requests(1, 8, max_tokens=1, req_ids=["other"])
+        scheduler.add_request(other)
+        assert scheduler.should_schedule()
+        assert scheduler.schedule().num_scheduled_tokens == {"other": 8}
+        assert not scheduler.schedule().total_num_scheduled_tokens
+        assert not scheduler.should_schedule()
+        scheduler.update_from_output(prefill, _make_model_runner_output(prefill))
+        assert scheduler.should_schedule()

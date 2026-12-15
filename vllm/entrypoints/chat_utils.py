@@ -562,12 +562,14 @@ def _get_embeds_data(
     if all(item is None for item in data_items):
         return data_items
 
-    if is_list_of(data_items, torch.Tensor):
+    if is_list_of(data_items, torch.Tensor, check="all"):
         embeds_key = f"{modality}_embeds"
         dict_items = [{embeds_key: item} for item in data_items]
+        for item in dict_items:
+            mm_processor.info.data_parser.validate_embedding_item(modality, item)
         return _merge_embeds(dict_items, mm_processor)[embeds_key]
 
-    if is_list_of(data_items, dict):
+    if is_list_of(data_items, dict, check="all"):
         metadata_fields = mm_processor.info.data_parser.placeholder_metadata_fields(
             modality
         )
@@ -580,9 +582,14 @@ def _get_embeds_data(
             }
             for item in data_items
         ]
+        for item in data_items:
+            mm_processor.info.data_parser.validate_embedding_item(modality, item)
         return _merge_embeds(data_items, mm_processor)
 
-    raise NotImplementedError(type(data_items))
+    raise VLLMValidationError(
+        f"All {modality} embeddings must use the same format "
+        "(tensor, dictionary, or UUID only)."
+    )
 
 
 class BaseMultiModalItemTracker(ABC, Generic[_T]):
@@ -2078,7 +2085,9 @@ def _parse_chat_message_content(
     return result
 
 
-def _postprocess_messages(messages: list[ConversationMessage]) -> None:
+def _postprocess_messages(
+    messages: list[ConversationMessage], *, preserve_tool_arguments: bool = False
+) -> None:
     # per the Transformers docs & maintainers, tool call arguments in
     # assistant-role messages with tool_calls need to be dicts not JSON str -
     # this is how tool-use chat templates will expect them moving forwards
@@ -2111,6 +2120,11 @@ def _postprocess_messages(messages: list[ConversationMessage]) -> None:
                         "of type 'function'.",
                         parameter="tool_calls",
                     )
+
+                if preserve_tool_arguments:
+                    # V4.1 encodes the original OpenAI call, including JSON
+                    # arrays and scalars that generic HF templates cannot use.
+                    continue
 
                 # if arguments is None or empty string, set to {}
                 if content := function.get("arguments"):
@@ -2161,6 +2175,8 @@ def parse_chat_messages(
     content_format: ChatTemplateContentFormat,
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
+    *,
+    preserve_tool_arguments: bool = False,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
@@ -2187,7 +2203,7 @@ def parse_chat_messages(
 
         conversation.extend(sub_messages)
 
-    _postprocess_messages(conversation)
+    _postprocess_messages(conversation, preserve_tool_arguments=preserve_tool_arguments)
 
     mm_data, mm_uuids = mm_tracker.resolve_items()
 
@@ -2200,6 +2216,8 @@ async def parse_chat_messages_async(
     content_format: ChatTemplateContentFormat,
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
+    *,
+    preserve_tool_arguments: bool = False,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
@@ -2226,7 +2244,7 @@ async def parse_chat_messages_async(
 
         conversation.extend(sub_messages)
 
-    _postprocess_messages(conversation)
+    _postprocess_messages(conversation, preserve_tool_arguments=preserve_tool_arguments)
 
     mm_data, mm_uuids = await mm_tracker.resolve_items()
 

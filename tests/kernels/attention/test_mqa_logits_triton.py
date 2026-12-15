@@ -270,9 +270,12 @@ def test_fp8_mqa_logits_triton_clean_logits_false_overwrites_masked():
     out_clean = fp8_mqa_logits_triton(
         q_fp8, (k_fp8, k_scales), weights, ks, ke, clean_logits=True
     )
+    scratch = torch.full((M * N + 16,), 12345.0, device=device)
     out_dirty = fp8_mqa_logits_triton(
-        q_fp8, (k_fp8, k_scales), weights, ks, ke, clean_logits=False
+        q_fp8, (k_fp8, k_scales), weights, ks, ke, clean_logits=False, out=scratch
     )
+    assert out_dirty.data_ptr() == scratch.data_ptr()
+    assert torch.all(scratch[M * N :] == 12345.0)
 
     # Every position the clean run wrote `-inf` to (i.e. outside `[ks, ke)`)
     # must also be `-inf` in the dirty run — otherwise the early-exit left
@@ -660,3 +663,25 @@ def test_fp8_paged_mqa_logits_torch_next_n_reads_planar_cache():
             ] = torch.where(k_offsets[None, :] <= q_offsets[:, None], s, float("-inf"))
 
     assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("clean_logits", [True, False])
+def test_paged_logits_respect_compressed_per_row_lengths(clean_logits):
+    # Consecutive queries may close the same compression group.
+    lengths = torch.tensor([[513, 514], [640, 640]], device="cuda", dtype=torch.int32)
+    q = torch.ones((2, 2, 16, 128), device="cuda").to(torch.float8_e4m3fn)
+    cache = _pack_paged_kv(
+        torch.ones((10, 64, 128), dtype=torch.bfloat16, device="cuda")
+    )
+    weights = torch.ones((4, 16), device="cuda")
+    tables = torch.arange(10, dtype=torch.int32, device="cuda").repeat(2, 1)
+    out = fp8_paged_mqa_logits_triton(
+        q, cache, weights, lengths, tables, 640, clean_logits
+    )
+    visible = torch.arange(640, device="cuda") < lengths.reshape(-1, 1)
+    torch.testing.assert_close(out[visible], torch.full_like(out[visible], 2048.0))
+    if clean_logits:
+        assert torch.isneginf(out[~visible]).all()
+    # A request column still needs the causal offset, even when strided.
+    col = fp8_paged_mqa_logits_triton(q, cache, weights, lengths[:, 1:], tables, 640)
+    assert torch.isfinite(col).sum(1).tolist() == [513, 514, 639, 640]

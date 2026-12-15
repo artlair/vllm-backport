@@ -643,6 +643,28 @@ class EngineCore:
             if draft_token_ids is not None:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
 
+    def _sample_with_grammar(
+        self,
+        scheduler_output: SchedulerOutput,
+        *,
+        deferred: bool,
+    ) -> Future[ModelRunnerOutput]:
+        needs_draft_tokens = scheduler_output.has_structured_output_spec_decode or (
+            deferred
+            and self.check_for_draft_tokens
+            and not self.vllm_config.use_v2_model_runner
+        )
+        if needs_draft_tokens:
+            draft_token_ids = self.model_executor.take_draft_token_ids()
+            if draft_token_ids is not None:
+                # Filter out invalid spec tokens (padded with -1 and skipped by
+                # grammar bitmask computation).
+                self.scheduler.update_draft_token_ids_in_output(
+                    draft_token_ids, scheduler_output
+                )
+        grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+        return self.model_executor.sample_tokens(grammar_output, non_block=True)
+
     def step_with_batch_queue(
         self,
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
@@ -670,7 +692,7 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
-        if self.scheduler.has_requests():
+        if self.scheduler.should_schedule():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
@@ -685,13 +707,10 @@ class EngineCore:
             else:
                 if not scheduler_output.pending_structured_output_tokens:
                     # We aren't waiting for any tokens, get any grammar output
-                    # and sample immediately.
-                    grammar_output = self.scheduler.get_grammar_bitmask(
-                        scheduler_output
-                    )
-                    future = self.model_executor.sample_tokens(
-                        grammar_output, non_block=True
-                    )
+                    # and sample immediately. A PP gap can drain the previous
+                    # output before this decode, so draft IDs may still need to
+                    # replace scheduler placeholders.
+                    future = self._sample_with_grammar(scheduler_output, deferred=False)
                 else:
                     # We need to defer sampling until we have processed the model output
                     # from the prior step.
@@ -701,7 +720,7 @@ class EngineCore:
                 # Add this step's future to the queue.
                 batch_queue.appendleft((future, scheduler_output, exec_future))
                 if len(batch_queue) < self.batch_queue_size and (
-                    model_executed or self.scheduler.has_requests()
+                    model_executed or self.scheduler.should_schedule()
                 ):
                     # Don't block on next worker response unless the queue is full
                     # or there are no more requests to schedule.
@@ -738,23 +757,10 @@ class EngineCore:
         # in a field and do it immediately once step_with_batch_queue is
         # re-called. The latter slightly favors TTFT over TPOT/throughput.
         if deferred_scheduler_output:
-            # When draft tokens are used with structured output, validate them
-            # before computing the grammar bitmask for the deferred request.
-            if self.check_for_draft_tokens:
-                draft_token_ids = self.model_executor.take_draft_token_ids()
-                if draft_token_ids is not None:
-                    # Update the draft token ids in the scheduler output to
-                    # filter out the invalid spec tokens, which will be padded
-                    # with -1 and skipped by the grammar bitmask computation.
-                    self.scheduler.update_draft_token_ids_in_output(
-                        draft_token_ids, deferred_scheduler_output
-                    )
             # We now have the tokens needed to compute the bitmask for the
-            # deferred request. Get the bitmask and call sample tokens.
-            grammar_output = self.scheduler.get_grammar_bitmask(
-                deferred_scheduler_output
-            )
-            future = self.model_executor.sample_tokens(grammar_output, non_block=True)
+            # deferred request. Validate draft tokens if needed, get the
+            # bitmask, and sample.
+            future = self._sample_with_grammar(deferred_scheduler_output, deferred=True)
             batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
         return engine_core_outputs, model_executed

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ctypes
 import gc
 import json
 import time
 from collections import Counter
 from contextlib import contextmanager, suppress
-from typing import Any
+from typing import Any, TypeVar
 
 import vllm.envs as envs
 from vllm.logger import init_logger
@@ -134,6 +135,33 @@ def freeze_gc_heap() -> None:
     gc.collect(2)
     # Freeze all GC tracked objects
     gc.freeze()
+
+
+_T = TypeVar("_T")
+
+# PyDLL holds the GIL on GIL-enabled builds. Only untrack unshared objects.
+_PyObject_GC_UnTrack = ctypes.pythonapi.PyObject_GC_UnTrack
+_PyObject_GC_UnTrack.argtypes = [ctypes.py_object]
+_PyObject_GC_UnTrack.restype = None
+
+
+def gc_untrack(obj: _T) -> _T:
+    """Exclude a newly created, unshared container from cyclic GC.
+
+    Reference counting still frees it, but any cycle through it will leak.
+    Elements must never refer back to the container. Keep dict keys and
+    values atomic for the entire lifetime of the dict. CPython 3.14 can
+    leave a dict untracked even after a tracked value is inserted.
+    Objects already outside cyclic GC are returned unchanged.
+    """
+    if gc.is_tracked(obj):
+        _PyObject_GC_UnTrack(obj)
+    return obj
+
+
+def untracked_list() -> list[Any]:
+    """An empty list that the cyclic GC never traverses (see `gc_untrack`)."""
+    return gc_untrack([])
 
 
 def maybe_attach_gc_debug_callback() -> None:

@@ -1325,3 +1325,95 @@ def test_token_logprobs_large_batch_int64_row_offset():
     assert torch.allclose(logprobs[last, 0], ref, atol=1e-2), (
         f"logprob {logprobs[last, 0].item()} != ref {ref.item()}"
     )
+
+
+def _identity_logits(hidden_states: torch.Tensor) -> torch.Tensor:
+    return hidden_states
+
+
+@pytest.mark.parametrize("split_topk", [False, True])
+@pytest.mark.parametrize("num_prompt_logprobs", [-1, 3])
+def test_chunked_prompt_logprobs_match_unchunked(
+    num_prompt_logprobs: int, split_topk: bool
+):
+    """Chunks, and top-k blocks within them, written into preallocated outputs
+    must match one unchunked pass."""
+    if not current_platform.is_cuda_alike():
+        pytest.skip("the logprob kernels are Triton")
+    from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+    from vllm.v1.worker.gpu.sample.prompt_logprob import (
+        CHUNK_SIZE,
+        TOPK_MAX_ELEMENTS,
+        compute_prompt_logprobs_with_chunking,
+    )
+
+    # Blocks of 100 rows at full vocab, straddling the chunk boundaries.
+    topk_max_elements = 100 * 513 if split_topk else TOPK_MAX_ELEMENTS
+    device = torch.device(current_platform.device_type)
+    vocab_size = 512
+    num_tokens = 2 * CHUNK_SIZE + 3
+    # Distinct values per row, since topk's order among ties can vary with the
+    # number of rows ranked together.
+    logits = torch.rand(num_tokens, vocab_size, device=device).argsort(dim=-1)
+    logits = logits.float() / vocab_size
+    prompt_token_ids = torch.randint(vocab_size, (num_tokens,), device=device)
+
+    token_ids, logprobs, ranks = compute_prompt_logprobs_with_chunking(
+        prompt_token_ids,
+        logits,
+        _identity_logits,
+        num_prompt_logprobs,
+        topk_max_elements=topk_max_elements,
+    )
+
+    num_logprobs = vocab_size if num_prompt_logprobs == -1 else num_prompt_logprobs
+    expected = compute_topk_scores(logits, num_logprobs, prompt_token_ids)
+    assert token_ids.dtype == torch.int32
+    torch.testing.assert_close(token_ids, expected.logprob_token_ids.to(torch.int32))
+    torch.testing.assert_close(logprobs, expected.logprobs)
+    torch.testing.assert_close(ranks, expected.selected_token_ranks)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Requires Triton")
+@pytest.mark.parametrize("logprobs_mode", ["raw_logprobs", "raw_logits"])
+@pytest.mark.parametrize("num_prompt_logprobs", [0, 3, -1])
+def test_prompt_logprobs_out_of_vocab(
+    logprobs_mode: LogprobsMode, num_prompt_logprobs: int
+) -> None:
+    """OOV prompt tokens score -inf without changing vocabulary scores."""
+    from vllm.v1.worker.gpu.sample.prompt_logprob import (
+        CHUNK_SIZE,
+        compute_prompt_logprobs_with_chunking,
+    )
+
+    vocab_size = 32
+    device = current_platform.device_type
+    # A padded row makes an unguarded OOV read deterministic and in-allocation.
+    backing = torch.full((CHUNK_SIZE + 3, vocab_size + 1), 7.0, device=device)
+    logits = backing[:, :vocab_size]
+    logits[:] = torch.arange(vocab_size, device=device) / vocab_size
+    prompt_token_ids = torch.arange(len(logits), device=device) % vocab_size
+    prompt_token_ids[[0, CHUNK_SIZE - 1, CHUNK_SIZE, CHUNK_SIZE + 2]] = vocab_size
+    oov_mask = prompt_token_ids == vocab_size
+
+    token_ids, scores, ranks = compute_prompt_logprobs_with_chunking(
+        prompt_token_ids,
+        logits,
+        _identity_logits,
+        num_prompt_logprobs,
+        logprobs_mode,
+    )
+
+    torch.testing.assert_close(token_ids[:, 0].long(), prompt_token_ids)
+    assert torch.isneginf(scores[oov_mask, 0]).all()
+    assert (ranks[oov_mask] == vocab_size + 1).all()
+    reference = logits if logprobs_mode == "raw_logits" else logits.log_softmax(-1)
+    expected = (
+        reference[~oov_mask].gather(1, prompt_token_ids[~oov_mask, None]).squeeze(1)
+    )
+    torch.testing.assert_close(scores[~oov_mask, 0], expected)
+    assert (ranks[~oov_mask] == vocab_size - prompt_token_ids[~oov_mask]).all()
+    num_logprobs = vocab_size if num_prompt_logprobs == -1 else num_prompt_logprobs
+    expected_scores, expected_ids = reference.topk(num_logprobs, dim=-1)
+    torch.testing.assert_close(token_ids[:, 1:].long(), expected_ids)
+    torch.testing.assert_close(scores[:, 1:], expected_scores)

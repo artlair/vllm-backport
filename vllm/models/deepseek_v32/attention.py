@@ -459,6 +459,7 @@ class DeepseekV32Attention(MLAAttention):
                     self._vllm_config.parallel_config.cp_kv_cache_interleave_size
                 ),
                 skip_topk_buffer_clear=True,
+                max_decode_rows=self.indexer.indexer_op.max_decode_rows,
             )
 
         attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(

@@ -10,6 +10,8 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncGenerator
+from itertools import groupby
+from operator import itemgetter
 from typing import Any
 
 import jinja2
@@ -49,8 +51,16 @@ from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
 from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.utils.jsontree import decode_tool_arguments
 
 logger = logging.getLogger(__name__)
+
+
+def _decode_tool_input(arguments: str) -> dict[str, Any]:
+    value = decode_tool_arguments(arguments)
+    if not isinstance(value, dict):
+        raise ValueError("Anthropic tool input must be a JSON object")
+    return value
 
 
 def _build_anthropic_usage(
@@ -140,6 +150,13 @@ class AnthropicServingMessages(OpenAIServingChat):
         }
         self._merge_inline_system = self._detect_merge_inline_system(chat_template)
 
+    def _tool_call_finish_reason(self, finish_reason: str | None) -> str:
+        # Truncated tool input is incomplete. Report max_tokens even when
+        # the parser has already emitted a tool call.
+        if finish_reason == "length":
+            return finish_reason
+        return super()._tool_call_finish_reason(finish_reason)
+
     @staticmethod
     def _detect_merge_inline_system(chat_template: str | None) -> bool:
         """Auto-detect whether the chat template requires system-first ordering.
@@ -196,6 +213,8 @@ class AnthropicServingMessages(OpenAIServingChat):
         anthropic_request: AnthropicMessagesRequest | AnthropicCountTokensRequest,
         *,
         merge_inline_system: bool = False,
+        inline_tool_images: bool = False,
+        default_chat_template_kwargs: dict[str, Any] | None = None,
     ) -> ChatCompletionRequest:
         """Convert Anthropic message format to OpenAI format"""
         openai_messages: list[dict[str, Any]] = []
@@ -208,11 +227,35 @@ class AnthropicServingMessages(OpenAIServingChat):
         cls._convert_messages(
             anthropic_request.messages,
             openai_messages,
+            inline_tool_images=inline_tool_images,
             merge_inline_system=merge_inline_system,
         )
         req = cls._build_base_request(anthropic_request, openai_messages)
-        cls._handle_streaming_options(req, anthropic_request)
         cls._handle_output_config(req, anthropic_request)
+        if inline_tool_images:
+            # V4.1 accepts either alias. Pin both so effort and server defaults
+            # cannot opt an Anthropic request into extended thinking.
+            controls = req.chat_template_kwargs
+            assert controls is not None
+            flags = (controls.get("thinking"), controls.get("enable_thinking"))
+            enabled = any(flags) and all(flag for flag in flags if flag is not None)
+            controls["thinking"] = controls["enable_thinking"] = enabled
+            # A nonempty defaults map would otherwise silently discard
+            # "auto" during the merge, bypassing V4.1 effort validation.
+            if (
+                req.reasoning_effort is None
+                and controls.get("reasoning_effort") == "auto"
+            ):
+                raise ValueError("DeepSeek V4.1 reasoning_effort cannot be 'auto'")
+            # Only a server default of "none" would disable explicit thinking.
+            defaults = default_chat_template_kwargs or {}
+            if (
+                enabled
+                and controls.get("reasoning_effort") is None
+                and defaults.get("reasoning_effort") == "none"
+            ):
+                controls["reasoning_effort"] = "high"
+        cls._handle_streaming_options(req, anthropic_request)
         cls._convert_tool_choice(anthropic_request, req)
         cls._convert_tools(anthropic_request, req)
         return req
@@ -278,6 +321,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         openai_messages: list[dict[str, Any]],
         *,
         merge_inline_system: bool = False,
+        inline_tool_images: bool = False,
     ) -> None:
         """Convert Anthropic messages to OpenAI format"""
         for msg in messages:
@@ -299,7 +343,12 @@ class AnthropicServingMessages(OpenAIServingChat):
             if isinstance(msg.content, str):
                 openai_msg["content"] = msg.content
             else:
-                cls._convert_message_content(msg, openai_msg, openai_messages)
+                cls._convert_message_content(
+                    msg,
+                    openai_msg,
+                    openai_messages,
+                    inline_tool_images=inline_tool_images,
+                )
 
             if not (msg.role == "user" and "content" not in openai_msg):
                 openai_messages.append(openai_msg)
@@ -310,6 +359,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         msg,
         openai_msg: dict[str, Any],
         openai_messages: list[dict[str, Any]],
+        inline_tool_images: bool = False,
     ) -> None:
         """Convert complex message content blocks"""
         content_parts: list[dict[str, Any]] = []
@@ -324,6 +374,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                 tool_calls,
                 reasoning_parts,
                 openai_messages,
+                inline_tool_images=inline_tool_images,
             )
 
         if reasoning_parts:
@@ -349,6 +400,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         tool_calls: list[dict[str, Any]],
         reasoning_parts: list[str],
         openai_messages: list[dict[str, Any]],
+        inline_tool_images: bool = False,
     ) -> None:
         """Convert individual content block"""
         if block.type == "text" and block.text:
@@ -367,7 +419,13 @@ class AnthropicServingMessages(OpenAIServingChat):
         elif block.type == "tool_use":
             cls._convert_tool_use_block(block, tool_calls)
         elif block.type == "tool_result":
-            cls._convert_tool_result_block(block, role, openai_messages, content_parts)
+            cls._convert_tool_result_block(
+                block,
+                role,
+                openai_messages,
+                content_parts,
+                inline_tool_images=inline_tool_images,
+            )
         elif block.type == "tool_reference":
             # Tool references are expanded during tool_result processing
             # when they appear inside tool_result content.
@@ -393,10 +451,13 @@ class AnthropicServingMessages(OpenAIServingChat):
         role: str,
         openai_messages: list[dict[str, Any]],
         content_parts: list[dict[str, Any]],
+        inline_tool_images: bool = False,
     ) -> None:
         """Convert tool_result block to OpenAI format"""
         if role == "user":
-            cls._convert_user_tool_result(block, openai_messages)
+            cls._convert_user_tool_result(
+                block, openai_messages, inline_tool_images=inline_tool_images
+            )
         else:
             tool_result_text = str(block.content) if block.content else ""
             content_parts.append(
@@ -405,63 +466,63 @@ class AnthropicServingMessages(OpenAIServingChat):
 
     @classmethod
     def _convert_user_tool_result(
-        cls, block, openai_messages: list[dict[str, Any]]
+        cls,
+        block,
+        openai_messages: list[dict[str, Any]],
+        inline_tool_images: bool = False,
     ) -> None:
         """Convert user tool_result with text and image support"""
-        tool_text = ""
-        tool_image_urls: list[str] = []
-        tool_reference: list[dict[str, Any]] = []
-
-        if isinstance(block.content, str):
-            tool_text = block.content
-        elif isinstance(block.content, list):
-            text_parts: list[str] = []
+        parts: list[dict[str, Any]] = []
+        if isinstance(block.content, list):
             for item in block.content:
                 if not isinstance(item, dict):
                     continue
                 item_type = item.get("type")
                 if item_type == "text":
-                    text_parts.append(item.get("text", ""))
+                    parts.append({"type": "text", "text": item.get("text") or ""})
                 elif item_type == "image":
-                    source = item.get("source", {})
-                    url = cls._convert_image_source_to_url(source)
+                    url = cls._convert_image_source_to_url(item.get("source", {}))
                     if url:
-                        tool_image_urls.append(url)
+                        parts.append({"type": "image_url", "image_url": {"url": url}})
                 elif item_type == "tool_reference":
-                    ref_name = item.get("tool_name") or item.get("name")
-                    if ref_name:
-                        tool_reference.append(
-                            {"type": "tool_reference", "name": ref_name}
-                        )
-            tool_text = "\n".join(text_parts)
+                    name = item.get("tool_name") or item.get("name")
+                    if name:
+                        parts.append({"type": "tool_reference", "name": name})
 
+        images: list[dict[str, Any]] = []
+        tool_content: str | list[dict[str, Any]]
+        if isinstance(block.content, str):
+            tool_content = block.content
+        elif inline_tool_images:
+            # V4.1 reorders results by call id. Keep references, captions and
+            # images in their original order within the corresponding result.
+            # Anthropic joins adjacent text with one newline. Leave media
+            # and references as separate parts for the V4.1 renderer.
+            inline_parts: list[dict[str, Any]] = []
+            for kind, group in groupby(parts, key=itemgetter("type")):
+                if kind == "text":
+                    text = "\n".join(part["text"] for part in group)
+                    inline_parts.append({"type": "text", "text": text})
+                else:
+                    inline_parts.extend(group)
+            tool_content = inline_parts or ""
+        else:
+            images = [part for part in parts if part["type"] == "image_url"]
+            refs = [part for part in parts if part["type"] == "tool_reference"]
+            text = "\n".join(part["text"] for part in parts if part["type"] == "text")
+            if refs and text:
+                refs.append({"type": "text", "text": text})
+            tool_content = refs or text
         openai_messages.append(
             {
                 "role": "tool",
                 "tool_call_id": block.tool_use_id or "",
-                "content": tool_text or "",
+                "content": tool_content,
             }
         )
 
-        if tool_image_urls:
-            openai_messages.append(
-                {
-                    "role": "user",
-                    "content": [  # type: ignore[dict-item]
-                        {"type": "image_url", "image_url": {"url": img}}
-                        for img in tool_image_urls
-                    ],
-                }
-            )
-
-        if tool_reference:
-            openai_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": block.tool_use_id or "",
-                    "content": tool_reference,  # type: ignore[dict-item]
-                }
-            )
+        if images:
+            openai_messages.append({"role": "user", "content": images})
 
     @classmethod
     def _resolve_chat_template_kwargs(
@@ -478,7 +539,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         Explicit client-provided template kwargs win.
         """
         kwargs = dict(anthropic_request.chat_template_kwargs or {})
-        if "thinking" not in kwargs and "enable_thinking" not in kwargs:
+        if kwargs.get("thinking") is None and kwargs.get("enable_thinking") is None:
             kwargs["thinking"] = (
                 anthropic_request.thinking is not None
                 and anthropic_request.thinking.type != "disabled"
@@ -628,6 +689,8 @@ class AnthropicServingMessages(OpenAIServingChat):
         chat_req = self.to_chat_completion_request(
             request,
             merge_inline_system=self._merge_inline_system,
+            inline_tool_images=self.model_config.tokenizer_mode == "deepseek_v41",
+            default_chat_template_kwargs=self.default_chat_template_kwargs,
         )
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("Convert to OpenAI request %s", chat_req.model_dump_json())
@@ -689,7 +752,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                 type="tool_use",
                 id=tool_call.id,
                 name=tool_call.function.name,
-                input=json.loads(tool_call.function.arguments),
+                input=_decode_tool_input(tool_call.function.arguments),
             )
             content += [anthropic_tool_call]
 
@@ -718,6 +781,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                     self.signature_emitted: bool = False
                     self.tool_use_id: str | None = None
                     self.pending_content: list[str] = []
+                    self.tool_arguments: list[str] = []
 
                 def reset(self) -> None:
                     self.block_type = None
@@ -726,6 +790,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                     self.signature_emitted = False
                     self.tool_use_id = None
                     self.pending_content.clear()
+                    self.tool_arguments.clear()
 
                 def start(self, block: AnthropicContentBlock) -> None:
                     self.block_type = block.type
@@ -752,7 +817,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             # Map from tool call index to tool_use_id
             tool_index_to_id: dict[int, str] = {}
 
-            def stop_active_block():
+            def stop_active_block(*, truncated: bool = False):
                 events: list[str] = []
                 if state.block_type is None:
                     return events
@@ -772,6 +837,10 @@ class AnthropicServingMessages(OpenAIServingChat):
                     data = chunk.model_dump_json(exclude_unset=True)
                     events.append(wrap_data_with_event(data, "content_block_delta"))
                     state.signature_emitted = True
+                if state.tool_arguments and not truncated:
+                    # Only complete inputs are materialized. Truncated
+                    # fragments remain partial JSON and end with max_tokens.
+                    _decode_tool_input("".join(state.tool_arguments))
                 stop_chunk = AnthropicStreamEvent(
                     index=state.block_index,
                     type="content_block_stop",
@@ -793,10 +862,14 @@ class AnthropicServingMessages(OpenAIServingChat):
                 state.start(block)
                 return event
 
-            def stop_and_flush() -> list[str]:
+            def stop_and_flush(*, final: bool = False) -> list[str]:
                 buffered = list(state.pending_content)
                 state.pending_content.clear()
-                events = stop_active_block()
+                # A new block or trailing text completes the preceding call,
+                # even if both arrive in the last length-limited chunk.
+                events = stop_active_block(
+                    truncated=final and finish_reason == "length" and not buffered
+                )
                 if not buffered:
                     return events
                 text = "".join(buffered)
@@ -815,7 +888,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                 if item.startswith("data:"):
                     data_str = item[5:].strip().rstrip("\n")
                     if data_str == "[DONE]":
-                        for event in stop_and_flush():
+                        for event in stop_and_flush(final=True):
                             yield event
                         stop_message = AnthropicStreamEvent(
                             type="message_stop",
@@ -881,7 +954,7 @@ class AnthropicServingMessages(OpenAIServingChat):
 
                         # last chunk including usage info
                         if len(origin_chunk.choices) == 0:
-                            for event in stop_and_flush():
+                            for event in stop_and_flush(final=True):
                                 yield event
                             if isinstance(stop_sequence, str):
                                 stop_delta = AnthropicDelta(
@@ -1002,6 +1075,9 @@ class AnthropicServingMessages(OpenAIServingChat):
                                         and tool_call.function.arguments
                                         and state.tool_use_id == tool_call.id
                                     ):
+                                        state.tool_arguments.append(
+                                            tool_call.function.arguments
+                                        )
                                         chunk = AnthropicStreamEvent(
                                             index=(
                                                 state.block_index
@@ -1027,6 +1103,9 @@ class AnthropicServingMessages(OpenAIServingChat):
                                         and tool_call.function.arguments
                                         and state.tool_use_id == tool_use_id
                                     ):
+                                        state.tool_arguments.append(
+                                            tool_call.function.arguments
+                                        )
                                         chunk = AnthropicStreamEvent(
                                             index=(
                                                 state.block_index
@@ -1075,6 +1154,8 @@ class AnthropicServingMessages(OpenAIServingChat):
         chat_req = self.to_chat_completion_request(
             request,
             merge_inline_system=self._merge_inline_system,
+            inline_tool_images=self.model_config.tokenizer_mode == "deepseek_v41",
+            default_chat_template_kwargs=self.default_chat_template_kwargs,
         )
         result = await self.render_chat_request(chat_req)
         if isinstance(result, ErrorResponse):

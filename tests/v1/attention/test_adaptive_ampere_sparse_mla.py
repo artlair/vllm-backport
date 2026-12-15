@@ -18,7 +18,10 @@ These tests pin the two claims the Ampere builders now make:
 """
 
 import math
+import threading
+from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -29,11 +32,17 @@ from tests.kernels.attention.test_rocm_triton_attn_dsv4 import (
     _read_fp8_ds_mla_cache_rows,
 )
 from tests.v1.attention.utils import create_vllm_config
+from vllm.config import set_current_vllm_config
+from vllm.forward_context import ForwardContext, override_forward_context
+from vllm.model_executor.layers import sparse_attn_indexer as indexer
+from vllm.models.deepseek_v4_1.amd import rocm
 from vllm.models.deepseek_v4_1.amd.rocm import (
     DeepseekV4ROCMAiterMLASparseBackend,
     DeepseekV4ROCMAiterSparseSWAMetadataBuilder,
     DeepseekV41ROCMAiterMLAAttention,
     DeepseekV41ROCMAiterSparseSWABackend,
+    _combine_topk_swa_indices_torch,
+    combine_topk_swa_indices,
     compute_global_topk_ragged_indices_and_indptr,
 )
 from vllm.models.deepseek_v4_1.ampere.ampere_sparse import (
@@ -49,7 +58,7 @@ from vllm.models.deepseek_v4_1.common.ops.cache_utils import (
 from vllm.models.deepseek_v4_1.sparse_mla import DeepseekV4SparseMLAMetadataBuilder
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.utils.torch_utils import current_stream
+from vllm.utils import torch_utils
 from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadataBuilder,
@@ -61,6 +70,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowMLASpec,
     get_kv_quant_mode,
 )
+from vllm.v1.worker import workspace
 from vllm.v1.worker.block_table import get_block_table_width
 from vllm.v1.worker.gpu.attn_utils import (
     get_attn_cg_support,
@@ -178,8 +188,12 @@ def _common_metadata(
     query_start_loc[1:] = torch.tensor(
         query_lens, dtype=torch.int32, device=device
     ).cumsum(0)
-    cpu_query_start_loc = torch.zeros(len(cpu_query_lens) + 1, dtype=torch.int32)
-    cpu_query_start_loc[1:] = torch.tensor(cpu_query_lens, dtype=torch.int32).cumsum(0)
+    cpu_query_start_loc = torch.zeros(
+        len(cpu_query_lens) + 1, dtype=torch.int32, device="cpu"
+    )
+    cpu_query_start_loc[1:] = torch.tensor(
+        cpu_query_lens, dtype=torch.int32, device="cpu"
+    ).cumsum(0)
     seq_lens_t = torch.tensor(seq_lens, dtype=torch.int32, device=device)
     return CommonAttentionMetadata(
         query_start_loc=query_start_loc,
@@ -650,6 +664,9 @@ def test_indexer_decode_metadata_uses_device_rows_for_any_next_n(
         spec, ["indexer"], config, device, block_table_width=width
     )
     assert builder.use_flattening, "adaptive SM8x decode must flatten"
+    assert builder.expanded_block_table_buffer.shape[0] == 16 * (
+        1 + num_speculative_tokens
+    )
     metadata = builder.build(
         0,
         _common_metadata(
@@ -947,7 +964,7 @@ _REPLAY_BATCHES = {
 
 @GPU
 @pytest.mark.parametrize("bucket", sorted(_REPLAY_BATCHES))
-def test_captured_decode_replay_matches_per_request_reference(bucket):
+def test_captured_decode_replay_matches_per_request_reference(bucket, monkeypatch):
     """A FULL decode graph must follow the live split it is replayed with.
 
     Capture happens with a full bucket, where every row is live. Replay then
@@ -956,6 +973,8 @@ def test_captured_decode_replay_matches_per_request_reference(bucket):
     must match an independent per-token reference and the padded rows must stay
     finite garbage instead of leaking into the live rows.
     """
+    # Graph teardown restores stream zero via vLLM's patched set_stream.
+    monkeypatch.setattr(torch_utils, "_current_stream_tls", threading.local())
     config = _lane_config(adaptive=True)
     rig = _DecodeRig(config, max_num_reqs=16, bucket=bucket)
     capture_batch, *replay_batches = _REPLAY_BATCHES[bucket]
@@ -967,10 +986,9 @@ def test_captured_decode_replay_matches_per_request_reference(bucket):
     # Warm up outside the graph so the Triton kernels are compiled.
     rig.run_decode(capture_metadata)
     graph = torch.cuda.CUDAGraph()
-    # Capture on the process's dedicated stream, as the runner does. Letting
-    # torch.cuda.graph pick a side stream leaves the vllm stream tracker back on
-    # the default stream, which later captures in this process cannot use.
-    with torch.cuda.graph(graph, stream=current_stream()):
+    # PyTorch selects a non-default capture stream even after another
+    # graph test has restored stream zero.
+    with torch.cuda.graph(graph):
         rig.run_decode(capture_metadata)
 
     for batch in [capture_batch, *replay_batches]:
@@ -995,3 +1013,376 @@ def test_captured_decode_replay_matches_per_request_reference(bucket):
         assert (
             bucket * WINDOW <= rig.swa_builder.decode_swa_ragged_indices_buffer.numel()
         )
+
+
+@GPU
+@pytest.mark.parametrize("ratio", [0, 1, 2])
+@pytest.mark.parametrize("max_image_tokens", [0, 1024])
+@patch.object(rocm, "_combine_topk_swa_indices_torch", side_effect=AssertionError)
+def test_prefill_warmup_covers_text_and_image_widths(
+    _fallback, ratio, max_image_tokens
+):
+    topk = 512 if ratio else 0
+    warmup = rocm._COMBINE_TOPK_SWA_WARMUP
+    keys = warmup.get_warmup_keys(
+        topk=topk,
+        compress_ratio=ratio,
+        window_size=WINDOW,
+        max_image_tokens=max_image_tokens,
+    )
+    assert {key.swa_width for key in keys} == {WINDOW, WINDOW + max_image_tokens}
+    # Start cold even if an earlier test has already compiled these signatures.
+    kernel = rocm._combine_topk_swa_indices_kernel
+    with patch.dict(kernel.device_caches, clear=True):
+        for key in keys:
+            warmup.compile(key)
+        cache = kernel.device_caches[torch.accelerator.current_device_index()][0]
+        warmed = set(cache)
+        assert len(warmed) == len(keys)
+        # A mixed batch offsets the per-request and visibility pointers.
+        starts = torch.tensor([0, 5, 21], device="cuda", dtype=torch.int32)
+        seq = torch.tensor([5, 16], device="cuda", dtype=torch.int32)
+        rows = torch.arange(512, device="cuda", dtype=torch.int32).repeat(21, 1)
+        offsets = torch.arange(-5, 16, device="cuda", dtype=torch.int32)
+        n = 16 // ratio if ratio else 0
+        for images in [False, True] if max_image_tokens else [False]:
+            combine_topk_swa_indices(
+                rows[5:],
+                starts[1:],
+                seq[1:],
+                seq[1:],
+                WINDOW,
+                ratio,
+                topk,
+                n + 16,
+                n,
+                left_visible=offsets[5:] if images else None,
+                right_visible=(15 - offsets)[5:] if images else None,
+                max_image_tokens=max_image_tokens,
+            )
+            assert set(cache) == warmed
+
+
+@GPU
+@patch.object(rocm, "_combine_topk_swa_indices_torch", side_effect=AssertionError)
+def test_full_image_keeps_the_last_swa_tile(_fallback):
+    # 127 cached text positions and a full image occupy all but one column.
+    left = torch.arange(1024, device="cuda", dtype=torch.int32)
+    starts = torch.tensor([0, 1024], device="cuda", dtype=torch.int32)
+    seq = torch.tensor([1151], device="cuda", dtype=torch.int32)
+    indices, lens = combine_topk_swa_indices(
+        left[:, None],
+        starts,
+        seq,
+        seq,
+        WINDOW,
+        0,
+        0,
+        1151,
+        0,
+        left_visible=left,
+        right_visible=left.flip(0),
+        max_image_tokens=1024,
+    )
+    assert lens[0].item() == 1151
+    assert indices[0].tolist() == [*range(1151), -1]
+
+
+@GPU
+@pytest.mark.parametrize("ratio", [0, 1, 2])
+@pytest.mark.parametrize("image_gather", [None, 4, 0])
+def test_mixed_prefill_indices_match_cached_window(ratio, image_gather):
+    images = image_gather is not None
+    last_gather = image_gather if images else 4
+    # Slice off a decode request, leaving unaligned pointers and a nonzero base.
+    starts = torch.tensor([0, 5, 8, 10], device="cuda", dtype=torch.int32)
+    seq = torch.tensor([5, 3, 16], device="cuda", dtype=torch.int32)
+    gather = torch.tensor([5, 3, last_gather], device="cuda", dtype=torch.int32)
+    topk = torch.tensor([[0, -1, 9, 3]] * 5, device="cuda", dtype=torch.int32)
+    n = 8 if ratio else 0
+    m = n + 4
+    # The second span [10, 17] extends past both ends of its gather.
+    # Even an empty gather must leave compressed counts intact.
+    left = right = None
+    if images:
+        left = torch.tensor([0, 1, 2, 4, 5], device="cuda", dtype=torch.int32)
+        # With no gathered KV, end the first query before the empty region.
+        right = torch.tensor(
+            [2, 1, 0, 3 if last_gather else 0, 2], device="cuda", dtype=torch.int32
+        )
+    indices, lens = combine_topk_swa_indices(
+        topk,
+        starts[1:],
+        seq[1:],
+        gather[1:],
+        3,
+        ratio,
+        4 if ratio else 0,
+        m,
+        n,
+        left_visible=left,
+        right_visible=right,
+        max_image_tokens=128,
+    )
+    assert indices.shape[1] == (256 if images else 128)
+    expected = torch.full_like(indices, -1)
+    lengths = []
+    for row, pos in enumerate([0, 1, 2, 14, 15]):
+        base = m if row >= 3 else 0
+        prefix = 12 if row >= 3 else 0
+        k = min(4, (pos + 1) // ratio) if ratio else 0
+        entries = [base, -1, -1, base + 3][:k]
+        if images:
+            entries.extend(base + n + j for j in range(last_gather if row >= 3 else 3))
+        else:
+            entries.extend(
+                base + n + j - prefix for j in range(max(0, pos - 2), pos + 1)
+            )
+        expected[row, : len(entries)] = torch.tensor(entries, device="cuda")
+        lengths.append(len(entries))
+    assert lens.tolist() == lengths
+    torch.testing.assert_close(indices, expected)
+
+    torch_indices, torch_lens = _combine_topk_swa_indices_torch(
+        torch.full_like(indices, -1),
+        torch.empty_like(lens),
+        topk,
+        starts[1:],
+        seq[1:],
+        gather[1:],
+        3,
+        ratio,
+        4 if ratio else 0,
+        m,
+        n,
+        left_visible=left,
+        right_visible=right,
+        max_image_tokens=128,
+    )
+    assert torch_lens.tolist() == lengths
+    torch.testing.assert_close(torch_indices, expected)
+
+
+@GPU
+def test_decode_compacts_holes_before_mapping_physical_slots():
+    rows = torch.full((3, 2048), -1, dtype=torch.int32, device="cuda")
+    rows[:, 0] = 1
+    rows[:, 1025] = 5
+    rows[:, -1] = 2
+    slots, indptr, lengths = compute_global_topk_ragged_indices_and_indptr(
+        rows,
+        torch.tensor([0, 1, 0], dtype=torch.int32, device="cuda"),
+        torch.tensor([[3, 2], [4, 1]], dtype=torch.int32, device="cuda"),
+        4,
+        torch.tensor([True, True, False], device="cuda"),
+    )
+    assert indptr.tolist() == [0, 3, 6, 6]
+    assert lengths.tolist() == [3, 3, 0]
+    assert slots[:6].tolist() == [13, 9, 14, 17, 5, 18]
+
+
+def _prefill_layer(config, ratio, topk_indices, chunk_size):
+    return SimpleNamespace(
+        topk_indices_buffer=topk_indices,
+        compress_ratio=ratio,
+        compressed_cache_prefix="compressed",
+        is_kv_source=False,
+        PREFILL_CHUNK_SIZE=chunk_size,
+        max_model_len=config.model_config.max_model_len,
+        max_num_batched_tokens=config.scheduler_config.max_num_batched_tokens,
+        max_image_tokens=config.model_config.hf_config.vision_max_n_token,
+        window_size=WINDOW,
+        scale=1.0,
+        head_dim=HEAD_SIZE,
+        nope_head_dim=NOPE_HEAD_DIM,
+        rope_head_dim=ROPE_HEAD_DIM,
+        attn_sink=None,
+    )
+
+
+@GPU
+@pytest.mark.parametrize("ratio", [0, 1, 2])
+@pytest.mark.parametrize("use_torch", [False, True])
+def test_mixed_image_prefill_output_across_chunks(monkeypatch, ratio, use_torch):
+    """A decode, two ragged prefills, then a 274-token image in another chunk."""
+    device = torch.device("cuda")
+    config = _lane_config(adaptive=True)
+    config.scheduler_config.max_num_batched_tokens = 320
+    config.model_config.max_model_len = 384
+    query_lens = [5, 11, 13, 277]
+    seq_lens = [5, 11, 180, 277]
+    positions = torch.cat(
+        [torch.arange(s - q, s, device=device) for s, q in zip(seq_lens, query_lens)]
+    )
+    common = _common_metadata(
+        query_lens,
+        seq_lens,
+        query_lens,
+        torch.arange(48, device=device, dtype=torch.int32).view(4, 12),
+        positions,
+        max_query_len=277,
+    )
+    builder = DeepseekV41AmpereSparseSWAMetadataBuilder(
+        _swa_spec(), ["swa"], config, device
+    )
+    topk = torch.arange(512, dtype=torch.int32, device=device).repeat(
+        sum(query_lens), 1
+    )
+    if ratio:
+        # A misplaced decode or chunk offset must change the compressed rows.
+        topk.masked_fill_(topk >= (positions[:, None] + 1) // ratio, -1)
+    layer = _prefill_layer(config, ratio, topk, chunk_size=1)
+    manager = workspace.WorkspaceManager(device)
+    monkeypatch.setattr(workspace, "_manager", manager)
+    q = torch.zeros(
+        (sum(query_lens[1:]), NUM_HEADS, HEAD_SIZE), dtype=torch.bfloat16, device=device
+    )
+    out = torch.empty_like(q)
+    with override_forward_context(ForwardContext({}, None, {})):
+        DeepseekV41AmpereMLAAttention.forward_mqa(layer, q, q, positions[5:], out)
+    manager.lock()
+
+    # Zero queries give uniform weights. SWA rows after each image start
+    # contain ones, compressed rows contain twos.
+    rows = torch.zeros((4, 384, HEAD_SIZE), dtype=q.dtype, device=device)
+    rows[2, 170:] = 1
+    rows[3, 4:] = 1
+    slots = torch.arange(4 * 384, device=device)
+    swa_cache = torch.empty((48, SWA_BLOCK_SIZE, 584), dtype=torch.uint8, device=device)
+    quantize_and_insert_k_cache(rows.flatten(0, 1), swa_cache, slots, SWA_BLOCK_SIZE)
+    cache = metadata = None
+    if ratio:
+        block_size = COMPRESSED_BLOCK_SIZE // ratio
+        cache = torch.empty((12, block_size, 584), dtype=torch.uint8, device=device)
+        quantize_and_insert_k_cache(
+            rows.flatten(0, 1).fill_(2), cache, slots[: 12 * block_size], block_size
+        )
+        blocks = torch.arange(12, device=device, dtype=torch.int32).view(4, 3)
+        metadata = DeepseekV41AmpereMLASparseMetadataBuilder(
+            _compressed_spec(ratio), ["compressed"], config, device
+        ).build(0, replace(common, block_table_tensor=blocks))
+
+    if use_torch:
+        # Exercise the fallback without changing the CUDA gather or attention.
+        monkeypatch.setattr(
+            rocm,
+            "current_platform",
+            SimpleNamespace(is_cuda=lambda: False, is_fp8_fnuz=lambda: False),
+        )
+    for images in (True, False):
+        common.mm_req_doc_ranges = {2: [(169, 175)], 3: [(3, 276)]} if images else None
+        swa = builder.build(0, common)
+        assert swa.num_decode_tokens == 5
+        assert len(swa.get_prefill_chunk_plan(ratio, 1, bool(ratio))) == 2
+        out.fill_(float("nan"))
+        DeepseekV41AmpereMLAAttention._forward_prefill(
+            layer, q, positions[5:], cache, swa_cache, out, metadata, swa
+        )
+        # IMAGE_START sees 273/277 on the SWA-only layer. IMAGE_END must
+        # retain the first image row, beyond the ordinary 128-token window.
+        expected = []
+        for req, start in enumerate([None, 169, 3], 1):
+            seq = seq_lens[req]
+            for pos in range(seq - query_lens[req], seq):
+                lo, hi = max(0, pos + 1 - WINDOW), pos + 1
+                for a, b in (common.mm_req_doc_ranges or {}).get(req, []):
+                    if a <= pos <= b:
+                        lo, hi = min(lo, a), b + 1
+                ones = max(0, hi - max(lo, start + 1)) if start is not None else 0
+                k = (pos + 1) // ratio if ratio else 0
+                expected.append((ones + 2 * k) / (hi - lo + k))
+        ref = torch.tensor(expected, device=device, dtype=q.dtype)
+        torch.testing.assert_close(
+            out, ref[:, None, None].expand_as(out), atol=0, rtol=0
+        )
+
+
+@GPU
+def test_relay_consumer_refreshes_compressed_prefill_each_step(monkeypatch):
+    """A relay inserts new KV without running the source's attention locally."""
+    device = torch.device("cuda")
+    config = _lane_config(adaptive=False)
+    tokens = 12
+    positions = torch.arange(tokens, device=device)
+    common = _common_metadata(
+        [tokens],
+        [tokens],
+        [tokens],
+        _request_blocks(1, SWA_BLOCK_SIZE).to(device),
+        positions,
+        max_query_len=tokens,
+    )
+    swa = DeepseekV41AmpereSparseSWAMetadataBuilder(
+        _swa_spec(), ["swa"], config, device
+    ).build(0, common)
+    common.block_table_tensor = _request_blocks(1, COMPRESSED_BLOCK_SIZE).to(device)
+    builder = DeepseekV41AmpereMLASparseMetadataBuilder(
+        _compressed_spec(1), ["compressed"], config, device
+    )
+    layer = _prefill_layer(config, 1, positions.int().repeat(tokens, 1), chunk_size=4)
+    manager = workspace.WorkspaceManager(device)
+    monkeypatch.setattr(workspace, "_manager", manager)
+    q = torch.zeros((tokens, NUM_HEADS, HEAD_SIZE), dtype=torch.bfloat16, device=device)
+    out = torch.empty_like(q)
+    cache = torch.empty(
+        (1, COMPRESSED_BLOCK_SIZE, 584), dtype=torch.uint8, device=device
+    )
+    swa_cache = torch.empty((1, SWA_BLOCK_SIZE, 584), dtype=torch.uint8, device=device)
+    rows = torch.empty((tokens, HEAD_SIZE), dtype=q.dtype, device=device)
+    for value in (2, 6):
+        metadata = builder.build(0, common)
+        quantize_and_insert_k_cache(
+            rows.fill_(value), cache, positions, COMPRESSED_BLOCK_SIZE
+        )
+        for window in (0, 4):
+            quantize_and_insert_k_cache(
+                rows.fill_(window), swa_cache, positions, SWA_BLOCK_SIZE
+            )
+            DeepseekV41AmpereMLAAttention._forward_prefill(
+                layer, q, positions, cache, swa_cache, out, metadata, swa
+            )
+            # Zero queries give equal weight to each visible compressed and SWA row.
+            torch.testing.assert_close(out, torch.full_like(q, (value + window) / 2))
+            if window == 0:
+                # Overwrite cache in place: the next consumer in this step must
+                # still read the retained compressed columns while refreshing SWA.
+                quantize_and_insert_k_cache(
+                    rows.fill_(10), cache, positions, COMPRESSED_BLOCK_SIZE
+                )
+        # An overlapping scratch write forces a miss and picks up the new cache.
+        manager.get_simultaneous(((1, 2 * tokens, HEAD_SIZE), torch.bfloat16))
+        DeepseekV41AmpereMLAAttention._forward_prefill(
+            layer, q, positions, cache, swa_cache, out, metadata, swa
+        )
+        torch.testing.assert_close(out, torch.full_like(q, (10 + 4) / 2))
+
+
+@GPU
+@pytest.mark.parametrize(
+    "drafts,deep_gemm,expected_mb", [(4, False, 5), (0, False, 1), (4, True, 1)]
+)
+def test_indexer_profiles_after_leaving_config_context(
+    monkeypatch, drafts, deep_gemm, expected_mb
+):
+    config = _lane_config(adaptive=False)
+    config.speculative_config.num_speculative_tokens = drafts
+    monkeypatch.setattr(indexer.envs, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", 1)
+    monkeypatch.setattr(indexer, "is_deep_gemm_supported", lambda: deep_gemm)
+    device = torch.device("cuda")
+    monkeypatch.setattr(workspace, "_manager", workspace.WorkspaceManager(device))
+    dummy = torch.empty(1, device=device)
+    cache = SimpleNamespace(prefix="indexer", kv_cache=dummy)
+    indices = torch.empty((1, 512), device=device, dtype=torch.int32)
+    with set_current_vllm_config(config):
+        layer = indexer.SparseAttnIndexer(
+            cache, 128, "ue8m0", 512, 128, 16384, 64, indices
+        )
+    # The real worker profile runs with forward metadata absent, after init.
+    with (
+        override_forward_context(ForwardContext({}, None, {})),
+        patch.object(torch, "empty", wraps=torch.empty) as allocate,
+    ):
+        layer.forward_cuda(dummy, dummy, None, dummy)
+    allocate.assert_any_call(
+        expected_mb * 1024**2, dtype=torch.uint8, device=dummy.device
+    )

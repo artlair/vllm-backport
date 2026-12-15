@@ -3,6 +3,7 @@
 """Compare the with and without prefix caching."""
 
 import copy
+import gc
 from collections.abc import Callable
 from dataclasses import replace
 from math import lcm
@@ -29,6 +30,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
+from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -42,6 +44,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
@@ -1644,7 +1647,7 @@ def test_cache_blocks(hash_fn):
     req = make_request("0", list(range(14)), block_size, hash_fn)
 
     # Test that blocks are cached correctly for 2 full blocks from the start.
-    blocks = [KVCacheBlock(block_id=i) for i in range(2)]
+    blocks = block_pool.get_new_blocks(2)
 
     block_pool.cache_full_blocks(
         request=req,
@@ -1660,7 +1663,7 @@ def test_cache_blocks(hash_fn):
 
     # Test that blocks that don't start from the beginning are cached
     # correctly.
-    blocks += [KVCacheBlock(block_id=2)]
+    blocks += block_pool.get_new_blocks(1)
     block_pool.cache_full_blocks(
         request=req,
         blocks=blocks,
@@ -1690,7 +1693,7 @@ def test_cache_blocks_multi_group():
     req = make_request("0", list(range(14)), block_size, sha256)
 
     # Cache the blocks for group 0.
-    blocks = [KVCacheBlock(block_id=i) for i in range(2)]
+    blocks = block_pool.get_new_blocks(2)
     block_pool.cache_full_blocks(
         request=req,
         blocks=blocks,
@@ -1704,7 +1707,7 @@ def test_cache_blocks_multi_group():
     assert all([block.block_hash is not None for block in blocks])
 
     # Cache the blocks for group 1.
-    blocks = [KVCacheBlock(block_id=i) for i in range(3)]
+    blocks = block_pool.get_new_blocks(3)
     block_pool.cache_full_blocks(
         request=req,
         blocks=blocks,
@@ -1866,6 +1869,340 @@ def test_mm_prefix_caching():
     assert num_computed_tokens == 3 * 16
 
 
+@pytest.mark.parametrize(
+    "start, length, atomic, expected",
+    [
+        (64, 65, True, 64),  # EAGLE can verify the block after the image start.
+        (0, 129, True, 0),
+        (17, 79, True, 96),  # Exactly the end of a fully cached image.
+        (64, 65, False, 96),
+    ],
+)
+def test_mm_prefix_cache_eagle_boundary(start, length, atomic, expected):
+    config = make_kv_cache_config(block_size=32, num_blocks=16)
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        disable_chunked_mm_input=atomic,
+        hash_block_size=32,
+        use_eagle=True,
+        num_prefill_lookahead=4,
+    )
+    positions = [PlaceholderRange(start, length)]
+    tokens = list(range(140))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    assert manager.allocate_slots(seed, len(tokens)) is not None
+    manager.free(seed)
+    replay = make_request("replay", tokens, 32, sha256, positions)
+    blocks, hit, _ = manager.get_computed_blocks(replay)
+    assert hit == expected
+    assert len(blocks.blocks[0]) == hit // 32
+
+
+@pytest.mark.parametrize(
+    "split, evict, expected",
+    [(256, False, 256), (256, True, 128), (277, False, 128)],
+)
+def test_mm_prefix_cache_revalidates_mixed_windows(split, evict, expected):
+    """A missing SWA page can move the retry into an earlier image."""
+    config = make_kv_cache_config_three_types(32, 128, "sliding_window")
+    full = config.kv_cache_groups[0]
+    full.kv_cache_spec = replace(full.kv_cache_spec, block_size=64)
+    full.is_eagle_group = True
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        disable_chunked_mm_input=True,
+        hash_block_size=32,
+        use_eagle=True,
+        num_prefill_lookahead=4,
+    )
+    # The hit at 448 splits image two. The retry at 256 is safe only
+    # if image one has ended and the long window still has its last page.
+    positions = [
+        PlaceholderRange(133, split - 133),
+        PlaceholderRange(split, 551 - split),
+    ]
+    tokens = list(range(551))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    assert manager.allocate_slots(seed, len(tokens)) is not None
+    original = manager.get_block_ids(seed.request_id)
+    manager.free(seed)
+    if evict:
+        manager.evict_blocks({original[2][7]})
+
+    replay = make_request("replay", tokens, 32, sha256, positions)
+    blocks, hit, boundary = manager.get_computed_blocks(replay)
+    assert hit == expected
+    assert boundary == (256 if evict else 0)
+    full_ids, short_ids, long_ids = blocks.get_block_ids()
+    assert full_ids == original[0][: hit // 64]
+    end = hit // 32
+    assert len(short_ids) == len(long_ids) == end
+    assert short_ids[-2:] == original[1][end - 2 : end]
+    assert long_ids[-4:] == original[2][end - 4 : end]
+
+
+@pytest.mark.parametrize("second_spec_type", ["sliding_window", "mamba"])
+def test_mm_prefix_cache_sparse_retention_boundaries(second_spec_type):
+    """Sparse retention keeps both resend and extension boundaries outside
+    partial images, and clamps shared-prefix junctions out of split images."""
+    config = make_kv_cache_config_hybrid_model(
+        block_size=64,
+        num_blocks=128,
+        sliding_window_blocks=2,
+        second_spec_type=second_spec_type,
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        disable_chunked_mm_input=True,
+        hash_block_size=64,
+        retention_interval=0,
+    )
+
+    # Block-aligned prompt ending with an image: resend backs up to 256 while
+    # an extension reuses the entire image up to 512.
+    positions = [PlaceholderRange(256, 256)]
+    prompt = list(range(512))
+    seed = make_request("seed_aligned", prompt, 64, sha256, positions)
+    assert manager.allocate_slots(seed, len(prompt)) is not None
+    manager.free(seed)
+
+    resend = make_request("resend", prompt, 64, sha256, positions)
+    _, resend_hit, resend_boundary = manager.get_computed_blocks(resend)
+    assert (resend_hit, resend_boundary) == (256, 0)
+
+    extended = make_request(
+        "extended", prompt + list(range(512, 550)), 64, sha256, positions
+    )
+    _, ext_hit, ext_boundary = manager.get_computed_blocks(extended)
+    assert (ext_hit, ext_boundary) == (512, 0)
+
+    # When a sparse group only retained a later boundary, a sibling whose full
+    # attention hit lands inside an image clamps shared_prefix_boundary out of
+    # that image so subsequent replays can hit it.
+    split_positions = [PlaceholderRange(277, 274)]
+    long_tokens = list(range(1000, 1640))
+    long_seed = make_request("seed_long", long_tokens, 64, sha256, split_positions)
+    assert manager.allocate_slots(long_seed, len(long_tokens)) is not None
+    manager.free(long_seed)
+
+    # Diverge past the image so the sibling's own replay window cannot
+    # retain the junction on behalf of the follow-up.
+    sibling = make_request(
+        "sibling",
+        long_tokens[:551] + list(range(2000, 2200)),
+        64,
+        sha256,
+        split_positions,
+    )
+    _, sib_hit, sib_boundary = manager.get_computed_blocks(sibling)
+    assert (sib_hit, sib_boundary) == (0, 256)
+    sibling.shared_prefix_boundary = sib_boundary
+    assert manager.allocate_slots(sibling, len(sibling.prompt_token_ids)) is not None
+    manager.free(sibling)
+
+    follow_up = make_request(
+        "follow_up", long_tokens[:551], 64, sha256, split_positions
+    )
+    _, follow_hit, follow_boundary = manager.get_computed_blocks(follow_up)
+    assert (follow_hit, follow_boundary) == (256, 0)
+
+
+def test_mm_prefix_cache_backs_up_past_intervening_placeholder():
+    """Rounding down past an image must still check earlier items that straddle
+    the new boundary even if another image sits entirely in between."""
+    config = make_kv_cache_config_hybrid_model(64, 64, sliding_window_blocks=2)
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        hash_block_size=64,
+        retention_interval=0,
+        disable_chunked_mm_input=True,
+    )
+    positions = [
+        PlaceholderRange(166, 100),
+        PlaceholderRange(266, 10),
+        PlaceholderRange(276, 275),
+    ]
+    tokens = list(range(551))
+    seed = make_request("seed", tokens, 64, sha256, positions)
+    assert manager.allocate_slots(seed, len(tokens)) is not None
+    manager.free(seed)
+
+    replay = make_request("replay", tokens, 64, sha256, positions)
+    _, hit, boundary = manager.get_computed_blocks(replay)
+    assert (hit, boundary) == (128, 0)
+
+
+@pytest.mark.parametrize("retention", [None, 0])
+def test_mm_prefix_cache_short_draft_window(retention):
+    config = make_kv_cache_config_hybrid_model(32, 64, sliding_window_blocks=4)
+    full, draft, _ = config.kv_cache_groups
+    full.kv_cache_spec = replace(full.kv_cache_spec, block_size=64)
+    draft.is_eagle_group = True
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        disable_chunked_mm_input=True,
+        hash_block_size=32,
+        use_eagle=True,
+        retention_interval=retention,
+    )
+    positions = [PlaceholderRange(64, 321)]
+    tokens = list(range(450))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    assert manager.allocate_slots(seed, len(tokens)) is not None
+    manager.free(seed)
+    replay = make_request("replay", tokens, 32, sha256, positions)
+    blocks, hit, _ = manager.get_computed_blocks(replay)
+    # Two pages and a draft proof are shorter than a 128-token window.
+    assert hit == 64
+    assert len(blocks.blocks[1]) == 2
+
+
+@pytest.mark.parametrize("start", [20, 140])
+def test_mm_prefix_cache_retry_preserves_later_junction(start):
+    config = make_kv_cache_config_hybrid_model(64, 64, sliding_window_blocks=2)
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        hash_block_size=64,
+        retention_interval=256,
+        disable_chunked_mm_input=True,
+    )
+    tokens = list(range(800))
+    positions = [PlaceholderRange(start, 400 - start)]
+    seed = make_request("seed", tokens, 64, sha256, positions)
+    assert manager.allocate_slots(seed, len(tokens)) is not None
+    manager.free(seed)
+    # Full attention hits 448 but the last retained SWA window ends at
+    # 256 inside the image. Even a retry at 0 must preserve the junction.
+    sibling = make_request("sibling", tokens[:448] + [999], 64, sha256, positions)
+    _, hit, boundary = manager.get_computed_blocks(sibling)
+    assert (hit, boundary) == (0, 448)
+
+
+def test_atomic_mm_swa_retains_mamba_fallback_and_fine_extension():
+    config = make_kv_cache_config_three_types(32, 64)
+    full, swa, mamba = config.kv_cache_groups
+    full.kv_cache_spec = replace(full.kv_cache_spec, block_size=64)
+    swa.kv_cache_spec = replace(swa.kv_cache_spec, sliding_window=128)
+    mamba.kv_cache_spec = replace(
+        mamba.kv_cache_spec, block_size=128, mamba_cache_mode="align"
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        hash_block_size=32,
+        retention_interval=0,
+        disable_chunked_mm_input=True,
+        enable_kv_cache_events=True,
+    )
+    positions = [PlaceholderRange(100, 28), PlaceholderRange(160, 64)]
+    tokens = list(range(224))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    assert manager.allocate_slots(seed, 128) is not None
+    seed.num_computed_tokens = 128
+    assert manager.allocate_slots(seed, 96) is not None
+    manager.free(seed)
+    manager.new_step_starts()
+
+    replay = make_request("replay", tokens, 32, sha256, positions)
+    blocks, hit, junction = manager.get_computed_blocks(replay)
+    # The fine boundary at 160 has no Mamba state. SWA also needs the
+    # four pages ending at the last whole Mamba checkpoint.
+    assert (hit, junction) == (128, 160)
+    assert all(not page.is_null for page in blocks.blocks[1])
+    manager.take_events()
+    extension = make_request("extension", tokens + [999], 32, sha256, positions)
+    extension.kv_cache_report_mode = "full"
+    _, hit, _ = manager.get_computed_blocks(extension)
+    assert hit == 224
+    events = manager.take_events()
+    for group_id in (0, 2):
+        group = [
+            e for e in events if isinstance(e, BlockStored) and e.group_idx == group_id
+        ]
+        tail = group[-1]
+        assert tail.block_size == 32
+        assert tail.token_ids == tokens[192:224]
+        assert tail.block_hashes == [
+            kv_cache_utils.maybe_convert_block_hash(seed.block_hashes[6])
+        ]
+        assert tail.parent_block_hash == kv_cache_utils.maybe_convert_block_hash(
+            seed.block_hashes[5]
+        )
+        assert tail.extra_keys == [(("hash_1", -32),)]
+        if group_id == 0:
+            assert group[0].token_ids == tokens[:192]
+            assert len(group[0].block_hashes) == 3
+
+
+@pytest.mark.parametrize("with_full", [True, False])
+@pytest.mark.parametrize(
+    "page,lookahead,ends",
+    [(64, 4, (128, 192, 225)), (128, 1, (128, 288, 321)), (128, 4, (128, 288, 323))],
+)
+def test_atomic_mm_mtp_window_retains_prefill_checkpoint(
+    with_full, page, lookahead, ends
+):
+    config = make_kv_cache_config_three_types(32, 64)
+    full, swa, mamba = config.kv_cache_groups
+    if with_full:
+        full.kv_cache_spec = replace(full.kv_cache_spec, block_size=64)
+    else:
+        config.kv_cache_groups.remove(full)
+    swa.is_eagle_group = True
+    mamba.kv_cache_spec = replace(
+        mamba.kv_cache_spec, block_size=page, mamba_cache_mode="align"
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        hash_block_size=32,
+        retention_interval=0,
+        disable_chunked_mm_input=True,
+        num_prefill_lookahead=lookahead,
+        use_eagle=True,
+    )
+    positions = [PlaceholderRange(2, 62)]
+    tokens = list(range(ends[-1]))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    for end in ends:
+        assert manager.allocate_slots(seed, end - seed.num_computed_tokens) is not None
+        seed.num_computed_tokens = end
+    manager.free(seed)
+    manager.new_step_starts()
+
+    # SWA needs the window at the last usable Mamba checkpoint, 128.
+    for prompt in (tokens, tokens + [999]):
+        replay = make_request("replay", prompt, 32, sha256, positions)
+        _, hit, _ = manager.get_computed_blocks(replay)
+        assert hit == 128
+
+
+def test_eagle_rechecks_window_proof_when_another_draft_group_shrinks():
+    config = make_kv_cache_config_three_types(32, 64, "sliding_window")
+    full = config.kv_cache_groups[0]
+    full.kv_cache_spec = replace(full.kv_cache_spec, block_size=64)
+    manager = make_kv_cache_manager(
+        config, max_model_len=2048, hash_block_size=32, use_eagle=True
+    )
+    tokens = list(range(400))
+    seed = make_request("seed", tokens, 32, sha256)
+    assert manager.allocate_slots(seed, len(tokens)) is not None
+    _, short, long = manager.get_block_ids(seed.request_id)
+    manager.free(seed)
+    # The long window falls back to 128. The short window has the data
+    # for that hit but has lost the proof page that follows it.
+    manager.evict_blocks({long[6], long[8], short[4]})
+    replay = make_request("replay", tokens, 32, sha256)
+    _, hit, _ = manager.get_computed_blocks(replay)
+    assert hit == 64
+
+
 def test_cache_key_salting():
     """
     This tests that cache salts are applied during hashing and the cache
@@ -2025,6 +2362,132 @@ def test_prefill_not_enough_free_blocks_with_computed_blocks():
     assert {block.ref_cnt for block in block_part1[3:]} == {0}
 
 
+class _SharedPrompt(list[int]):
+    def copy(self):
+        return self
+
+
+@pytest.mark.parametrize("prompt_type", [list, _SharedPrompt])
+def test_request_owned_lists_stay_untracked_as_prefix_grows(prompt_type):
+    prompt = prompt_type(range(15))
+    request = make_request("0", prompt, 16, sha256)
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(16, 4),
+        max_model_len=64,
+        enable_caching=True,
+        hash_block_size=16,
+    )
+
+    request.append_output_token_ids(15)
+    assert manager.allocate_slots(request, 16) is not None
+    assert list(request.all_token_ids) == list(range(16))
+    assert len(request.block_hashes) == 1
+    assert prompt == list(range(15))
+    assert gc.is_tracked(prompt)
+    assert not gc.is_tracked(request._all_token_ids)
+    assert not gc.is_tracked(request._output_token_ids)
+    assert not gc.is_tracked(request.block_hashes)
+    assert not gc.is_tracked(manager.get_blocks(request.request_id).blocks[0])
+
+
+def test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group():
+    block_size = 16
+    config = make_kv_cache_config_hybrid_model(
+        block_size, num_blocks=50, sliding_window_blocks=2
+    )
+    # DeepSeek V4.1's compressor ring is scratch space, never a cached prefix.
+    config.kv_cache_groups.append(
+        KVCacheGroupSpec(
+            ["compressor"],
+            CircularBufferSpec(
+                block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+            ),
+        )
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    token_ids = list(range(4 * block_size + 1))
+    request = make_request("0", token_ids, block_size, sha256)
+    assert (
+        manager.allocate_slots(request, len(token_ids), delay_cache_blocks=True)
+        is not None
+    )
+    assert manager.estimate_cached_tokens(request) == 0
+
+    # The block table has an unhashed tail.
+    manager.cache_blocks(request, 2 * block_size)
+    assert manager.estimate_cached_tokens(request) == 2 * block_size
+
+    manager.cache_blocks(request, 4 * block_size)
+    assert manager.estimate_cached_tokens(request) == 4 * block_size
+
+    # The shortest cached prefix among participating groups limits the estimate.
+    full_attention_blocks = manager.get_blocks(request.request_id).blocks[0]
+    manager.block_pool.evict_blocks({full_attention_blocks[1].block_id})
+    assert manager.estimate_cached_tokens(request) == 4 * block_size
+    manager.block_pool.evict_blocks({full_attention_blocks[3].block_id})
+    assert manager.estimate_cached_tokens(request) == 3 * block_size
+
+    # Once any participating group has no cached blocks, the estimate drops to 0.
+    manager.block_pool.evict_blocks({blk.block_id for blk in full_attention_blocks[:3]})
+    assert manager.estimate_cached_tokens(request) == 0
+
+
+def test_estimate_cached_tokens_partial_tail_and_unknown_coverage():
+    config = make_kv_cache_config_hybrid_model(
+        16, num_blocks=12, sliding_window_blocks=2
+    )
+    manager = make_kv_cache_manager(config, max_model_len=64, hash_block_size=8)
+    request = make_request("0", list(range(32)), 8, sha256)
+    assert manager.allocate_slots(request, 32) is not None
+    tail = manager.get_blocks(request.request_id).blocks[0][-1]
+    manager.block_pool.evict_blocks({tail.block_id})
+    manager.block_pool.cache_partial_block(request, tail, 24, 0, 16)
+    assert manager.estimate_cached_tokens(request) == 24
+
+    # An entry with no known coverage cannot extend the estimate.
+    tail.block_hash_num_tokens = None
+    assert manager.estimate_cached_tokens(request) == 16
+
+
+def test_estimate_cached_tokens_scratch_only():
+    spec = CircularBufferSpec(
+        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["compressor"], spec)],
+    )
+    manager = make_kv_cache_manager(config, max_model_len=64, hash_block_size=16)
+    request = make_request("0", list(range(16)), 16, sha256)
+    assert manager.allocate_slots(request, 16) is not None
+    assert manager.estimate_cached_tokens(request) == 0
+
+
+@pytest.mark.parametrize("enable_caching", [True, False])
+def test_block_pool_metrics_on_reuse(enable_caching):
+    metrics = KVCacheMetricsCollector(sample_rate=1.0)
+    pool = BlockPool(3, enable_caching, hash_block_size=16, metrics_collector=metrics)
+    blocks = pool.get_new_blocks(2)
+    assert set(metrics.block_metrics) == {block.block_id for block in blocks}
+    assert not metrics.drain_events()
+    previous = metrics.block_metrics.copy()
+    if enable_caching:
+        # Reuse one hashed and one unhashed block. Both should emit metrics.
+        request = make_request("0", list(range(16)), 16, sha256)
+        pool.cache_full_blocks(request, blocks, 0, 1, 16, 0)
+    pool.free_blocks(blocks)
+    pool.get_new_blocks(2)
+    assert len(metrics.drain_events()) == (2 if enable_caching else 0)
+    for block_id, old_state in previous.items():
+        assert metrics.block_metrics[block_id] is not old_state
+
+
 def test_reset_prefix_cache():
     block_size = 16
     manager = make_kv_cache_manager(
@@ -2060,8 +2523,11 @@ def test_reset_prefix_cache():
     manager.free(req0)
     manager.free(req1)
 
+    cache = manager.block_pool.cached_block_hash_to_block
     assert manager.reset_prefix_cache()
-    assert not manager.block_pool.cached_block_hash_to_block
+    # Cleared in place, so the map stays out of the cyclic GC.
+    assert manager.block_pool.cached_block_hash_to_block is cache
+    assert not cache and not gc.is_tracked(cache._cache)
     assert all([blk.block_hash is None for blk in manager.block_pool.blocks])
 
 
@@ -2110,33 +2576,27 @@ def test_maybe_evict_cached_block():
         pool.cached_block_hash_to_block.insert(block_hash, block)
 
     block0, block1, block2, block3 = pool.blocks
-    assert pool.cached_block_hash_to_block._cache == {
-        block_hash0: {
-            block0.block_id: block0,
-            block3.block_id: block3,
-        },
-        block_hash1: block1,
-        block_hash2: block2,
-    }
+    cache = pool.cached_block_hash_to_block
+    # Only bytes and block ids, and explicitly untracked: never traversed by GC.
+    assert not gc.is_tracked(cache._cache)
+    assert cache._cache == {block_hash0: 0, block_hash1: 1, block_hash2: 2}
+    assert cache._dup_ids == {block_hash0: {0: None, 3: None}}
     # Evict block1
     pool._maybe_evict_cached_block(block1)
-    assert pool.cached_block_hash_to_block._cache == {
-        block_hash0: {block0.block_id: block0, block3.block_id: block3},
-        block_hash2: block2,
-    }
+    assert cache._cache == {block_hash0: 0, block_hash2: 2}
+    assert cache._dup_ids == {block_hash0: {0: None, 3: None}}
     # Evict block0: block_hash0 entry should NOT be removed, as block3
     # also use the same hash
     pool._maybe_evict_cached_block(block0)
-    assert pool.cached_block_hash_to_block._cache == {
-        block_hash0: {block3.block_id: block3},
-        block_hash2: block2,
-    }
+    assert cache._cache == {block_hash0: 3, block_hash2: 2}
+    assert cache.get_one_block(block_hash0) is block3
+    assert cache._dup_ids == {}
     # Evict block2
     pool._maybe_evict_cached_block(block2)
-    assert pool.cached_block_hash_to_block._cache == {block_hash0: {3: block3}}
+    assert cache._cache == {block_hash0: 3}
     # Evict block3
     pool._maybe_evict_cached_block(block3)
-    assert pool.cached_block_hash_to_block._cache == {}
+    assert cache._cache == {}
 
 
 @pytest.mark.parametrize("blocks_to_cache", [2, 3, 10])
@@ -3740,12 +4200,11 @@ def test_hybrid_mamba_retention_mtp_resend_of_aligned_prompt():
 
 
 def test_block_lookup_cache_single_block_per_key():
-    cache = BlockHashToBlockMap()
+    block0, block1 = blocks = [KVCacheBlock(0), KVCacheBlock(1)]
+    cache = BlockHashToBlockMap(blocks)
     key0 = BlockHashWithGroupId(b"hash0")
     key1 = BlockHashWithGroupId(b"hash1")
     key2 = BlockHashWithGroupId(b"hash2")
-    block0 = KVCacheBlock(0)
-    block1 = KVCacheBlock(1)
 
     assert cache.get_one_block(key0) is None
     assert cache.get_one_block(key1) is None
@@ -3783,13 +4242,11 @@ def test_block_lookup_cache_single_block_per_key():
 
 
 def test_block_lookup_cache_multi_blocks_per_key():
-    cache = BlockHashToBlockMap()
+    blocks = [KVCacheBlock(i) for i in range(12)]
+    cache = BlockHashToBlockMap(blocks)
     key0 = BlockHashWithGroupId(b"hash0")
     key1 = BlockHashWithGroupId(b"hash1")
-    block00 = KVCacheBlock(0)
-    block01 = KVCacheBlock(1)
-    block10 = KVCacheBlock(10)
-    block11 = KVCacheBlock(11)
+    block00, block01, block10, block11 = blocks[0], blocks[1], blocks[10], blocks[11]
 
     assert cache.get_one_block(key0) is None
     assert cache.get_one_block(key1) is None
@@ -3812,6 +4269,70 @@ def test_block_lookup_cache_multi_blocks_per_key():
     assert cache.pop(key1, 11) is block11
     assert cache.get_one_block(key1) is None
     assert cache.pop(key1, 12) is None
+
+
+def test_block_lookup_cache_duplicate_key_order_and_contain():
+    blocks = [KVCacheBlock(i) for i in range(4)]
+    cache = BlockHashToBlockMap(blocks)
+    key = BlockHashWithGroupId(b"dup-key")
+    other_key = BlockHashWithGroupId(b"other-key")
+    block0, block1, block2, block3 = blocks
+
+    cache.insert(key, block0)
+    assert cache.contain(key, 0)
+    assert not cache.contain(key, 1)
+    assert not cache.contain(other_key, 0)
+
+    # Re-inserting the sole block is a no-op.
+    cache.insert(key, block0)
+    assert cache.get_one_block(key) is block0
+    assert len(cache) == 1
+
+    cache.insert(key, block1)
+    cache.insert(key, block2)
+    # Re-inserting existing primary or secondary blocks keeps insertion order.
+    cache.insert(key, block0)
+    cache.insert(key, block1)
+    assert len(cache) == 1
+    assert cache.get_one_block(key) is block0
+    assert cache.contain(key, 0)
+    assert cache.contain(key, 1)
+    assert cache.contain(key, 2)
+    assert not cache.contain(key, 3)
+
+    # Popping an absent block_id on a duplicate key leaves all entries intact.
+    assert cache.pop(key, 3) is None
+    assert cache.get_one_block(key) is block0
+
+    # Popping a non-head duplicate keeps the head and remaining duplicates.
+    assert cache.pop(key, 1) is block1
+    assert not cache.contain(key, 1)
+    assert cache.contain(key, 0)
+    assert cache.contain(key, 2)
+    assert cache.get_one_block(key) is block0
+
+    # Popping the head promotes the next remaining block in insertion order.
+    assert cache.pop(key, 0) is block0
+    assert not cache.contain(key, 0)
+    assert cache.contain(key, 2)
+    assert cache.get_one_block(key) is block2
+
+    assert cache.pop(key, 2) is block2
+    assert not cache.contain(key, 2)
+    assert cache.get_one_block(key) is None
+    assert len(cache) == 0
+
+    # Clearing removes both single and duplicate entries while keeping _cache untracked.
+    cache.insert(key, block0)
+    cache.insert(key, block1)
+    cache.insert(other_key, block3)
+    cache.clear()
+    assert len(cache) == 0
+    assert cache.get_one_block(key) is None
+    assert cache.get_one_block(other_key) is None
+    assert not cache.contain(key, 0)
+    assert not cache.contain(key, 1)
+    assert not gc.is_tracked(cache._cache)
 
 
 def test_can_fit_full_sequence_swa_cap_admits_long_prompt():

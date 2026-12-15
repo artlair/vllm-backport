@@ -390,6 +390,37 @@ class TestToolResultContent:
             "https://example.com/img2.jpg",
         ]
 
+    def test_tool_result_with_tool_references(self):
+        """A tool_result with tool_reference items stays one tool message, with
+        the references first, so templates pair one result with one call."""
+        request = self._make_tool_result_request(
+            [
+                {"type": "text", "text": "2 tools found"},
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "tool_reference", "tool_name": "get_time"},
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "AAAA",
+                    },
+                },
+            ]
+        )
+        result = _convert(request)
+
+        assert [m["role"] for m in result.messages] == ["assistant", "tool", "user"]
+        assert result.messages[1] == {
+            "role": "tool",
+            "tool_call_id": "call_001",
+            "content": [
+                {"type": "tool_reference", "name": "get_weather"},
+                {"type": "tool_reference", "name": "get_time"},
+                {"type": "text", "text": "2 tools found"},
+            ],
+        }
+
     def test_tool_result_none_content(self):
         request = self._make_tool_result_request(None)
         result = _convert(request)
@@ -1752,3 +1783,219 @@ class TestThinkingConfigMapping:
         kwargs = self._kwargs(chat_template_kwargs={"enable_thinking": True})
         assert "thinking" not in kwargs
         assert kwargs["enable_thinking"] is True
+
+
+_TOOL_VALUES = [
+    pytest.param("1e400", id="overflow"),
+    pytest.param(r'"\ud800"', id="surrogate"),
+    pytest.param(r'{"\udc00":1}', id="surrogate-key"),
+    pytest.param("9" * 4400, id="integer"),
+    pytest.param("[" * 1100 + "0" + "]" * 1100, id="depth"),
+]
+
+
+@pytest.mark.parametrize("value", _TOOL_VALUES + ["1.250e+2"])
+def test_tool_input_limits_at_anthropic_api(value):
+    arguments = '{"x":' + value + "}"
+    message = ChatMessage(
+        role="assistant",
+        tool_calls=[
+            {
+                "id": "call",
+                "type": "function",
+                "function": {"name": "stub", "arguments": arguments},
+            }
+        ],
+    )
+    completion = ChatCompletionResponse(
+        id="test",
+        model="test",
+        choices=[
+            ChatCompletionResponseChoice(
+                index=0, message=message, finish_reason="tool_calls"
+            )
+        ],
+        usage=UsageInfo(prompt_tokens=1, total_tokens=2),
+    )
+    handler = _make_full_converter()
+    handler.create_messages.side_effect = lambda *_: handler.messages_full_converter(
+        completion
+    )
+    app = TestClientErrorResponses._make_api_app(handler)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/messages", json=TestClientErrorResponses._request_body()
+        )
+    if value == "1.250e+2":
+        assert response.status_code == HTTPStatus.OK
+        assert response.json()["content"][0]["input"] == {"x": 125}
+    else:
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        assert "Tool arguments" in response.json()["error"]["message"]
+    assert message.tool_calls[0].function.arguments == arguments
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", _TOOL_VALUES + ["1.250e+2"])
+@pytest.mark.parametrize("finish_reason", ["length", "tool_calls"])
+async def test_tool_input_limits_at_anthropic_stream_end(value, finish_reason):
+    async def sse_input():
+        yield _make_stream_chunk(delta=DeltaMessage(role="assistant"))
+        yield _make_stream_chunk(
+            delta=DeltaMessage(tool_calls=[_tc(id="call", name="stub", args='{"x":')])
+        )
+        yield _make_stream_chunk(delta=DeltaMessage(tool_calls=[_tc(args=value + "}")]))
+        yield _make_stream_chunk(finish_reason=finish_reason)
+        yield "data: [DONE]"
+
+    stream = _make_stream_converter().message_stream_converter(sse_input())
+    events = _parse_sse_events([event async for event in stream])
+    if finish_reason == "length":
+        assert events[-2][0] == "content_block_stop"
+        assert events[-1][0] == "message_stop"
+    elif value == "1.250e+2":
+        assert events[-1][0] == "message_stop"
+        assert (
+            "".join(
+                data["delta"]["partial_json"]
+                for event, data in events
+                if event == "content_block_delta"
+            )
+            == '{"x":1.250e+2}'
+        )
+    else:
+        assert events[-1][0] == "error"
+        assert "Tool arguments" in events[-1][1]["error"]["message"]
+        assert not any(event == "content_block_stop" for event, _ in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk_size", [1, 10000])
+async def test_truncated_chat_tool_call_reports_max_tokens(chunk_size):
+    from tests.parser.engine.test_deepseek_v41 import tokenizer_for
+    from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
+    from vllm.outputs import CompletionOutput, RequestOutput
+
+    text = (
+        '<｜DSML｜ calls>\n<｜DSML｜ invoke name="stub">\n'
+        '<｜DSML｜ parameter name="x" string="true">hello'
+    )
+    tokenizer, tokens = tokenizer_for(text, False)
+    engine = MagicMock()
+    engine.model_config.hf_config.model_type = "deepseek_v41"
+    engine.model_config.model = "test"
+    engine.model_config.get_diff_sampling_param.return_value = {}
+    serving = AnthropicServingMessages(
+        engine,
+        MagicMock(),
+        "assistant",
+        online_renderer=MagicMock(),
+        request_logger=None,
+        chat_template=None,
+        chat_template_content_format="auto",
+        reasoning_parser="deepseek_v41",
+        tool_parser="deepseek_v41",
+        enable_auto_tools=True,
+    )
+    request = _make_request(
+        [{"role": "user", "content": "go"}],
+        stream=True,
+        tools=[
+            {
+                "name": "stub",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"x": {"type": "string"}},
+                },
+            }
+        ],
+    )
+    chat = serving.to_chat_completion_request(request, inline_tool_images=True)
+
+    async def outputs(size):
+        for pos in range(0, len(tokens), size):
+            chunk = tokens[pos : pos + size]
+            done = pos + size >= len(tokens)
+            yield RequestOutput(
+                request_id="req",
+                prompt="go",
+                prompt_token_ids=[55, 51],
+                prompt_logprobs=None,
+                finished=done,
+                outputs=[
+                    CompletionOutput(
+                        index=0,
+                        text="".join(t for _, t in chunk),
+                        token_ids=[i for i, _ in chunk],
+                        cumulative_logprob=None,
+                        logprobs=None,
+                        finish_reason="length" if done else None,
+                    )
+                ],
+            )
+
+    kwargs = dict(
+        request=chat,
+        request_id="req",
+        model_name="test",
+        conversation=chat.messages,
+        tokenizer=tokenizer,
+        request_metadata=RequestResponseMetadata(request_id="req"),
+    )
+    stream = serving.chat_completion_stream_generator(
+        result_generator=outputs(chunk_size),
+        chat_template_kwargs=chat.chat_template_kwargs,
+        **kwargs,
+    )
+    events = _parse_sse_events(
+        [e async for e in serving.message_stream_converter(stream)]
+    )
+    assert any(
+        data.get("content_block", {}).get("type") == "tool_use" for _, data in events
+    )
+    assert any(data.get("delta", {}).get("partial_json") for _, data in events)
+    assert events[-1][0] == "message_stop"
+    assert events[-2][1]["delta"]["stop_reason"] == "max_tokens"
+
+    parser = serving.parser_cls(
+        tokenizer, chat.tools, chat_template_kwargs=chat.chat_template_kwargs
+    )
+    full = await serving.chat_completion_full_generator(
+        result_generator=outputs(len(tokens)),
+        parser=parser,
+        **kwargs,
+    )
+    result = serving.messages_full_converter(full)
+    assert result.stop_reason == "max_tokens"
+    assert result.content[0].type == "tool_use"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_chunk", [True, False])
+@pytest.mark.parametrize("trailing_text", [True, False])
+async def test_length_only_exempts_the_last_tool_block(same_chunk, trailing_text):
+    async def sse_input():
+        yield _make_stream_chunk(delta=DeltaMessage(role="assistant"))
+        yield _make_stream_chunk(
+            delta=DeltaMessage(
+                tool_calls=[_tc(id="first", name="stub", args='{"x":1e400}')]
+            )
+        )
+        if trailing_text:
+            delta = DeltaMessage(content="done")
+        else:
+            second = _tc(id="second", name="stub", args='{"x":')
+            second.index = 1
+            delta = DeltaMessage(tool_calls=[second])
+        yield _make_stream_chunk(
+            delta=delta, finish_reason="length" if same_chunk else None
+        )
+        if not same_chunk:
+            yield _make_stream_chunk(finish_reason="length")
+        yield "data: [DONE]"
+
+    stream = _make_stream_converter().message_stream_converter(sse_input())
+    events = _parse_sse_events([event async for event in stream])
+    assert events[-1][0] == "error"
+    assert "finite numbers" in events[-1][1]["error"]["message"]
+    assert not any(event == "content_block_stop" for event, _ in events)

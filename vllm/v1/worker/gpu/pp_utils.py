@@ -16,6 +16,17 @@ from vllm.v1.worker.gpu.buffer_utils import async_copy_to_gpu
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
+@dataclass(frozen=True, slots=True)
+class DeferredRecv:
+    """Metadata retained until the sampling broadcast is due."""
+
+    num_reqs: int
+    idx_mapping: torch.Tensor
+    idx_mapping_np: np.ndarray
+    need_sampled_mask: np.ndarray
+    gen_at_receive_np: np.ndarray
+
+
 @dataclass
 class PendingRecv:
     """Per-step slot data for a deferred postprocess on the main stream."""
@@ -209,6 +220,7 @@ class PPHandler:
     def __init__(
         self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
     ):
+        self.rank_in_group = get_pp_group().rank_in_group
         self.is_last_rank = get_pp_group().is_last_rank
         self.last_rank = get_pp_group().last_rank
         self.max_sample_len = num_speculative_steps + 1
@@ -222,9 +234,10 @@ class PPHandler:
         # pushed by step T's `receive` is consumed pp_size steps later. Pre-seeded
         # with pp_size None placeholders so the first pp_size consumes are no-ops.
         # None means no postprocess is pending for that step (broadcast skipped).
-        self.queue: deque[PendingRecv | None] = (
+        self.queue: deque[PendingRecv | DeferredRecv | None] = (
             deque() if self.is_last_rank else deque([None] * get_pp_group().world_size)
         )
+        self._broadcast_ready = False
 
         # Per req-index generation counter, incremented every time a request
         # index is freed in RequestStats. Used for invalidating freed req data
@@ -306,6 +319,7 @@ class PPHandler:
         slot = self.queue.popleft()
         # Reserve this step's slot; `receive` overwrites it if applicable.
         self.queue.append(None)
+        assert not isinstance(slot, DeferredRecv), "posted before consumption"
         if slot is None:
             return None
 
@@ -369,14 +383,52 @@ class PPHandler:
             return False
         need_sampled_mask = compute_need_sampled_mask(input_batch)
         if need_sampled_mask is None:
-            # Leave this step's reserved slot as None.
+            # A prefill-only step still advances earlier broadcasts.
+            self._post_due_recv()
             return False
 
         # Snapshot the per-slot generation counter so a later free of any of
         # these RequestStates request indices is detectable at consume time.
         gen_at_receive_np = self.req_idx_gen_np[input_batch.idx_mapping_np]
 
-        num_reqs = input_batch.num_reqs
+        recv = DeferredRecv(
+            input_batch.num_reqs,
+            input_batch.idx_mapping,
+            input_batch.idx_mapping_np,
+            need_sampled_mask,
+            gen_at_receive_np,
+        )
+        # Join the communicator on the first broadcast. Blocking CPU transports
+        # and adaptive confidence ring staging post immediately rather than
+        # deferring; both modes are fixed at startup.
+        if (
+            self._broadcast_ready
+            and self.device.type == "cuda"
+            and not self.adaptive_confidences
+        ):
+            self.queue[-1] = recv
+        else:
+            self.queue[-1] = self._post_recv(recv)
+            self._broadcast_ready = True
+        self._post_due_recv()
+        return bool(need_sampled_mask.all())
+
+    def _post_due_recv(self) -> None:
+        # Stage r finishes step T + PP - 1 - r around the time the last
+        # stage samples T. Waiting for step T + PP - 1 on every stage can
+        # stall stage zero behind the last receiver in the broadcast ring.
+        slot = self.queue[self.rank_in_group]
+        if isinstance(slot, DeferredRecv):
+            self.queue[self.rank_in_group] = self._post_recv(slot)
+
+    def flush_receives(self) -> None:
+        """Post all deferred receives without advancing the PP queue."""
+        for index, slot in enumerate(self.queue):
+            if isinstance(slot, DeferredRecv):
+                self.queue[index] = self._post_recv(slot)
+
+    def _post_recv(self, recv: DeferredRecv) -> PendingRecv:
+        num_reqs = recv.num_reqs
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
             sampled_tokens = torch.empty(
@@ -417,9 +469,9 @@ class PPHandler:
                 # the host copy the budget will read.
                 confidences = self._conf_ring.push(
                     confidences_tensor,
-                    input_batch.idx_mapping_np,
-                    gen_at_receive_np,
-                    need_sampled_mask,
+                    recv.idx_mapping_np,
+                    recv.gen_at_receive_np,
+                    recv.need_sampled_mask,
                 )
 
             event = self.broadcast_stream.record_event()
@@ -430,19 +482,18 @@ class PPHandler:
             combined.record_stream(self.main_stream)
             if draft_tokens is not None:
                 draft_tokens.record_stream(self.main_stream)
-        self.queue[-1] = PendingRecv(
+        return PendingRecv(
             event,
             sampled_tokens,
             num_sampled,
             num_rejected,
-            input_batch.idx_mapping,
-            input_batch.idx_mapping_np,
-            need_sampled_mask,
-            gen_at_receive_np,
+            recv.idx_mapping,
+            recv.idx_mapping_np,
+            recv.need_sampled_mask,
+            recv.gen_at_receive_np,
             draft_tokens,
             confidences,
         )
-        return bool(need_sampled_mask.all())
 
     def broadcast(
         self,

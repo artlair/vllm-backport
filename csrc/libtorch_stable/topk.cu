@@ -177,22 +177,16 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
       return;
     }
 
-    // The device regroups the host grid over the live lengths and can spread
-    // it over up to one group per row, so every row needs a RadixRowState
-    // slot. A short workspace would silently drop rows, so require the full
-    // reservation instead of clamping the group count.
-    const size_t state_capacity =
-        static_cast<size_t>(workspace.size(0)) / sizeof(P::RadixRowState);
-    const size_t state_bytes =
-        static_cast<size_t>(num_rows) * sizeof(P::RadixRowState);
-    STD_TORCH_CHECK(state_capacity >= static_cast<size_t>(num_rows),
-                    "workspace too small for ", num_rows,
+    // Live lengths can shrink the number of CTAs per group on replay.
+    // Each group still owns at least one CTA and processes at least one row.
+    const size_t state_slots = std::min<size_t>(num_rows, total_ctas);
+    const size_t state_bytes = state_slots * sizeof(P::RadixRowState);
+    STD_TORCH_CHECK(workspace.size(0) >= static_cast<int64_t>(state_bytes),
+                    "workspace too small for ", state_slots,
                     " RadixRowState slots: need ", state_bytes, " bytes, got ",
                     workspace.size(0));
 
     // Zero every possible per-group RadixRowState slot before launch.
-    // The device clamps its group count to num_rows, so state_bytes covers
-    // every slot the regrouping can index.
     //
     // Issued UNCONDITIONALLY so the memset is captured as its own node in
     // the cudagraph (a separate cudaMemsetAsync node, sequenced before the

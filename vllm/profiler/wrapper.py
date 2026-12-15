@@ -51,6 +51,11 @@ class WorkerProfiler(ABC):
         self._running = False
 
     @property
+    def is_active(self) -> bool:
+        """Whether profiling was requested, including delayed starts."""
+        return self._active
+
+    @property
     def is_running(self) -> bool:
         """Whether the underlying profiler is currently collecting data."""
         return self._running

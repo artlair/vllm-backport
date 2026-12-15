@@ -3,9 +3,9 @@
 import itertools
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import replace
-from typing import Any
+from typing import Any, NamedTuple
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
@@ -76,6 +76,15 @@ from vllm.v1.structured_output.utils import strip_speculative_padding
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+
+class _EncoderReservation(NamedTuple):
+    # Zero while a resuming stream advances through pin-releasing text.
+    slots: int
+    # Start -> end of spans that must share one cold encoder allocation.
+    groups: dict[int, int]
+    # Image identifiers whose first use must remain a miss until this end.
+    cold_until: dict[str, int]
 
 
 class Scheduler(SchedulerInterface):
@@ -223,9 +232,9 @@ class Scheduler(SchedulerInterface):
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
 
-        # Grammar compilation failures to finish as per-request errors in
+        # Grammar and prefill admission failures to finish as per-request errors in
         # update_from_output.
-        self.grammar_compile_error_reqs: set[str] = set()
+        self.admission_error_reqs: set[str] = set()
 
         # Encoder-related.
         # Calculate encoder cache size if applicable
@@ -316,6 +325,7 @@ class Scheduler(SchedulerInterface):
             hash_block_size=hash_block_size,
             metrics_collector=self.kv_metrics_collector,
             watermark=self.scheduler_config.watermark,
+            disable_chunked_mm_input=self.scheduler_config.disable_chunked_mm_input,
             enable_mamba_fine_grained_prefix_cache=(
                 self.cache_config.enable_mamba_fine_grained_prefix_cache
             ),
@@ -327,6 +337,13 @@ class Scheduler(SchedulerInterface):
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
+        self.skip_idle_steps = (
+            self.use_pp
+            and self.use_v2_model_runner
+            and self.scheduler_config.async_scheduling
+            and self.parallel_config.data_parallel_size == 1
+        )
+        self._idle_step: SchedulerOutput | None = None
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
@@ -427,6 +444,10 @@ class Scheduler(SchedulerInterface):
         # In-flight requests still prefilling (prefill chunks + in-progress
         # async KV loads). Their remaining-block reservation gates async loads.
         self._inflight_prefills: set[Request] = set()
+        # Whole-image prefills can hold an earlier pin while acquiring the
+        # next one. Reserve their peak until prefill finishes or is preempted.
+        self._mm_encoder_reservations: dict[Request, _EncoderReservation] = {}
+        self._mm_text_bypass_used: set[Request] = set()
 
     def _mamba_block_aligned_split(
         self,
@@ -555,6 +576,362 @@ class Scheduler(SchedulerInterface):
         )
         return blocks, num_local, shared_prefix_boundary, False
 
+    def _ready_encoder_pin_holders(self) -> set[str]:
+        # A parked stream can hold the last image through the drafter's
+        # lookahead. Its continuation must run to release that pin.
+        return {
+            rid
+            for rid in self.encoder_cache_manager.request_cached_ids
+            if (session := self.requests.get(rid)) is not None
+            and session.resumable
+            and session.status == RequestStatus.WAITING
+        }
+
+    def _rollback_encoder_pins(self, request: Request, prior: set[int]) -> None:
+        manager = self.encoder_cache_manager
+        for i in manager.get_cached_input_ids(request) - prior:
+            manager.free_encoder_input(request, i)
+
+    def _recover_stream_cycle(
+        self,
+        blocked: list[Request],
+        skipped: RequestQueue,
+        target_capacity: int,
+        timestamp: float,
+    ) -> None:
+        """Free at most one resource after an idle continuation scan."""
+        if self._has_decode_awaiting_cadence():
+            return
+        # A drained text prefix can yield its worker slot without giving
+        # up KV. It has no pin left, so won't get another prefix bypass.
+        if self._ready_encoder_pin_holders():
+            for req, reservation in self._mm_encoder_reservations.items():
+                if (
+                    not reservation.slots
+                    and req.resumable
+                    and req.is_prefill_chunk
+                    and not req.num_in_flight_tokens
+                    and not self.encoder_cache_manager.get_cached_input_ids(req)
+                ):
+                    self.running.remove(req)
+                    self._inflight_prefills.discard(req)
+                    del self._mm_encoder_reservations[req]
+                    self.reset_preempted_req_ids.add(req.request_id)
+                    req.status = RequestStatus.WAITING
+                    self.waiting.add_request(req)
+                    return
+
+        # An appended image can fit with the old KV but be impossible
+        # to replay from zero. Only reset a holder that can be re-added.
+        for req in reversed(blocked):
+            if (
+                req.resumable
+                and not req.num_in_flight_tokens
+                and self._plan_whole_mm_prefill(req, 0, target_capacity) is not None
+            ):
+                skipped.remove_request(req)
+                self._preempt_request(req, timestamp)
+                return
+
+        # No full prompt fits replay. Both target and draft gathers start
+        # at or beyond the completed turn. Yield only its encoder pins,
+        # keeping the computed prefix and its KV in place for the next step.
+        for req in reversed(blocked):
+            pins = self._covered_turn_pins(req)
+            if pins and self._turn_drained(req):
+                for i in pins:
+                    self._free_encoder_input(req, i)
+                return
+
+    def _turn_drained(self, req: Request) -> bool:
+        return (
+            not req.num_in_flight_tokens
+            and not req.num_output_placeholders
+            and not req.num_stale_output_tokens
+            and req.last_sched_seq <= self.processed_step_seq
+            and req.next_decode_eligible_step <= self.current_step
+        )
+
+    def _covered_turn_pins(
+        self, req: Request, *, allow_shared: bool = False
+    ) -> list[int]:
+        """Return the holder's pins only if every use is in the completed turn."""
+        boundary = req.streaming_turn_start
+        if (
+            not req.resumable
+            or req.status != RequestStatus.WAITING
+            or self.requests.get(req.request_id) is not req
+            or req.is_prefill_chunk
+            or boundary is None
+            or req.num_computed_tokens != boundary
+            or boundary >= req.num_prompt_tokens
+        ):
+            return []
+
+        cache = self.encoder_cache_manager
+        pins = cache.get_cached_input_ids(req)
+        if not pins:
+            return []
+        keys = {req.mm_features[i].identifier for i in pins}
+        for key in keys:
+            refs = cache.cached.get(key)
+            if (
+                not refs
+                or req.request_id not in refs
+                or (not allow_shared and len(refs) > 1)
+            ):
+                return []
+        # Earlier occurrences may have unpinned already. Check their
+        # positions and any future uses, including queued streaming input.
+        for feature in req.mm_features:
+            pos = feature.mm_position
+            if feature.identifier in keys and pos.offset + pos.length > boundary:
+                return []
+        for update in req.streaming_queue or ():
+            if update and any(f.identifier in keys for f in update.mm_features or ()):
+                return []
+        return sorted(pins)
+
+    def _whole_mm_spans(
+        self, request: Request, computed: int, plan: _EncoderReservation | None = None
+    ) -> Iterator[tuple[int, int]]:
+        """Ranges that must fit in a single prefill when MM chunking is off.
+
+        A drafter reads ahead of the target. If the gap between images is
+        shorter than that read-ahead, no safe chunk boundary separates them.
+        Prefix hits may have completed some or all of the first image.
+        A plan can extend a span across several images that must share a
+        cold allocation to leave enough encoder space for the next span.
+        """
+        if computed >= request.num_prompt_tokens:
+            return
+        lookahead = self.num_prefill_lookahead
+        start = end = computed
+        for feature in request.mm_features:
+            pos = feature.mm_position
+            item_end = pos.offset + pos.length
+            if item_end <= computed:
+                continue
+            item_start = max(computed, pos.offset - lookahead)
+            if item_start >= end:
+                if end > start:
+                    yield start, end
+                start = item_start
+            end = max(end, item_end)
+            if plan is not None:
+                end = max(end, plan.groups.get(item_start, 0))
+        if end > start:
+            # A trailing chunk shorter than the drafter read-ahead is invalid.
+            if request.num_tokens - end < lookahead:
+                end = request.num_tokens
+            yield start, end
+
+    def _plan_whole_mm_prefill(
+        self,
+        request: Request,
+        computed: int,
+        target_capacity: int,
+        *,
+        release_prior_pins: bool = False,
+    ) -> _EncoderReservation | None:
+        """Plan whole images against an otherwise empty batch."""
+        pins = (
+            set()
+            if release_prior_pins
+            else self.encoder_cache_manager.get_cached_input_ids(request)
+        )
+        # Joining a group can require an earlier group to release its pin
+        # sooner. Each changed pass removes at least one split boundary.
+        plan = _EncoderReservation(0, {}, {})
+        while True:
+            updated = self._plan_encoder_steps(
+                request, computed, target_capacity, plan, pins
+            )
+            if updated is None or updated.groups == plan.groups:
+                return updated
+            plan = updated
+
+    def _plan_encoder_steps(
+        self,
+        request: Request,
+        computed: int,
+        target_capacity: int,
+        plan: _EncoderReservation,
+        pins: set[int],
+    ) -> _EncoderReservation | None:
+        """Simulate the current grouping without changing the live cache.
+
+        Cache residency outlives a pin, whereas cold deduplication only
+        lasts one step. Keep the worst-case hit reservation separate from
+        the step boundaries needed to make the request fit on its own.
+        """
+        cache = self.encoder_cache_manager
+        lookahead = self.num_prefill_lookahead
+        features = request.mm_features
+        sizes = {
+            feature.identifier: request.get_num_encoder_embeds(i)
+            for i, feature in enumerate(features)
+        }
+        # Identifier -> last pinned end position.
+        pinned: dict[str, int] = {}
+        for i in pins:
+            key = features[i].identifier
+            pos = features[i].mm_position
+            pinned[key] = max(pinned.get(key, 0), pos.offset + pos.length)
+        # Model the cache manager's FIFO. Other requests' pins are temporary,
+        # so include relevant hits as reclaimable after the existing queue.
+        freeable = cache.freeable.copy()
+        for key in sizes:
+            if key in cache.cached and key not in pinned:
+                freeable.setdefault(key, sizes[key])
+
+        def release_before(boundary: int) -> None:
+            # A later hit can extend a pin past a key inserted after it.
+            for key, stop in sorted(pinned.items(), key=lambda item: item[1]):
+                if stop + lookahead <= boundary:
+                    freeable[key] = sizes[key]
+                    del pinned[key]
+
+        hit_pins = pinned.copy()
+        peak = 0
+        groups = plan.groups.copy()
+        cold_until: dict[str, int] = {}
+        # Cold duplicates spanning multiple atomic ranges in the same step.
+        shared: dict[str, tuple[int, int]] = {}
+        misses: dict[str, int] = {}
+        compute = 0
+        threshold = self.scheduler_config.long_prefill_token_threshold
+        chunk = min(threshold or target_capacity, target_capacity)
+        step_start = computed
+        step_end = computed + chunk
+        for start, end in self._whole_mm_spans(request, computed, plan):
+            if end - start > target_capacity:
+                return None
+            lo, hi = get_mm_features_in_window(features, start=start, end=end)
+            first_end: dict[str, int] = {}
+            hit_pins = {
+                key: stop for key, stop in hit_pins.items() if stop + lookahead > start
+            }
+            for i in range(lo, hi):
+                feature = features[i]
+                pos = feature.mm_position
+                if computed > pos.offset:
+                    first, last = pos.get_embeds_indices_in_range(
+                        computed - pos.offset, pos.length
+                    )
+                    if first == last:
+                        continue
+                first_end.setdefault(feature.identifier, pos.offset + pos.length)
+                hit_pins[feature.identifier] = pos.offset + pos.length
+
+            cold = first_end.keys() - pinned.keys() - freeable.keys()
+            cost = sum(
+                sizes[key]
+                for key in cold
+                if self.ec_connector is None
+                or not self.ec_connector.has_cache_item(key)
+            )
+            # Include the leading text and earlier spans in this step.
+            # Soft thresholds may extend through a span, hard caps cannot.
+            if start >= step_end:
+                step_start = step_end + (start - step_end) // chunk * chunk
+                step_end = step_start + chunk
+                misses.clear()
+                compute = 0
+                release_before(step_start)
+            slots = sum(sizes[key] for key in pinned.keys() | first_end.keys())
+            if (
+                end - step_start > target_capacity
+                or compute + cost > self.max_num_encoder_input_tokens
+                or slots > cache.cache_size
+            ):
+                # Runtime rolls back to the start of the blocked span. Only
+                # pins still held across that boundary consume the next step.
+                step_start = start
+                step_end = start + chunk
+                misses.clear()
+                compute = 0
+                release_before(start)
+                slots = sum(sizes[key] for key in pinned.keys() | first_end.keys())
+                if slots > cache.cache_size or cost > self.max_num_encoder_input_tokens:
+                    return None
+
+            step_end = max(step_end, end)
+            compute += cost
+            for key, stop in first_end.items():
+                freeable.pop(key, None)
+                if key in cold:
+                    shared.pop(key, None)
+                    misses[key] = start
+                    pinned[key] = stop
+                elif key in misses:
+                    # Cold duplicates pin only the first position. A hit
+                    # would instead keep the last position in hit_pins.
+                    shared[key] = misses[key], end
+                else:
+                    pinned[key] = hit_pins[key]
+
+            # Protect all hits in the span before evicting for the misses.
+            occupied = slots + sum(freeable.values())
+            while occupied > cache.cache_size:
+                _, evicted = freeable.popitem(last=False)
+                occupied -= evicted
+            hit_slots = sum(sizes[key] for key in hit_pins)
+            peak = max(peak, hit_slots)
+            if hit_slots > cache.cache_size:
+                # This step only fits if earlier duplicates share a cold
+                # allocation. Preserve that group even under live pressure.
+                for key in hit_pins.keys() - pinned.keys():
+                    cold_until[key] = hit_pins[key]
+                    if key in shared:
+                        left, right = shared[key]
+                        groups[left] = max(groups.get(left, 0), right)
+        return _EncoderReservation(min(peak, cache.cache_size), groups, cold_until)
+
+    def _clip_before_reserved_images(
+        self, request: Request, computed: int, count: int
+    ) -> int:
+        # A cold group reserves the full cache. Other multi-step prefills
+        # cannot hold a positive reservation at the same time, and deferred
+        # streams must reserve before encoding. Single-step admissions can
+        # still warm an image and extend its pin lifetime, so clip them here.
+        protected = {
+            key
+            for owner, plan in self._mm_encoder_reservations.items()
+            for key, stop in plan.cold_until.items()
+            if owner.num_computed_tokens < stop
+        }
+        if protected:
+            for feature in request.mm_features:
+                pos = feature.mm_position
+                if pos.offset + pos.length <= computed:
+                    continue
+                if feature.identifier in protected:
+                    return min(
+                        count,
+                        max(0, pos.offset - self.num_prefill_lookahead - computed),
+                    )
+        return count
+
+    def _mm_chunk_boundary(
+        self,
+        request: Request,
+        computed: int,
+        count: int,
+        *,
+        extend: bool,
+        plan: _EncoderReservation | None = None,
+    ) -> int:
+        # Raise soft caps to the end of an image. Hard caps must instead
+        # retreat to the last boundary before the drafter would read it.
+        boundary = computed + count
+        for start, end in self._whole_mm_spans(request, computed, plan):
+            if start >= boundary:
+                break
+            if boundary < end:
+                return (end if extend else start) - computed
+        return count
+
     def _reserve_prefill_lookahead(
         self,
         request: Request,
@@ -616,6 +993,8 @@ class Scheduler(SchedulerInterface):
             draft_slots = 0
         input_budget = self.scheduler_config.max_num_batched_tokens
         draft_input_budget = input_budget
+        target_capacity = min(self.max_num_scheduled_tokens, input_budget - draft_slots)
+        hold_admission = False
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
             token_budget = 0
@@ -649,15 +1028,13 @@ class Scheduler(SchedulerInterface):
                 break
 
             if (
-                request.num_output_placeholders > 0
-                # This is (num_computed_tokens + 1) - (num_output_placeholders - 1).
-                # Since output placeholders are also included in the computed tokens
-                # count, we subtract (num_output_placeholders - 1) to remove any draft
-                # tokens, so that we can be sure no further steps are needed even if
-                # they are all rejected.
-                and request.num_computed_tokens + 2 - request.num_output_placeholders
-                >= request.num_prompt_tokens + request.max_tokens
+                self.admission_error_reqs
+                and request.request_id in self.admission_error_reqs
             ):
+                req_index += 1
+                continue
+
+            if self._needs_no_more_steps(request):
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
                 # the previous step has reached request.max_tokens. We don't schedule
                 # partial draft tokens since this prevents uniform decode optimizations.
@@ -704,8 +1081,17 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
-            if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
-                num_new_tokens = self.scheduler_config.long_prefill_token_threshold
+            threshold = self.scheduler_config.long_prefill_token_threshold
+            if 0 < threshold < num_new_tokens:
+                num_new_tokens = threshold
+                if (
+                    self.scheduler_config.disable_chunked_mm_input
+                    and request.has_encoder_inputs
+                    and not self.is_encoder_decoder
+                ):
+                    num_new_tokens = self._mm_chunk_boundary(
+                        request, request.num_computed_tokens, threshold, extend=True
+                    )
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
@@ -730,6 +1116,26 @@ class Scheduler(SchedulerInterface):
             external_load_encoder_input: list[int] = []
             new_encoder_compute_budget = encoder_compute_budget
             if request.has_encoder_inputs:
+                reservation = self._mm_encoder_reservations.get(request)
+                if reservation is not None and not reservation.slots:
+                    # The previous turn released its pin. Reserve the new
+                    # images only once earlier prefills have made room.
+                    plan = self._plan_whole_mm_prefill(
+                        request, request.num_computed_tokens, target_capacity
+                    )
+                    if plan is None:
+                        self.admission_error_reqs.add(request.request_id)
+                        req_index += 1
+                        continue
+                    if (
+                        sum(r.slots for r in self._mm_encoder_reservations.values())
+                        + plan.slots
+                        > self.encoder_cache_manager.cache_size
+                    ):
+                        hold_admission = True
+                        req_index += 1
+                        continue
+                    self._mm_encoder_reservations[request] = plan
                 (
                     encoder_inputs_to_schedule,
                     num_new_tokens,
@@ -750,6 +1156,29 @@ class Scheduler(SchedulerInterface):
             )
 
             if num_new_tokens == 0:
+                if (
+                    self.scheduler_config.disable_chunked_mm_input
+                    and request.has_encoder_inputs
+                    and not self.is_encoder_decoder
+                    and request.num_computed_tokens < request.num_prompt_tokens
+                ):
+                    # A local hit may have been evicted since admission, or
+                    # an external hit lost. Only a permanent failure is fatal.
+                    plan = self._plan_whole_mm_prefill(
+                        request, request.num_computed_tokens, target_capacity
+                    )
+                    if plan is None:
+                        logger.error(
+                            "Request %s can no longer fit an indivisible multimodal "
+                            "span after admission.",
+                            request.request_id,
+                        )
+                        self.admission_error_reqs.add(request.request_id)
+                    else:
+                        if request in self._mm_encoder_reservations:
+                            self._mm_encoder_reservations[request] = plan
+                        # Let existing decodes drain before adding more work.
+                        hold_admission = True
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when
@@ -896,7 +1325,10 @@ class Scheduler(SchedulerInterface):
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
+            bypassed: Request | None = None
             step_skipped_waiting = create_request_queue(self.policy)
+            resume_ids = self._ready_encoder_pin_holders() if hold_admission else None
+            blocked_holders: list[Request] = []
 
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
                 if (
@@ -915,6 +1347,40 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+                if (
+                    resume_ids is None
+                    and num_running + 1 == self.max_num_running_reqs
+                    and request.has_encoder_inputs
+                    and self.scheduler_config.disable_chunked_mm_input
+                    and not self.is_encoder_decoder
+                ):
+                    # A text prefix of a competing image could take the
+                    # last slot and then wait on a pin whose holder needs
+                    # that very slot to resume.
+                    resume_ids = (
+                        self._ready_encoder_pin_holders() - {request_id} or None
+                    )
+                if resume_ids is not None:
+                    # Keep strict priority even if no holder can run this
+                    # step. A text bypass could take the last KV block a
+                    # continuation needs, so leave that allowance unused.
+                    if not resume_ids:
+                        break
+                    if request_id not in resume_ids:
+                        step_skipped_waiting.prepend_request(
+                            request_queue.pop_request()
+                        )
+                        continue
+                    resume_ids.remove(request_id)
+                if bypassed is not None and request.has_encoder_inputs:
+                    # A later image could take the pins the blocked head needs.
+                    break
+
+                # The first in-flight result will finish failed admissions.
+                # Do not re-probe their prefix or connectors in the meantime.
+                if request_id in self.admission_error_reqs:
+                    step_skipped_waiting.prepend_request(request_queue.pop_request())
+                    continue
 
                 # try to promote blocked statuses while traversing skipped queue.
                 if self._is_blocked_waiting_status(
@@ -1068,8 +1534,17 @@ class Scheduler(SchedulerInterface):
                 external_load_encoder_input = []
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
+                prior_encoder_pins = None
+                reserved_blocks = 0
 
                 if load_kv_async:
+                    if bypassed is not None:
+                        # A remote load can hold KV blocks behind the blocked
+                        # image without running to completion to release them.
+                        step_skipped_waiting.prepend_request(
+                            request_queue.pop_request()
+                        )
+                        continue
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
@@ -1079,6 +1554,49 @@ class Scheduler(SchedulerInterface):
                     break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
+                    whole_mm = (
+                        self.scheduler_config.disable_chunked_mm_input
+                        and request.has_encoder_inputs
+                        and not self.is_encoder_decoder
+                    )
+                    encoder_plan = None
+                    if whole_mm:
+                        encoder_plan = self._plan_whole_mm_prefill(
+                            request, num_computed_tokens, target_capacity
+                        )
+                        if encoder_plan is None and request.resumable:
+                            # An old lookahead pin can make this turn appear
+                            # impossible. Retry without this request's pins
+                            # before rejecting. Peers keep their own references.
+                            covered = self._covered_turn_pins(
+                                request, allow_shared=True
+                            )
+                            if covered:
+                                encoder_plan = self._plan_whole_mm_prefill(
+                                    request,
+                                    num_computed_tokens,
+                                    target_capacity,
+                                    release_prior_pins=True,
+                                )
+                                if encoder_plan is not None:
+                                    if not self._turn_drained(request):
+                                        step_skipped_waiting.prepend_request(
+                                            request_queue.pop_request()
+                                        )
+                                        continue
+                                    for i in covered:
+                                        self._free_encoder_input(request, i)
+                        if encoder_plan is None:
+                            logger.error(
+                                "Request %s has an indivisible multimodal span "
+                                "exceeding target or encoder capacity.",
+                                request_id,
+                            )
+                            self.admission_error_reqs.add(request_id)
+                            step_skipped_waiting.prepend_request(
+                                request_queue.pop_request()
+                            )
+                            continue
                     # Number of tokens to be scheduled.
                     # We use `request.num_tokens` instead of
                     # `request.num_prompt_tokens` to consider the resumed
@@ -1112,6 +1630,10 @@ class Scheduler(SchedulerInterface):
                     threshold = self.scheduler_config.long_prefill_token_threshold
                     if 0 < threshold < num_new_tokens:
                         num_new_tokens = threshold
+                        if whole_mm:
+                            num_new_tokens = self._mm_chunk_boundary(
+                                request, num_computed_tokens, threshold, extend=True
+                            )
 
                     # chunked prefill has to be enabled explicitly to allow
                     # pooling requests to be chunked
@@ -1151,6 +1673,16 @@ class Scheduler(SchedulerInterface):
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
+                        if whole_mm and self._mm_encoder_reservations:
+                            num_new_tokens = self._clip_before_reserved_images(
+                                request, num_computed_tokens, num_new_tokens
+                            )
+                        if not self.is_encoder_decoder:
+                            prior_encoder_pins = (
+                                self.encoder_cache_manager.get_cached_input_ids(
+                                    request
+                                ).copy()
+                            )
                         (
                             encoder_inputs_to_schedule,
                             num_new_tokens,
@@ -1162,6 +1694,7 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens,
                             encoder_compute_budget,
                             shift_computed_tokens=self.num_prefill_lookahead,
+                            plan=encoder_plan,
                         )
 
                     # Multi-module MTP: avoid ending a prefill chunk within
@@ -1170,8 +1703,70 @@ class Scheduler(SchedulerInterface):
                         request, num_computed_tokens, num_new_tokens
                     )
 
+                    if (
+                        encoder_plan is not None
+                        and encoder_plan.slots
+                        and self.num_prefill_lookahead
+                        and num_computed_tokens + num_new_tokens < request.num_tokens
+                        and sum(r.slots for r in self._mm_encoder_reservations.values())
+                        + encoder_plan.slots
+                        > self.encoder_cache_manager.cache_size
+                    ):
+                        # Never acquire a competing pin. A continuation may
+                        # still advance to the next image's safe boundary to
+                        # release the pin that is blocking the running batch.
+                        prefix = 0
+                        if prior_encoder_pins and request.resumable:
+                            start, _ = next(
+                                self._whole_mm_spans(
+                                    request, num_computed_tokens, encoder_plan
+                                )
+                            )
+                            prefix = min(num_new_tokens, start - num_computed_tokens)
+                            # A shorter prefix can leave a lookahead pin
+                            # live while the continuation waits for space.
+                            if prefix < self.num_prefill_lookahead:
+                                prefix = 0
+                            else:
+                                self._rollback_encoder_pins(request, prior_encoder_pins)
+                                encoder_inputs_to_schedule = []
+                                external_load_encoder_input = []
+                                new_encoder_compute_budget = encoder_compute_budget
+                                encoder_plan = _EncoderReservation(0, {}, {})
+                                # Keep enough KV for another ready holder
+                                # to finish and release its own pin.
+                                reserved_blocks = min(
+                                    (
+                                        self._request_remaining_blocks(
+                                            self.requests[rid]
+                                        )
+                                        for rid in self._ready_encoder_pin_holders()
+                                        if rid != request_id
+                                    ),
+                                    default=0,
+                                )
+                        num_new_tokens = prefix
                     if num_new_tokens == 0:
-                        # The request cannot be scheduled.
+                        if prior_encoder_pins is not None:
+                            self._rollback_encoder_pins(request, prior_encoder_pins)
+                        # A waiting head can block on the same pins as a
+                        # running prefill, even after its text bypass was used.
+                        if whole_mm and resume_ids is None:
+                            holders = self._ready_encoder_pin_holders()
+                            holders.discard(request_id)
+                            if holders:
+                                resume_ids = holders
+                        if resume_ids is not None:
+                            if prior_encoder_pins and whole_mm:
+                                blocked_holders.append(request)
+                            step_skipped_waiting.prepend_request(
+                                request_queue.pop_request()
+                            )
+                            continue
+                        if whole_mm and request not in self._mm_text_bypass_used:
+                            bypassed = request_queue.pop_request()
+                            step_skipped_waiting.prepend_request(bypassed)
+                            continue
                         break
 
                 # During async KV load, no forward pass is run yet.
@@ -1194,7 +1789,6 @@ class Scheduler(SchedulerInterface):
                         for i in encoder_inputs_to_schedule
                     )
 
-                reserved_blocks = 0
                 if load_kv_async:
                     # An async load holds its blocks for the whole transfer with
                     # no forward progress and isn't preemptible here. Admit it
@@ -1223,10 +1817,22 @@ class Scheduler(SchedulerInterface):
                 if new_blocks is None:
                     # The request cannot be scheduled.
 
-                    # NOTE: we need to untouch the request from the encode cache
-                    # manager
-                    if request.has_encoder_inputs:
-                        self.encoder_cache_manager.free(request)
+                    # Encoder-decoder inputs are allocated only after admission.
+                    if prior_encoder_pins is not None:
+                        self._rollback_encoder_pins(request, prior_encoder_pins)
+                    if resume_ids is None and not load_kv_async and whole_mm:
+                        # An image hit still needs KV blocks. A continuation
+                        # behind it can finish and return those blocks.
+                        holders = self._ready_encoder_pin_holders() - {request_id}
+                        if holders:
+                            resume_ids = holders
+                    if resume_ids is not None:
+                        if not load_kv_async and whole_mm and prior_encoder_pins:
+                            blocked_holders.append(request)
+                        step_skipped_waiting.prepend_request(
+                            request_queue.pop_request()
+                        )
+                        continue
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -1293,6 +1899,7 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 self.running.append(request)
+                self._mm_text_bypass_used.discard(request)
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
@@ -1326,6 +1933,8 @@ class Scheduler(SchedulerInterface):
                 # Only track requests that will still be prefilling after this chunk.
                 if num_computed_tokens + num_new_tokens < request.num_tokens:
                     self._inflight_prefills.add(request)
+                    if encoder_plan is not None and self.num_prefill_lookahead:
+                        self._mm_encoder_reservations[request] = encoder_plan
                 # Encoder-related.
                 if encoder_inputs_to_schedule:
                     scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
@@ -1341,6 +1950,19 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.allocate(request, i)
                         if self.ec_connector is not None:
                             self.ec_connector.update_state_after_alloc(request, i)
+
+                if bypassed is not None:
+                    # A single trailing text admission per blocked request.
+                    self._mm_text_bypass_used.add(bypassed)
+                    break
+
+            if not num_scheduled_tokens and (hold_admission or blocked_holders):
+                self._recover_stream_cycle(
+                    blocked_holders,
+                    step_skipped_waiting,
+                    target_capacity,
+                    scheduled_timestamp,
+                )
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_waiting:
@@ -1509,6 +2131,12 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        if (
+            self.skip_idle_steps
+            and not total_num_scheduled_tokens
+            and not self._has_decode_awaiting_cadence()
+        ):
+            self._idle_step = scheduler_output
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -1548,13 +2176,21 @@ class Scheduler(SchedulerInterface):
         tokens out of order, and for connectors with a pending KV hand-off,
         which the preemption's block free would leave without valid KV.
         """
-        assert request.status == RequestStatus.RUNNING, (
-            "Only running requests can be preempted"
+        replay_stream = request.resumable and request.status == RequestStatus.WAITING
+        assert request.status == RequestStatus.RUNNING or (
+            replay_stream and not request.num_in_flight_tokens
         )
         self._free_request_blocks(request)
-        self.encoder_cache_manager.free(request)
+        if replay_stream and self.ec_connector is not None:
+            for i in list(self.encoder_cache_manager.get_cached_input_ids(request)):
+                self._free_encoder_input(request, i)
+        else:
+            self.encoder_cache_manager.free(request)
         self._inflight_prefills.discard(request)
-        request.status = RequestStatus.PREEMPTED
+        self._mm_encoder_reservations.pop(request, None)
+        # A continuation carries a new prompt and must be re-added in full.
+        if not replay_stream:
+            request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
@@ -1605,6 +2241,16 @@ class Scheduler(SchedulerInterface):
             # Drop from the in-flight-prefill set once it's no longer prefilling.
             if not request.is_prefill_chunk:
                 self._inflight_prefills.discard(request)
+                if self._mm_encoder_reservations:
+                    self._mm_encoder_reservations.pop(request, None)
+            # Worker steps are ordered. The entry stays resident until a
+            # later step evicts it. Keep connector notifications at completion.
+            if (
+                request.has_encoder_inputs
+                and self.ec_connector is None
+                and not self.is_encoder_decoder
+            ):
+                self._free_encoder_inputs(request)
 
         # Snapshot block IDs for routed experts before forward starts.
         # A concurrent schedule() may preempt requests and free blocks
@@ -1640,6 +2286,11 @@ class Scheduler(SchedulerInterface):
         # Current streaming input behaviour: Keep only computed output tokens
         # (discard final sampled output token).
         num_computed_tokens = session.num_computed_tokens
+        session.streaming_turn_start = (
+            num_computed_tokens
+            if num_computed_tokens >= session.num_prompt_tokens
+            else None
+        )
         kept_output_tokens = session._all_token_ids[
             session.num_prompt_tokens : num_computed_tokens
         ]
@@ -1666,6 +2317,11 @@ class Scheduler(SchedulerInterface):
         session.sampling_params = update.sampling_params
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
+        if self.use_v2_model_runner:
+            # WAITING no longer counts against the worker slot limit. Retire
+            # the previous turn before any other request can reuse its slot.
+            # The scheduler keeps the prompt and KV for the full re-add.
+            self.reset_preempted_req_ids.add(session.request_id)
         session.status = RequestStatus.WAITING
 
         if self.log_stats:
@@ -1737,6 +2393,7 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         encoder_compute_budget: int,
         shift_computed_tokens: int = 0,
+        plan: _EncoderReservation | None = None,
     ) -> tuple[list[int], int, int, list[int]]:
         """
         Determine which encoder inputs need to be scheduled in the current step,
@@ -1760,6 +2417,21 @@ class Scheduler(SchedulerInterface):
         """
         if num_new_tokens == 0 or not request.has_encoder_inputs:
             return [], num_new_tokens, encoder_compute_budget, []
+        whole_mm = (
+            self.scheduler_config.disable_chunked_mm_input
+            and not self.is_encoder_decoder
+        )
+        if whole_mm:
+            if plan is None:
+                plan = self._mm_encoder_reservations.get(request)
+            # Check positions before deduplication or cache hits. Reusing an
+            # embedding still requires complete KV for each image occurrence.
+            num_new_tokens = self._mm_chunk_boundary(
+                request, num_computed_tokens, num_new_tokens, extend=False, plan=plan
+            )
+            if not num_new_tokens:
+                return [], 0, encoder_compute_budget, []
+
         encoder_inputs_to_schedule: list[int] = []
         mm_features = request.mm_features
         assert mm_features is not None
@@ -1784,7 +2456,34 @@ class Scheduler(SchedulerInterface):
         if self.is_encoder_decoder:
             lo = 0
 
+        # Pin hits within each indivisible span before an earlier miss can
+        # evict them. Do not pin later spans that can wait for another step.
+        spans = (
+            self._whole_mm_spans(request, num_computed_tokens, plan)
+            if whole_mm and shift_computed_tokens
+            else None
+        )
+        span_hi = lo
         for i in range(lo, hi):
+            if spans is not None and i == span_hi:
+                span_start, span_end = next(spans)
+                _, span_hi = get_mm_features_in_window(
+                    mm_features, span_start, span_end
+                )
+                span_budget = encoder_compute_budget
+                local_count = len(encoder_inputs_to_schedule)
+                external_count = len(external_load_encoder_input)
+                manager = self.encoder_cache_manager
+                prior_pins = manager.get_cached_input_ids(request).copy()
+                for j in range(i, span_hi):
+                    pos = mm_features[j].mm_position
+                    if num_computed_tokens > pos.offset:
+                        first, last = pos.get_embeds_indices_in_range(
+                            num_computed_tokens - pos.offset, pos.length
+                        )
+                        if first == last:
+                            continue
+                    manager.check_and_update_cache(request, j)
             mm_feature = mm_features[i]
             start_pos = mm_feature.mm_position.offset
             num_encoder_tokens = mm_feature.mm_position.length
@@ -1807,6 +2506,14 @@ class Scheduler(SchedulerInterface):
                 # already calculated encoder inputs and can skip here.
                 continue
 
+            if whole_mm and num_computed_tokens > start_pos:
+                # Match the admission check for a partially cached image.
+                first, last = mm_feature.mm_position.get_embeds_indices_in_range(
+                    num_computed_tokens - start_pos, num_encoder_tokens
+                )
+                if first == last:
+                    continue
+
             if not self.is_encoder_decoder:
                 # We are not using the encoder cache for encoder-decoder models,
                 # yet.
@@ -1815,31 +2522,35 @@ class Scheduler(SchedulerInterface):
                     # current step.
                     continue
 
-                if self.encoder_cache_manager.check_and_update_cache(request, i):
-                    # The encoder input is already computed and cached from a
-                    # previous step.
+                if spans is not None:
+                    if i in manager.get_cached_input_ids(request):
+                        continue
+                elif self.encoder_cache_manager.check_and_update_cache(request, i):
                     continue
 
-            # If no encoder input chunking is allowed, we do not want to
-            # partially schedule a multimodal item. If the scheduled range would
-            # only cover part of the mm input, roll back to before the mm item.
-            if (
-                self.scheduler_config.disable_chunked_mm_input
-                and num_computed_tokens < start_pos
-                and (num_computed_tokens + num_new_tokens)
-                < (start_pos + num_encoder_tokens)
-            ):
-                # Account for EAGLE shift when rolling back to avoid
-                # encoder cache miss. This ensures the scheduled range
-                # stops before start_pos even with the shift.
-                num_new_tokens = max(
-                    0, start_pos - (num_computed_tokens + shift_computed_tokens)
-                )
-                break
+            external_hit = (
+                whole_mm
+                and self.ec_connector is not None
+                and self.ec_connector.has_cache_item(item_identifier)
+            )
+            # External embeddings occupy cache space but need no local compute.
+            allocation_budget = (
+                num_encoder_embeds if external_hit else encoder_compute_budget
+            )
             if not self.encoder_cache_manager.can_allocate(
-                request, i, encoder_compute_budget, num_embeds_to_schedule
+                request, i, allocation_budget, num_embeds_to_schedule
             ):
                 # The encoder cache is full or the encoder budget is exhausted.
+                if spans is not None:
+                    # Roll back just this group. Keeping the safe prefix can
+                    # advance far enough to release a preceding image pin.
+                    self._rollback_encoder_pins(request, prior_pins)
+                    return (
+                        encoder_inputs_to_schedule[:local_count],
+                        span_start - num_computed_tokens,
+                        span_budget,
+                        external_load_encoder_input[:external_count],
+                    )
                 # NOTE(woosuk): We assume that the encoder input tokens should
                 # be processed altogether, as the encoder usually uses
                 # bidirectional attention.
@@ -1871,8 +2582,10 @@ class Scheduler(SchedulerInterface):
             if curr_embeds_end - curr_embeds_start == 0:
                 continue
 
-            if self.ec_connector is not None and self.ec_connector.has_cache_item(
-                item_identifier
+            if external_hit or (
+                not whole_mm
+                and self.ec_connector is not None
+                and self.ec_connector.has_cache_item(item_identifier)
             ):
                 mm_hashes_to_schedule.add(item_identifier)
                 external_load_encoder_input.append(i)
@@ -1937,6 +2650,11 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        if (
+            scheduler_output.total_num_scheduled_tokens
+            or scheduler_output is self._idle_step
+        ):
+            self._idle_step = None
         sampled_token_ids = model_runner_output.sampled_token_ids
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
@@ -2070,7 +2788,7 @@ class Scheduler(SchedulerInterface):
                         detailed=self.spec_decode_metrics_level == "detailed",
                     )
 
-            # Free encoder inputs only after the step has actually executed.
+            # Release inputs held for pending output tokens or connector work.
             if request.has_encoder_inputs:
                 self._free_encoder_inputs(request)
 
@@ -2256,8 +2974,8 @@ class Scheduler(SchedulerInterface):
             self.waiting.remove_requests(stopped_preempted_reqs)
             self.skipped_waiting.remove_requests(stopped_preempted_reqs)
 
-        error_req_ids = set(self.grammar_compile_error_reqs)
-        self.grammar_compile_error_reqs.clear()
+        error_req_ids = set(self.admission_error_reqs)
+        self.admission_error_reqs.clear()
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
             error_req_ids.update(failed_kv_load_req_ids)
         if self.ec_connector is not None:
@@ -2541,6 +3259,7 @@ class Scheduler(SchedulerInterface):
         return self.kv_cache_manager.usage
 
     def add_request(self, request: Request) -> None:
+        self._idle_step = None
         existing = self.requests.get(request.request_id)
         if existing is not None:
             update = StreamingUpdate.from_request(request)
@@ -2637,6 +3356,8 @@ class Scheduler(SchedulerInterface):
         assert request.is_finished()
 
         self._inflight_prefills.discard(request)
+        self._mm_encoder_reservations.pop(request, None)
+        self._mm_text_bypass_used.discard(request)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
         # EC Connector: mirror the KV hook. The contract requires firing
@@ -2737,6 +3458,26 @@ class Scheduler(SchedulerInterface):
             len(self.waiting) + len(self.skipped_waiting) + len(self.running)
         )
         return len(self.requests) > num_in_queues
+
+    @staticmethod
+    def _needs_no_more_steps(request: Request) -> bool:
+        # Count the in-flight bonus token even if all drafts are rejected.
+        return (
+            request.num_output_placeholders > 0
+            and request.num_computed_tokens + 2 - request.num_output_placeholders
+            >= request.num_prompt_tokens + request.max_tokens
+        )
+
+    def _has_decode_awaiting_cadence(self) -> bool:
+        # An empty step is still needed to advance the PP broadcast ring.
+        return any(
+            self.current_step < request.next_decode_eligible_step
+            and not self._needs_no_more_steps(request)
+            for request in self.running
+        )
+
+    def should_schedule(self) -> bool:
+        return self._idle_step is None and self.has_requests()
 
     def has_requests(self) -> bool:
         # Override the interface default to also keep the engine alive while a
@@ -3054,7 +3795,7 @@ class Scheduler(SchedulerInterface):
             if not structured_output_req or structured_output_req.grammar is None:
                 return False
             if isinstance(structured_output_req.grammar, Exception):
-                self.grammar_compile_error_reqs.add(request.request_id)
+                self.admission_error_reqs.add(request.request_id)
                 return False
             request.status = RequestStatus.WAITING
             return True

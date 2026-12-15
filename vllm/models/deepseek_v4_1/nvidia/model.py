@@ -23,7 +23,7 @@ from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_post_tilelang,
     mhc_pre_delayed_tilelang,
 )
-from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
+from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton, hc_expand
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -116,6 +116,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             n_activated_experts=n_activated_experts,
             num_hash_layers=0,
             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
+            image_sentinel_count=1,
         )
 
 
@@ -325,7 +326,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 # First layer: the stream is the embedding broadcast to hc
                 # copies and the identity pre-mix selects copy 0.
                 assert self.hc_attn_fn_broadcast is not None
-                residual = x.unsqueeze(1).expand(-1, self.hc_mult, -1).contiguous()
+                residual = hc_expand(x, self.hc_mult)
                 post_mix, res_mix, x, attn_pre = mhc_pre_delayed_tilelang(
                     residual,
                     self.hc_attn_fn_broadcast,

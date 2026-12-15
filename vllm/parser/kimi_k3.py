@@ -103,7 +103,9 @@ class KimiK3Parser(DelegatingParser):
         finished: bool,
     ) -> DeltaMessage | None:
         state = self._stream_state
-        previous_content = state.previous_text if state.reasoning_ended else ""
+        previous_content = (
+            state.previous_text if state.reasoning_ended and not state.finished else ""
+        )
         delta_message = super().parse_delta(
             delta_text,
             delta_token_ids,
@@ -112,6 +114,7 @@ class KimiK3Parser(DelegatingParser):
             finished=finished,
         )
 
+        state = self._stream_state
         if (
             self._tool_parser is not None
             or not isinstance(self._reasoning_parser, KimiK3ReasoningParser)

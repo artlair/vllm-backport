@@ -782,6 +782,7 @@ class DeepseekV4MoE(nn.Module):
         n_routed_experts: int | None = None,
         n_activated_experts: int | None = None,
         image_sentinel_lo: int = IMAGE_SENTINEL_BASE_ID,
+        image_sentinel_count: int = 5,
     ):
         super().__init__()
 
@@ -838,12 +839,14 @@ class DeepseekV4MoE(nn.Module):
         self.gate.e_score_correction_bias = None
         self.gate.tid2eid = None
         self.gate.bias_vl = None
-        # Image tokens borrow five consecutive reserved in-vocab ids starting
-        # at IMAGE_SENTINEL_BASE_ID; 0 disables vision routing (text model).
+        # V4 has five image sentinels. V4.1 uses a single image id.
+        self.image_sentinel_count = image_sentinel_count
         self.image_sentinel_lo = (
             image_sentinel_lo if getattr(config, "vision_n_layers", 0) > 0 else 0
         )
         is_hash_moe = extract_layer_index(prefix) < num_hash_layers
+        if is_hash_moe and self.image_sentinel_lo and image_sentinel_count == 1:
+            raise ValueError("Single-sentinel vision routing cannot use hash layers")
         self.hash_indices_dtype = torch.int64 if self.use_mega_moe else torch.int32
         if is_hash_moe:
             # hash MoE doesn't use e_score_correction_bias
@@ -1008,6 +1011,7 @@ class DeepseekV4MoE(nn.Module):
             e_score_correction_bias=self.gate.e_score_correction_bias,
             hash_indices_table=self.gate.tid2eid,
             bias_vl=getattr(self.gate, "bias_vl", None),
+            image_sentinel_count=self.image_sentinel_count,
             image_sentinel_lo=self.image_sentinel_lo,
             swiglu_limit=self.swiglu_limit,
             router_logits_dtype=torch.float32,
@@ -1045,6 +1049,9 @@ class DeepseekV4MoE(nn.Module):
             hash_indices_table=self.gate.tid2eid,
             routed_scaling_factor=self.routed_scaling_factor,
             bias_vl=bias_vl.data if bias_vl is not None else None,
+            image_sentinel_count=self.image_sentinel_count
+            if bias_vl is not None
+            else 5,
             image_sentinel_lo=self.image_sentinel_lo if bias_vl is not None else 0,
         )
         activation_clamp = (

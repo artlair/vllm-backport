@@ -4,12 +4,21 @@
 
 """Text encoding adapted from the DeepSeek V4.1 reference encoder.
 
+Differences from the reference:
+- `developer` messages are supported and render as user turns.
+- Images arrive as placeholders; deepseek_v41.py flattens content first.
+- Tool namespaces (`ns::name`) are not supported.
+- A system message's `updated_tools` renders as deepseek-recipe's
+  "### Updated Tool Schemas" (tool search results).
+
 Message normalization and serving controls live in deepseek_v41.py.
 """
 
 import copy
 import json
 from typing import Any, Dict, List, Optional, Union
+
+from vllm.utils.jsontree import decode_tool_arguments, validate_tool_arguments
 
 bos_token: str = "<｜begin▁of▁sentence｜>"
 eos_token: str = "<｜end▁of▁sentence｜>"
@@ -64,7 +73,7 @@ def tool_calls_from_openai_format(tool_calls):
     return [
         {
             "name": tool_call["function"]["name"],
-            "arguments": tool_call["function"]["arguments"],
+            "arguments": tool_call["function"].get("arguments"),
         }
         for tool_call in tool_calls
     ]
@@ -89,6 +98,7 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "type": "tool_result",
                 "tool_use_id": msg.get("tool_call_id", ""),
                 "content": msg.get("content", ""),
+                "_image_indices": msg.get("_image_indices", []),
             }
             # Merge into previous message if it's already a user (merged tool)
             if (
@@ -107,7 +117,13 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         elif role == "user":
             content_blocks = msg.get("content_blocks")
             if content_blocks is None:
-                content_blocks = [{"type": "text", "text": msg.get("content", "")}]
+                content_blocks = [
+                    {
+                        "type": "text",
+                        "text": msg.get("content", ""),
+                        "_image_indices": msg.get("_image_indices", []),
+                    }
+                ]
             if (
                 merged
                 and merged[-1].get("role") == "user"
@@ -181,8 +197,8 @@ REASONING_EFFORT_TEMPLATE = (
     "(range 1-100, the higher the value, the more thorough the reasoning)\n\n"
 )
 REASONING_EFFORT_MAPPINGS: Dict[str, int] = {
-    "low": 25,
-    "high": 50,
+    "low": 50,
+    "high": 75,
     "xhigh": 75,
     "max": 100,
 }
@@ -254,6 +270,34 @@ def render_tools(tools: List[Dict[str, Union[str, Dict[str, Any]]]]) -> str:
     )
 
 
+def parse_tool_call_arguments(arguments: Any) -> Dict[str, Any]:
+    """Parse tool call arguments into the dict the encoder renders.
+
+    Missing arguments and raw empty strings mean no parameters. Decode
+    objects, including double-encoded ones, and wrap other supplied values
+    as {"arguments": <original value>}. The V4.1 tokenizer
+    escapes the keys and strings of the result before rendering, with this same
+    function.
+    """
+    if arguments is None or arguments == "":
+        return {}
+    if not isinstance(arguments, str):
+        validate_tool_arguments(arguments)
+        return arguments if isinstance(arguments, dict) else {"arguments": arguments}
+    # Only an object (possibly double encoded) is materialized. Arrays
+    # and scalars are rendered as the original text, even for huge numbers.
+    candidate = arguments.lstrip(" \t\r\n")
+    try:
+        if candidate.startswith('"'):
+            decoded = json.loads(candidate)
+            candidate = decoded.lstrip(" \t\r\n")
+        if candidate.startswith("{"):
+            return decode_tool_arguments(candidate)
+    except json.JSONDecodeError:
+        pass
+    return {"arguments": arguments}
+
+
 def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
     """Encode tool call arguments into V4.1 DSML parameter format."""
     p_dsml_template = (
@@ -262,19 +306,7 @@ def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
     )
     P_dsml_strs = []
 
-    arguments = tool_call["arguments"]
-    if not isinstance(arguments, dict):
-        # Tolerate JSON strings, including double-encoded ones.
-        for _ in range(2):
-            if isinstance(arguments, str):
-                try:
-                    arguments = json.loads(arguments)
-                except Exception:
-                    break
-            else:
-                break
-        if not isinstance(arguments, dict):
-            arguments = {"arguments": tool_call["arguments"]}
+    arguments = parse_tool_call_arguments(tool_call["arguments"])
 
     for k, v in arguments.items():
         P_dsml_strs.append(
@@ -296,11 +328,18 @@ def find_last_user_index(messages: List[Dict[str, Any]]) -> int:
 
     V4.1 supports mid-conversation system messages, which count as user
     messages for the purposes of the assistant generation header.
+    User messages containing only tool results do not start a new turn.
     """
     last_user_index = -1
     for idx in range(len(messages) - 1, -1, -1):
         role = messages[idx].get("role")
         if role in ["user", "developer"] or (role == "system" and idx > 0):
+            content_blocks = messages[idx].get("content_blocks")
+            if content_blocks and not any(
+                block.get("type") in ("text", "image", "image_url")
+                for block in content_blocks
+            ):
+                continue
             last_user_index = idx
             break
     return last_user_index
@@ -312,6 +351,9 @@ def render_message(
     thinking_mode: str,
     drop_thinking: bool = True,
     reasoning_effort: Union[str, int, None] = None,
+    image_order: Optional[List[int]] = None,
+    add_generation_prompt: bool = True,
+    continue_final_message: bool = False,
 ) -> str:
     """
     Render a single message at the given index into its V4.1 encoded string form.
@@ -330,7 +372,17 @@ def render_message(
     response_format = msg.get("response_format")
     tool_calls = msg.get("tool_calls")
     reasoning_content = msg.get("reasoning_content")
-    wo_eos = msg.get("wo_eos", False)
+    is_last = index == len(messages) - 1
+    wo_eos = msg.get("wo_eos", False) or (is_last and continue_final_message)
+
+    # Collect source indices only from content that survives preprocessing.
+    if image_order is not None:
+        if role == "user" and msg.get("content_blocks"):
+            for block in msg["content_blocks"]:
+                if block.get("type") in ("text", "tool_result"):
+                    image_order.extend(block.get("_image_indices", []))
+        else:
+            image_order.extend(msg.get("_image_indices", []))
 
     if tools:
         tools = tools_from_openai_format(tools)
@@ -357,6 +409,11 @@ def render_message(
         prompt += system_msg_template.format(content=content or "")
         if tools:
             prompt += "\n\n" + render_tools(tools)
+        if msg.get("updated_tools"):
+            schemas = tools_from_openai_format(msg["updated_tools"])
+            prompt += "\n\n### Updated Tool Schemas\n\n" + "\n".join(
+                to_json(t) for t in schemas
+            )
         if response_format:
             prompt += "\n\n" + response_format_template.format(
                 schema=to_json(response_format)
@@ -443,9 +500,21 @@ def render_message(
 
         if thinking_mode == "thinking" and not prev_has_task:
             if not drop_thinking or index > last_user_idx:
-                thinking_part = (
-                    thinking_template.format(reasoning_content=rc) + thinking_end_token
-                )
+                # Only a nonempty reasoning prefill keeps thinking open.
+                # An empty assistant prefill starts the answer, as in 1017.
+                if (
+                    is_last
+                    and continue_final_message
+                    and rc
+                    and not summary_content
+                    and not tc_content
+                ):
+                    thinking_part = rc
+                else:
+                    thinking_part = (
+                        thinking_template.format(reasoning_content=rc)
+                        + thinking_end_token
+                    )
             else:
                 thinking_part = ""
 
@@ -462,7 +531,11 @@ def render_message(
                 tool_calls=tc_content,
             )
     else:
-        raise NotImplementedError(f"Unknown role: {role}")
+        raise ValueError(f"Invalid role: {role}")
+
+    # Historical assistant separators are needed even without a generation prompt.
+    if is_last and not add_generation_prompt:
+        return prompt
 
     # Append transition tokens based on what follows
     if index + 1 < len(messages) and messages[index + 1].get("role") not in [
@@ -492,8 +565,11 @@ def render_message(
             )
             prompt += task_sp_token
 
-    elif messages[index].get("role") in ["user", "developer"] or (
-        messages[index].get("role") == "system" and index > 0
+    elif (
+        messages[index].get("role") in ["user", "developer"]
+        or (messages[index].get("role") == "system" and index > 0)
+        # A final assistant message left open by wo_eos is not followed by a turn.
+        or (is_last and role == "assistant" and not wo_eos)
     ):
         # Normal generation: append Assistant + thinking token
         # (mid-conversation system messages also trigger the assistant header)
@@ -537,8 +613,18 @@ def encode_messages(
     drop_thinking: bool = True,
     add_default_bos_token: bool = True,
     reasoning_effort: Union[str, int, None] = None,
+    image_order: Optional[List[int]] = None,
+    add_generation_prompt: bool = True,
+    continue_final_message: bool = False,
 ) -> str:
     """Encode preprocessed (text-only) messages into the V4.1 prompt format."""
+    if continue_final_message:
+        if not messages or messages[-1].get("role") != "assistant":
+            raise ValueError(
+                "continue_final_message requires a final assistant message"
+            )
+        add_generation_prompt = False
+
     context = context if context else []
 
     # Preprocess: merge tool messages and sort tool results
@@ -572,6 +658,9 @@ def encode_messages(
             thinking_mode=thinking_mode,
             drop_thinking=effective_drop_thinking,
             reasoning_effort=reasoning_effort,
+            image_order=image_order,
+            add_generation_prompt=add_generation_prompt,
+            continue_final_message=continue_final_message,
         )
 
     return prompt

@@ -48,6 +48,7 @@ if current_platform.is_cuda():
         input_ids_ptr,
         bias_vl_ptr,
         image_sentinel_lo,
+        IMAGE_SENTINEL_COUNT: tl.constexpr,
         NUM_EXPERTS: tl.constexpr,
         BLOCK_N: tl.constexpr,
         HAS_PADDING: tl.constexpr,
@@ -61,7 +62,7 @@ if current_platform.is_cuda():
             correction_bias_ptr + expert_offsets, mask=expert_mask, other=0.0
         ).to(tl.float32)
         if HAS_VL:
-            # Image tokens carry five consecutive in-vocab sentinel ids
+            # Image tokens carry consecutive in-vocab sentinel ids
             # starting at image_sentinel_lo and use bias_vl for expert
             # selection instead of the regular correction bias. Ids above the
             # sentinel block are regular special tokens and must not match.
@@ -70,7 +71,7 @@ if current_platform.is_cuda():
                 bias_vl_ptr + expert_offsets, mask=expert_mask, other=0.0
             ).to(tl.float32)
             is_image = (token_id >= image_sentinel_lo) & (
-                token_id < image_sentinel_lo + 5
+                token_id < image_sentinel_lo + IMAGE_SENTINEL_COUNT
             )
             bias = tl.where(is_image, bias_vl, bias)
 
@@ -129,6 +130,7 @@ def dsv4_topk(
     input_ids: torch.Tensor | None = None,
     bias_vl: torch.Tensor | None = None,
     image_sentinel_lo: int = 0,
+    image_sentinel_count: int = 5,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_tokens, num_experts = gating_output.shape
     if is_padding is not None:
@@ -159,6 +161,7 @@ def dsv4_topk(
             input_ids,
             bias_vl,
             image_sentinel_lo,
+            IMAGE_SENTINEL_COUNT=image_sentinel_count,
             NUM_EXPERTS=num_experts,
             BLOCK_N=triton.next_power_of_2(num_experts),
             HAS_PADDING=is_padding is not None,

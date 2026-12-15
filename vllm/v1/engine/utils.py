@@ -31,7 +31,7 @@ from vllm.utils.network_utils import (
 from vllm.utils.system_utils import get_mp_context
 from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.executor import Executor
-from vllm.v1.executor.ray_utils import WORKER_SPECIFIC_ENV_VARS
+from vllm.v1.executor.ray_utils import WORKER_SPECIFIC_ENV_VARS, init_ray
 from vllm.v1.utils import _SubprocessWrapper, get_engine_client_zmq_addr, shutdown
 
 if TYPE_CHECKING:
@@ -454,7 +454,7 @@ class CoreEngineActorManager:
         if ray.is_initialized():
             logger.info("Ray is already initialized. Skipping Ray initialization.")
         else:
-            ray.init()
+            init_ray()
 
         parallel_config = vllm_config.parallel_config
         if parallel_config.enable_elastic_ep:
