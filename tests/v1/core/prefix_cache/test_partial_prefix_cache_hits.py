@@ -13,6 +13,7 @@ import torch
 
 from tests.v1.core.test_prefix_caching import make_kv_cache_manager, make_request
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
+from vllm.multimodal.inputs import PlaceholderRange
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlockCopy,
@@ -138,6 +139,35 @@ def make_full_mamba_manager(
         hash_block_size=hash_block_size,
         use_eagle=use_eagle,
     )
+
+
+@pytest.mark.parametrize("use_eagle", [False, True])
+def test_atomic_mm_retry_uses_enclosing_dcp_page(use_eagle):
+    manager = make_full_mamba_manager(
+        dcp_world_size=4,
+        hash_block_size=32,
+        full_block_size=32,
+        mamba_block_size=32,
+        num_prefill_checkpoint_blocks=1,
+        use_eagle=use_eagle,
+    )
+    manager.kv_cache_config.disable_chunked_mm_input = True
+    positions = [PlaceholderRange(192, 274)]
+    tokens = list(range(466))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    assert manager.allocate_slots(seed, 192) is not None
+    seed.num_computed_tokens = 192
+    assert manager.allocate_slots(seed, 274) is not None
+    original = manager.get_block_ids(seed.request_id)
+    manager.free(seed)
+    manager.new_step_starts()
+    replay = make_request("replay", tokens, 32, sha256, positions)
+    blocks, hit, boundary = manager.get_computed_blocks(replay)
+    # The full page ending at 256 covers both 192 and the draft proof.
+    assert (hit, boundary) == (192, 0)
+    full, mamba = blocks.get_block_ids()
+    assert full == original[0][:2]
+    assert mamba[-1] == original[1][5] != 0
 
 
 def test_dcp_fine_hit_retention_uses_hash_alignment_without_eagle():

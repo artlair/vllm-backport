@@ -7,7 +7,7 @@ from typing import NamedTuple
 
 from vllm.logger import init_logger
 from vllm.multimodal.inputs import MultiModalFeatureSpec
-from vllm.utils.math_utils import cdiv, round_down
+from vllm.utils.math_utils import cdiv, round_down, round_up
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
@@ -518,32 +518,26 @@ class KVCacheCoordinator(ABC):
 
         mm_features = request.mm_features
         alignment = self._cache_hit_alignment_tokens
+        # A retry cannot rediscover a shared prefix beyond its tighter cap.
+        longest_hit = num_computed_tokens + num_uncached
         while num_computed_tokens:
             limit = align_mm_cache_hit(mm_features, num_computed_tokens, alignment)
             if limit == num_computed_tokens:
                 break
             if limit == 0:
-                empty_blocks: tuple[list[KVCacheBlock], ...] = tuple(
-                    [] for _ in self.single_type_managers
-                )
-                return empty_blocks, 0, 0
+                computed_blocks = tuple([] for _ in self.single_type_managers)
+                num_computed_tokens = 0
+                break
             # A shorter hit needs its own SWA window or Mamba checkpoint.
             # Eviction can push that hit into yet another placeholder.
-            computed_blocks, num_computed_tokens, num_uncached = (
-                self.find_longest_cache_hit(
-                    request.block_hashes,
-                    max_cache_hit_length,
-                    hit_length_limit=limit,
-                )
+            computed_blocks, num_computed_tokens, _ = self.find_longest_cache_hit(
+                request.block_hashes,
+                max_cache_hit_length,
+                hit_length_limit=limit,
             )
-        if num_uncached:
-            # A sparse group may already stop at the adjusted boundary while
-            # full attention still reports a junction inside the image.
-            junction = align_mm_cache_hit(
-                mm_features, num_computed_tokens + num_uncached, alignment
-            )
-            num_uncached = junction - num_computed_tokens
-        return computed_blocks, num_computed_tokens, num_uncached
+        if longest_hit > num_computed_tokens:
+            longest_hit = align_mm_cache_hit(mm_features, longest_hit, alignment)
+        return computed_blocks, num_computed_tokens, longest_hit - num_computed_tokens
 
     def new_step_starts(self) -> None:
         """Notify each manager that a new step is starting."""
@@ -1011,6 +1005,16 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     _max_length = min(
                         curr_hit_length + eagle_margin, max_cache_hit_length
                     )
+                if (
+                    hit_length_limit is not None
+                    and self.enable_partial_hash_hits
+                    and isinstance(spec, FullAttentionSpec)
+                ):
+                    # Interior hashes need not be registered. The enclosing
+                    # physical page can prove the cap and any draft margin.
+                    _max_length = min(
+                        round_up(_max_length, group_block_size), max_cache_hit_length
+                    )
                 hit_blocks, _new_hit_length = manager_cls.find_longest_cache_hit(
                     block_hashes=block_hashes,
                     max_length=_max_length,
@@ -1026,6 +1030,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                         first_group_id
                     ].pcp_world_size,
                 )
+                if hit_length_limit is not None:
+                    _new_hit_length = min(_new_hit_length, curr_hit_length)
                 if drop_eagle_block:
                     eagle_verified.add(idx)
                 elif _new_hit_length < curr_hit_length:

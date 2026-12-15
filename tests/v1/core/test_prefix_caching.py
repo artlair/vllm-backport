@@ -1934,7 +1934,7 @@ def test_mm_prefix_cache_revalidates_mixed_windows(split, evict, expected):
     replay = make_request("replay", tokens, 32, sha256, positions)
     blocks, hit, boundary = manager.get_computed_blocks(replay)
     assert hit == expected
-    assert boundary == 0
+    assert boundary == (256 if evict else 0)
     full_ids, short_ids, long_ids = blocks.get_block_ids()
     assert full_ids == original[0][: hit // 64]
     end = hit // 32
@@ -1988,7 +1988,15 @@ def test_mm_prefix_cache_sparse_retention_boundaries(second_spec_type):
     assert manager.allocate_slots(long_seed, len(long_tokens)) is not None
     manager.free(long_seed)
 
-    sibling = make_request("sibling", long_tokens[:551], 64, sha256, split_positions)
+    # Diverge past the image so the sibling's own replay window cannot
+    # retain the junction on behalf of the follow-up.
+    sibling = make_request(
+        "sibling",
+        long_tokens[:551] + list(range(2000, 2200)),
+        64,
+        sha256,
+        split_positions,
+    )
     _, sib_hit, sib_boundary = manager.get_computed_blocks(sibling)
     assert (sib_hit, sib_boundary) == (0, 256)
     sibling.shared_prefix_boundary = sib_boundary
@@ -2005,23 +2013,69 @@ def test_mm_prefix_cache_sparse_retention_boundaries(second_spec_type):
 def test_mm_prefix_cache_backs_up_past_intervening_placeholder():
     """Rounding down past an image must still check earlier items that straddle
     the new boundary even if another image sits entirely in between."""
-    config = make_kv_cache_config(block_size=64, num_blocks=16)
+    config = make_kv_cache_config_hybrid_model(64, 64, sliding_window_blocks=2)
     config.disable_chunked_mm_input = True
-    manager = make_kv_cache_manager(config, max_model_len=2048, hash_block_size=64)
+    manager = make_kv_cache_manager(
+        config, max_model_len=2048, hash_block_size=64, retention_interval=0
+    )
     positions = [
-        PlaceholderRange(50, 20),
-        PlaceholderRange(70, 20),
-        PlaceholderRange(90, 100),
+        PlaceholderRange(166, 100),
+        PlaceholderRange(266, 10),
+        PlaceholderRange(276, 275),
     ]
-    tokens = list(range(190))
+    tokens = list(range(551))
     seed = make_request("seed", tokens, 64, sha256, positions)
     assert manager.allocate_slots(seed, len(tokens)) is not None
     manager.free(seed)
 
     replay = make_request("replay", tokens, 64, sha256, positions)
-    blocks, hit, boundary = manager.get_computed_blocks(replay)
-    assert (hit, boundary) == (0, 0)
-    assert len(blocks.blocks[0]) == 0
+    _, hit, boundary = manager.get_computed_blocks(replay)
+    assert (hit, boundary) == (128, 0)
+
+
+@pytest.mark.parametrize("retention", [None, 0])
+def test_mm_prefix_cache_short_draft_window(retention):
+    config = make_kv_cache_config_hybrid_model(32, 64, sliding_window_blocks=4)
+    config.disable_chunked_mm_input = True
+    full, draft, _ = config.kv_cache_groups
+    full.kv_cache_spec = replace(full.kv_cache_spec, block_size=64)
+    draft.is_eagle_group = True
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=2048,
+        hash_block_size=32,
+        use_eagle=True,
+        retention_interval=retention,
+    )
+    positions = [PlaceholderRange(64, 321)]
+    tokens = list(range(450))
+    seed = make_request("seed", tokens, 32, sha256, positions)
+    assert manager.allocate_slots(seed, len(tokens)) is not None
+    manager.free(seed)
+    replay = make_request("replay", tokens, 32, sha256, positions)
+    blocks, hit, _ = manager.get_computed_blocks(replay)
+    # Two pages and a draft proof are shorter than a 128-token window.
+    assert hit == 64
+    assert len(blocks.blocks[1]) == 2
+
+
+@pytest.mark.parametrize("start", [20, 140])
+def test_mm_prefix_cache_retry_preserves_later_junction(start):
+    config = make_kv_cache_config_hybrid_model(64, 64, sliding_window_blocks=2)
+    config.disable_chunked_mm_input = True
+    manager = make_kv_cache_manager(
+        config, max_model_len=2048, hash_block_size=64, retention_interval=256
+    )
+    tokens = list(range(800))
+    positions = [PlaceholderRange(start, 400 - start)]
+    seed = make_request("seed", tokens, 64, sha256, positions)
+    assert manager.allocate_slots(seed, len(tokens)) is not None
+    manager.free(seed)
+    # Full attention hits 448 but the last retained SWA window ends at
+    # 256 inside the image. Even a retry at 0 must preserve the junction.
+    sibling = make_request("sibling", tokens[:448] + [999], 64, sha256, positions)
+    _, hit, boundary = manager.get_computed_blocks(sibling)
+    assert (hit, boundary) == (0, 448)
 
 
 def test_cache_key_salting():
