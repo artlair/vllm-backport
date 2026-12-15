@@ -1160,30 +1160,31 @@ class TestHarmonyPreambleStreaming:
             assert "response.output_item.done" in type_names
 
 
-def _make_simple_context_with_output(
-    text, token_ids, response_parser=None, prompt_ids=None
-):
-    """Create a SimpleContext with a RequestOutput containing the given text."""
-    ctx = SimpleContext(response_parser=response_parser)
+def _make_simple_output(text, token_ids, prompt_ids, *, finished=False):
     completion = CompletionOutput(
         index=0,
         text=text,
         token_ids=token_ids,
         cumulative_logprob=0.0,
         logprobs=None,
-        finish_reason=None,
+        finish_reason="stop" if finished else None,
         stop_reason=None,
     )
-    req_output = RequestOutput(
+    return RequestOutput(
         request_id="req",
         prompt="hi",
-        prompt_token_ids=prompt_ids if prompt_ids is not None else [7, 8],
+        prompt_token_ids=prompt_ids,
         prompt_logprobs=None,
         outputs=[completion],
-        finished=False,
+        finished=finished,
         num_cached_tokens=0,
     )
-    ctx.append_output(req_output)
+
+
+def _make_simple_context_with_output(text, token_ids, response_parser=None):
+    """Create a SimpleContext with a RequestOutput containing the given text."""
+    ctx = SimpleContext(response_parser=response_parser)
+    ctx.append_output(_make_simple_output(text, token_ids, [7, 8]))
     return ctx
 
 
@@ -1214,18 +1215,34 @@ def _make_serving_instance_with_reasoning():
 
 
 @pytest.mark.asyncio
-async def test_responses_replay_continued_answer_keeps_prompt():
+@pytest.mark.parametrize(
+    "first_prompt,last_prompt,expected",
+    [
+        ([55, 50, 51, 98], [55, 50, 51, 98], "12"),
+        ([55, 50, 51, 98], None, "12"),
+        (None, [55, 51], ""),
+        ([55, 50], [55, 51], ""),
+    ],
+)
+async def test_responses_replay_continued_answer_keeps_prompt(
+    first_prompt, last_prompt, expected
+):
     from tests.parser.engine.test_deepseek_v41 import parser_for, tokenizer_for
 
     serving = _make_serving_instance_with_reasoning()
     tokenizer, _ = tokenizer_for("12", False)
     parser = parser_for(tokenizer, {"thinking": True})
     request = ResponsesRequest(input="hi", stream=True, include_reasoning=False)
-    prompt = [55, 50, 51, 98]  # assistant, empty reasoning, partial answer
-    ids = [100, 101]
-    context = _make_simple_context_with_output("12", ids, parser, prompt)
-    delta = parser.parse_delta("12", ids, request, prompt, finished=True)
-    assert delta.content == "12"
+    context = SimpleContext(response_parser=parser)
+    streamed = ""
+    for index, prompt in enumerate((first_prompt, last_prompt)):
+        text, ids = str(index + 1), [100 + index]
+        chunk = _make_simple_output(text, ids, prompt, finished=index == 1)
+        context.append_output(chunk)
+        delta = parser.parse_delta(text, ids, request, prompt, finished=chunk.finished)
+        if delta and delta.content:
+            streamed += delta.content
+    assert streamed == expected
 
     async def results():
         yield context
@@ -1239,8 +1256,13 @@ async def test_responses_replay_continued_answer_keeps_prompt():
         tokenizer=tokenizer,
         request_metadata=RequestResponseMetadata(request_id="req"),
     )
-    assert response.output[0].content[0].text == delta.content
-    assert response.usage.output_tokens_details.reasoning_tokens == 0
+    if expected:
+        assert response.output[0].content[0].text == streamed
+    else:
+        assert not response.output
+    assert response.usage.output_tokens_details.reasoning_tokens == (
+        0 if expected else 2
+    )
 
 
 def _identity_increment(event):

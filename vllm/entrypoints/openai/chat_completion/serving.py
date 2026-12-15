@@ -651,7 +651,9 @@ class OpenAIServingChat(GenerateBaseServing):
                         and not output.token_ids
                         and not previous_num_tokens[i]
                     ):
-                        # Chunked prefill case, don't return empty chunks
+                        # Chunked prefill may be the only chunk with prompt IDs.
+                        if parser is not None and res.prompt_token_ids is not None:
+                            parser.set_prompt_token_ids(res.prompt_token_ids)
                         continue
 
                     delta_message: DeltaMessage | None

@@ -183,6 +183,9 @@ class SimpleContext(ConversationContext):
             else None
         )
 
+        # Replay must use the same prompt as the first generated delta.
+        self.parser_prompt_token_ids: list[int] | None = None
+
         # Accumulated final output for streaming mode
         self._accumulated_text: str = ""
         self._accumulated_token_ids: list[int] = []
@@ -204,7 +207,14 @@ class SimpleContext(ConversationContext):
         self.last_output = output
         if not isinstance(output, RequestOutput):
             raise ValueError("SimpleContext only supports RequestOutput.")
-        self.num_prompt_tokens = len(output.prompt_token_ids or [])
+        if (
+            not self._accumulated_text
+            and not self._accumulated_token_ids
+            and output.prompt_token_ids is not None
+        ):
+            self.parser_prompt_token_ids = output.prompt_token_ids
+        if output.prompt_token_ids is not None:
+            self.num_prompt_tokens = len(output.prompt_token_ids)
         self.num_cached_tokens = output.num_cached_tokens or 0
         self.num_output_tokens += len(output.outputs[0].token_ids or [])
         if output.kv_transfer_params is not None:

@@ -799,7 +799,9 @@ class OpenAIServingResponses(GenerateBaseServing):
             # Replaying a finished stream starts a fresh parse. Restore the
             # prompt so a continued answer stays outside the reasoning span.
             if context.response_parser is not None:
-                context.response_parser.set_prompt_token_ids(final_res.prompt_token_ids)
+                context.response_parser.set_prompt_token_ids(
+                    context.parser_prompt_token_ids
+                )
 
             # TODO: Build final response items from the accumulated streaming
             # parser results instead of reparsing the complete output.
@@ -814,8 +816,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 input_messages = context.input_messages
                 output_messages = context.output_messages
 
-            # Calculate usage.
-            assert final_res.prompt_token_ids is not None
+            # Prompt IDs may only have been present on a prefill chunk.
             num_tool_output_tokens = 0
 
         assert isinstance(context, (SimpleContext, HarmonyContext, ParsableContext))
