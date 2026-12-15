@@ -7907,6 +7907,173 @@ def test_mm_prefill_leading_text_forces_duplicate_step_split(threshold):
     assert request.status == RequestStatus.FINISHED_ERROR
 
 
+@pytest.mark.parametrize("feasible", [True, False])
+def test_mm_prefill_fifo_eviction_across_separate_steps(feasible):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1200,
+        max_model_len=4096,
+        long_prefill_token_threshold=10,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    scheduler.max_num_encoder_input_tokens = 1200 if feasible else 576
+    # Each gap lets the previous image become freeable. A and B fill the
+    # cache together, then C evicts A even though B is no longer pinned.
+    offsets = [0, 590, 1180, 1770, 2346]
+    if feasible:
+        offsets.extend([2923, 3499])
+    (request,) = create_requests(
+        1,
+        offsets[-1] + 581,
+        max_tokens=1,
+        mm_hashes_list=[list("abcaade" if feasible else "abcad")],
+        mm_positions=[[PlaceholderRange(offset=o, length=576) for o in offsets]],
+    )
+    scheduler.add_request(request)
+    if not feasible:
+        # The last A+D need 1152 uncached compute in one step.
+        step = scheduler.schedule()
+        assert not step.num_scheduled_tokens
+        _model_output(scheduler, step, [])
+        assert request.status == RequestStatus.FINISHED_ERROR
+        return
+    encoded = []
+    for _ in range(12):
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens
+        encoded.extend(step.scheduled_encoder_inputs.get(request.request_id, []))
+        _model_output(scheduler, step, [[] if request.is_prefill_chunk else [42]])
+        if request.is_finished():
+            break
+    assert encoded == [0, 1, 2, 3, 5, 6]
+    assert list(request.output_token_ids) == [42]
+
+
+def test_mm_prefill_chained_groups_wait_for_decodes():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=950,
+        max_num_seqs=128,
+        max_model_len=4096,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=600)
+    scheduler.num_prefill_lookahead = 1
+    for text in create_requests(100, 1, max_tokens=2):
+        scheduler.add_request(text)
+    _model_output(scheduler, scheduler.schedule(), [[42]] * 100)
+    # B-X-B must share a step for C+D to fit. That in turn requires
+    # the three As to share a step so that B+X can fit.
+    (request,) = create_requests(
+        1,
+        2500,
+        req_ids=["images"],
+        max_tokens=1,
+        mm_hashes_list=[list("aaabxbcd")],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=o, length=300)
+                for o in (0, 301, 601, 902, 1203, 1503, 1804, 2104)
+            ]
+        ],
+    )
+    scheduler.add_request(request)
+    busy = scheduler.schedule()
+    assert len(busy.num_scheduled_tokens) == 100
+    assert "images" not in busy.num_scheduled_tokens
+    _model_output(scheduler, busy, [[42]] * 100)
+    for count, inputs in [(901, [0]), (902, [3, 4]), (697, [6, 7])]:
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {"images": count}
+        assert step.scheduled_encoder_inputs["images"] == inputs
+        _model_output(scheduler, step, [[] if request.is_prefill_chunk else [42]])
+    assert list(request.output_token_ids) == [42]
+
+
+@pytest.mark.parametrize("threshold", [0, 256])
+def test_mm_prefill_group_survives_soft_threshold(threshold):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=650,
+        max_model_len=2048,
+        long_prefill_token_threshold=threshold,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    (request,) = create_requests(
+        1,
+        1202,
+        max_tokens=1,
+        mm_hashes_list=[list("aaabcd")],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=o, length=200)
+                for o in (0, 201, 401, 602, 802, 1002)
+            ]
+        ],
+    )
+    scheduler.add_request(request)
+    for inputs in [[0], [3, 4, 5]]:
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {"0": 601}
+        assert step.scheduled_encoder_inputs == {"0": inputs}
+        _model_output(scheduler, step, [[] if request.is_prefill_chunk else [42]])
+    assert list(request.output_token_ids) == [42]
+
+
+@pytest.mark.parametrize("competitor", ["a", "other"])
+def test_mm_prefill_one_step_admission_respects_cold_group(competitor):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1800,
+        max_model_len=4096,
+        long_prefill_token_threshold=600,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    (owner,) = create_requests(
+        1,
+        4066,
+        max_tokens=1,
+        mm_hashes_list=[list("aaabcd")],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=o, length=576)
+                for o in (601, 1178, 1754, 2331, 2907, 3483)
+            ]
+        ],
+    )
+    (short,) = create_requests(
+        1,
+        576,
+        req_ids=["short"],
+        max_tokens=1,
+        mm_hashes_list=[[competitor]],
+        mm_positions=[[PlaceholderRange(offset=0, length=576)]],
+    )
+    scheduler.add_request(owner)
+    scheduler.add_request(short)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens["0"] == 600
+    # Only a request warming A would extend its pin into the B+C+D step.
+    assert ("short" in first.num_scheduled_tokens) == (competitor != "a")
+    for _ in range(6):
+        _model_output(
+            scheduler,
+            first,
+            [
+                [] if scheduler.requests[rid].is_prefill_chunk else [42]
+                for rid in first.num_scheduled_tokens
+            ],
+        )
+        if owner.is_finished() and short.is_finished():
+            break
+        first = scheduler.schedule()
+        assert first.num_scheduled_tokens
+    assert list(owner.output_token_ids) == list(short.output_token_ids) == [42]
+
+
 def test_mm_prefill_compute_budget_forces_duplicate_step_split():
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",

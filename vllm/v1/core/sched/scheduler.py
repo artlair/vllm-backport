@@ -83,6 +83,8 @@ class _EncoderReservation(NamedTuple):
     slots: int
     # Start -> end of spans that must share one cold encoder allocation.
     groups: dict[int, int]
+    # Image identifiers whose first use must remain a miss until this end.
+    cold_until: dict[str, int]
 
 
 class Scheduler(SchedulerInterface):
@@ -597,6 +599,8 @@ class Scheduler(SchedulerInterface):
         A drafter reads ahead of the target. If the gap between images is
         shorter than that read-ahead, no safe chunk boundary separates them.
         Prefix hits may have completed some or all of the first image.
+        A plan can extend a span across several images that must share a
+        cold allocation to leave enough encoder space for the next span.
         """
         if computed >= request.num_prompt_tokens:
             return
@@ -624,7 +628,24 @@ class Scheduler(SchedulerInterface):
     def _plan_whole_mm_prefill(
         self, request: Request, computed: int, target_capacity: int
     ) -> _EncoderReservation | None:
-        """Plan whole images against an otherwise empty batch.
+        """Plan whole images against an otherwise empty batch."""
+        # Joining a group can require an earlier group to release its pin
+        # sooner. Each changed pass removes at least one split boundary.
+        plan = _EncoderReservation(0, {}, {})
+        while True:
+            updated = self._plan_encoder_steps(request, computed, target_capacity, plan)
+            if updated is None or updated.groups == plan.groups:
+                return updated
+            plan = updated
+
+    def _plan_encoder_steps(
+        self,
+        request: Request,
+        computed: int,
+        target_capacity: int,
+        plan: _EncoderReservation,
+    ) -> _EncoderReservation | None:
+        """Simulate the current grouping without changing the live cache.
 
         Cache residency outlives a pin, whereas cold deduplication only
         lasts one step. Keep the worst-case hit reservation separate from
@@ -637,16 +658,29 @@ class Scheduler(SchedulerInterface):
             feature.identifier: request.get_num_encoder_embeds(i)
             for i, feature in enumerate(features)
         }
-        resident = sizes.keys() & cache.cached.keys()
         # Identifier -> last pinned end position.
         pinned: dict[str, int] = {}
         for i in cache.get_cached_input_ids(request):
             key = features[i].identifier
             pos = features[i].mm_position
             pinned[key] = max(pinned.get(key, 0), pos.offset + pos.length)
+        # Model the cache manager's FIFO. Other requests' pins are temporary,
+        # so include relevant hits as reclaimable after the existing queue.
+        freeable = cache.freeable.copy()
+        for key in sizes:
+            if key in cache.cached and key not in pinned:
+                freeable.setdefault(key, sizes[key])
+
+        def release_before(boundary: int) -> None:
+            for key, stop in list(pinned.items()):
+                if stop + lookahead <= boundary:
+                    freeable[key] = sizes[key]
+                    del pinned[key]
+
         hit_pins = pinned.copy()
         peak = 0
-        groups: dict[int, int] = {}
+        groups = plan.groups.copy()
+        cold_until: dict[str, int] = {}
         # Cold duplicates spanning multiple atomic ranges in the same step.
         shared: dict[str, tuple[int, int]] = {}
         misses: dict[str, int] = {}
@@ -655,7 +689,7 @@ class Scheduler(SchedulerInterface):
         chunk = min(threshold or target_capacity, target_capacity)
         step_start = computed
         step_end = computed + chunk
-        for start, end in self._whole_mm_spans(request, computed):
+        for start, end in self._whole_mm_spans(request, computed, plan):
             if end - start > target_capacity:
                 return None
             lo, hi = get_mm_features_in_window(features, start=start, end=end)
@@ -675,7 +709,7 @@ class Scheduler(SchedulerInterface):
                 first_end.setdefault(feature.identifier, pos.offset + pos.length)
                 hit_pins[feature.identifier] = pos.offset + pos.length
 
-            cold = first_end.keys() - resident
+            cold = first_end.keys() - pinned.keys() - freeable.keys()
             cost = sum(
                 sizes[key]
                 for key in cold
@@ -689,11 +723,7 @@ class Scheduler(SchedulerInterface):
                 step_end = step_start + chunk
                 misses.clear()
                 compute = 0
-                pinned = {
-                    key: stop
-                    for key, stop in pinned.items()
-                    if stop + lookahead > step_start
-                }
+                release_before(step_start)
             slots = sum(sizes[key] for key in pinned.keys() | first_end.keys())
             if (
                 end - step_start > target_capacity
@@ -706,11 +736,7 @@ class Scheduler(SchedulerInterface):
                 step_end = start + chunk
                 misses.clear()
                 compute = 0
-                pinned = {
-                    key: stop
-                    for key, stop in pinned.items()
-                    if stop + lookahead > start
-                }
+                release_before(start)
                 slots = sum(sizes[key] for key in pinned.keys() | first_end.keys())
                 if slots > cache.cache_size or cost > self.max_num_encoder_input_tokens:
                     return None
@@ -718,32 +744,57 @@ class Scheduler(SchedulerInterface):
             step_end = max(step_end, end)
             compute += cost
             for key, stop in first_end.items():
+                freeable.pop(key, None)
                 if key in cold:
+                    shared.pop(key, None)
                     misses[key] = start
                     pinned[key] = stop
                 elif key in misses:
+                    # Cold duplicates pin only the first position. A hit
+                    # would instead keep the last position in hit_pins.
                     shared[key] = misses[key], end
                 else:
                     pinned[key] = hit_pins[key]
 
-            # Any old unpinned entry larger than the remaining space must
-            # have been evicted. A later use will be a new cold allocation.
-            resident = {
-                key
-                for key in resident
-                if key in pinned or sizes[key] + slots <= cache.cache_size
-            }
-            resident.update(cold)
+            # Protect all hits in the span before evicting for the misses.
+            occupied = slots + sum(freeable.values())
+            while occupied > cache.cache_size:
+                _, evicted = freeable.popitem(last=False)
+                occupied -= evicted
             hit_slots = sum(sizes[key] for key in hit_pins)
             peak = max(peak, hit_slots)
             if hit_slots > cache.cache_size:
                 # This step only fits if earlier duplicates share a cold
                 # allocation. Preserve that group even under live pressure.
                 for key in hit_pins.keys() - pinned.keys():
+                    cold_until[key] = hit_pins[key]
                     if key in shared:
                         left, right = shared[key]
                         groups[left] = max(groups.get(left, 0), right)
-        return _EncoderReservation(min(peak, cache.cache_size), groups)
+        return _EncoderReservation(min(peak, cache.cache_size), groups, cold_until)
+
+    def _clip_before_reserved_images(
+        self, request: Request, computed: int, count: int
+    ) -> int:
+        # Even a single-step prefill can turn a planned miss into a hit
+        # with a longer pin lifetime. Leave unrelated images schedulable.
+        protected = {
+            key
+            for owner, plan in self._mm_encoder_reservations.items()
+            for key, stop in plan.cold_until.items()
+            if owner.num_computed_tokens < stop
+        }
+        if protected:
+            for feature in request.mm_features:
+                pos = feature.mm_position
+                if pos.offset + pos.length <= computed:
+                    continue
+                if feature.identifier in protected:
+                    return min(
+                        count,
+                        max(0, pos.offset - self.num_prefill_lookahead - computed),
+                    )
+        return count
 
     def _mm_chunk_boundary(
         self,
@@ -1469,6 +1520,10 @@ class Scheduler(SchedulerInterface):
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
+                        if whole_mm and self._mm_encoder_reservations:
+                            num_new_tokens = self._clip_before_reserved_images(
+                                request, num_computed_tokens, num_new_tokens
+                            )
                         if not self.is_encoder_decoder:
                             prior_encoder_pins = (
                                 self.encoder_cache_manager.get_cached_input_ids(
@@ -1524,7 +1579,7 @@ class Scheduler(SchedulerInterface):
                                 encoder_inputs_to_schedule = []
                                 external_load_encoder_input = []
                                 new_encoder_compute_budget = encoder_compute_budget
-                                encoder_plan = _EncoderReservation(0, {})
+                                encoder_plan = _EncoderReservation(0, {}, {})
                         num_new_tokens = prefix
                     if num_new_tokens == 0:
                         if prior_encoder_pins is not None:
