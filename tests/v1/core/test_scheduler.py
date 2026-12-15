@@ -7439,6 +7439,220 @@ def test_mm_prefill_duplicate_becomes_hit_during_competition(source):
     )
 
 
+def _image_turn(req_id, text_tokens, images="", *, size=576, resumable=True):
+    (req,) = create_requests(
+        1,
+        text_tokens + len(images) * size,
+        req_ids=[req_id],
+        max_tokens=1,
+        mm_hashes_list=[list(images)],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=text_tokens + i * size, length=size)
+                for i in range(len(images))
+            ]
+        ],
+    )
+    req.resumable = resumable
+    return req
+
+
+def _queue_final_turn(scheduler, update):
+    scheduler.add_request(update)
+    scheduler.add_request(_image_turn(update.request_id, 1, resumable=False))
+
+
+def _drive_image_turns(scheduler, *requests):
+    for _ in range(16):
+        step = scheduler.schedule()
+        _model_output(
+            scheduler,
+            step,
+            [
+                [] if scheduler.requests[rid].is_prefill_chunk else [42]
+                for rid in step.num_scheduled_tokens
+            ],
+        )
+        if all(r.is_finished() for r in requests):
+            break
+    assert [list(r.output_token_ids) for r in requests] == [[42]] * len(requests)
+
+
+@pytest.mark.parametrize("pressure", ["slots", "yield", "kv", "rome"])
+def test_mm_prefill_deferred_prefix_leaves_room_for_other_holder(pressure, monkeypatch):
+    rome = pressure == "rome"
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
+    monkeypatch.setattr(
+        "vllm.config.parallel.current_platform.device_count", lambda: 24
+    )
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=4096,
+        max_num_seqs=16 if rome else 3 if pressure == "kv" else 2,
+        max_num_batched_tokens=2048 if rome else 1200,
+        num_blocks=149 if pressure == "kv" else 10000,
+        block_size=16,
+        disable_chunked_mm_input=True,
+        enable_prefix_caching=True,
+        use_v2_model_runner=True,
+        async_scheduling=True,
+        pipeline_parallel_size=6 if rome else 1,
+        num_speculative_tokens=4 if rome else None,
+        speculative_method="ngram_gpu" if rome else None,
+        parallel_drafting=rome,
+    )
+    scheduler.num_prefill_lookahead = 1
+    if rome:
+        spec = scheduler.vllm_config.speculative_config
+        spec.method = "dspark"
+        spec.draft_model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(sample_from_anchor=True)
+        )
+        scheduler.num_lookahead_tokens = scheduler.vllm_config.num_lookahead_tokens
+        scheduler.skip_idle_steps = True
+        for i in range(14):
+            scheduler.add_request(_image_turn(f"park{i}", 1))
+    size = 274 if rome else 576
+    a = _image_turn("a", 0, "a", size=size)
+    c = _image_turn("c", 0, "c", size=size)
+    b = _image_turn("b", 49, "1234567" if rome else "12", size=size, resumable=False)
+    for req in [c, a] if pressure == "yield" else [a, c]:
+        scheduler.add_request(req)
+    first = scheduler.schedule()
+    # B holds the encoder reservation. A can advance seven text tokens,
+    # but C needs the last slot or KV block to release its pin for B.
+    scheduler.add_request(b)
+    _queue_final_turn(
+        scheduler, _image_turn("a", 8, "defghi" if rome else "d", size=size)
+    )
+    _queue_final_turn(scheduler, _image_turn("c", 1160 if pressure == "kv" else 8))
+    _model_output(scheduler, first, [[42] for _ in first.num_scheduled_tokens])
+    if pressure == "yield":
+        prefix = scheduler.schedule()
+        assert prefix.num_scheduled_tokens == {"b": 48, "a": 7}
+        _model_output(scheduler, prefix, [[], []])
+        blocks = scheduler.kv_cache_manager.get_block_ids("a")
+        idle = scheduler.schedule()
+        assert idle.preempted_req_ids == {"a"}
+        assert a.status == RequestStatus.WAITING
+        assert a.num_computed_tokens == size + 7
+        assert scheduler.kv_cache_manager.get_block_ids("a") == blocks
+        _model_output(scheduler, idle, [])
+    _drive_image_turns(scheduler, a, b, c)
+    assert a.num_preemptions == c.num_preemptions == 0
+
+
+def test_mm_prefill_two_continuations_need_each_others_kv():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=2048,
+        max_num_batched_tokens=1200,
+        num_blocks=74,
+        block_size=16,
+        disable_chunked_mm_input=True,
+        use_v2_model_runner=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    streams = [_image_turn(key, 0, key) for key in ("x", "y")]
+    for stream in streams:
+        scheduler.add_request(stream)
+    _model_output(scheduler, scheduler.schedule(), [[42], [42]])
+    # Only one KV block is free. Each continuation needs two.
+    for stream in streams:
+        _queue_final_turn(scheduler, _image_turn(stream.request_id, 32))
+    _drive_image_turns(scheduler, *streams)
+    assert sum(s.num_preemptions for s in streams) == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_mm_prefill_replay_requires_full_prompt_fit(reverse):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=4096,
+        max_num_batched_tokens=1200,
+        disable_chunked_mm_input=True,
+        use_v2_model_runner=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    a = _image_turn("a", 0, "x")
+    b = _image_turn("b", 0, "xy")
+    for stream in [b, a] if reverse else [a, b]:
+        scheduler.add_request(stream)
+        _model_output(scheduler, scheduler.schedule(), [[42]])
+    # Only A's two images can be replayed together. Resetting B would
+    # turn its previously computed prefix into an impossible 1728-token span.
+    _queue_final_turn(scheduler, _image_turn("a", 0, "z"))
+    _queue_final_turn(scheduler, _image_turn("b", 0, "w"))
+    _drive_image_turns(scheduler, a, b)
+    assert (a.num_preemptions, b.num_preemptions) == (1, 0)
+
+
+@pytest.mark.parametrize("cadence", [False, True])
+def test_mm_prefill_no_replay_for_parked_peer_or_pp_cadence(cadence):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=2048,
+        max_num_batched_tokens=1200,
+        max_num_seqs=16 if cadence else 2,
+        async_scheduling=True,
+        use_v2_model_runner=True,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    scheduler.pp_size = 6 if cadence else 1
+    stream = _image_turn("s", 0, "s")
+    peer = _image_turn("peer", 0, "p", resumable=not cadence)
+    if cadence:
+        peer.max_tokens = 2
+    scheduler.add_request(stream)
+    scheduler.add_request(peer)
+    if cadence:
+        scheduler.add_request(_image_turn("b", 49, "b", resumable=False))
+    first = scheduler.schedule()
+    _model_output(scheduler, first, [[42], [42]] + ([[]] if cadence else []))
+    _queue_final_turn(scheduler, _image_turn("s", 1, "z"))
+    idle = scheduler.schedule()
+    assert not idle.num_scheduled_tokens
+    assert stream.num_preemptions == 0
+    assert stream.num_computed_tokens == 576
+
+
+@pytest.mark.parametrize("reuse", ["a", "b"])
+def test_mm_prefill_fifo_releases_by_last_use(reuse):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=4096,
+        max_num_batched_tokens=1200,
+        long_prefill_token_threshold=16,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=600)
+    scheduler.max_num_encoder_input_tokens = 300
+    # In [hit A, miss B, hit A] the last pin on A expires after B.
+    # C must evict B, leaving only enough compute for D if A is reused.
+    (req,) = create_requests(
+        1,
+        2180,
+        max_tokens=1,
+        mm_hashes_list=[list("aabac" + reuse + "d")],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=o, length=300)
+                for o in (0, 320, 620, 920, 1240, 1580, 1880)
+            ]
+        ],
+    )
+    scheduler.add_request(req)
+    if reuse == "a":
+        _drive_image_turns(scheduler, req)
+    else:
+        step = scheduler.schedule()
+        assert not step.num_scheduled_tokens
+        _model_output(scheduler, step, [])
+        assert req.status == RequestStatus.FINISHED_ERROR
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("queued_update", [False, True])
 def test_mm_prefill_streaming_pin_holder_can_resume(async_scheduling, queued_update):
@@ -8016,6 +8230,7 @@ def test_mm_prefill_group_survives_soft_threshold(threshold):
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
         max_num_batched_tokens=650,
+        max_num_seqs=64,
         max_model_len=2048,
         long_prefill_token_threshold=threshold,
         disable_chunked_mm_input=True,
@@ -8033,13 +8248,59 @@ def test_mm_prefill_group_survives_soft_threshold(threshold):
             ]
         ],
     )
+    # 50 decodes leave just 600 tokens, one short of the required
+    # group. Without group clipping the first 200 tokens run alone.
+    for text in create_requests(
+        50, 1, req_ids=[f"d{i}" for i in range(50)], max_tokens=2
+    ):
+        scheduler.add_request(text)
+    _model_output(scheduler, scheduler.schedule(), [[42]] * 50)
     scheduler.add_request(request)
+    busy = scheduler.schedule()
+    assert len(busy.num_scheduled_tokens) == 50
+    assert request.request_id not in busy.num_scheduled_tokens
+    _model_output(scheduler, busy, [[42]] * 50)
     for inputs in [[0], [3, 4, 5]]:
         step = scheduler.schedule()
         assert step.num_scheduled_tokens == {"0": 601}
         assert step.scheduled_encoder_inputs == {"0": inputs}
         _model_output(scheduler, step, [[] if request.is_prefill_chunk else [42]])
     assert list(request.output_token_ids) == [42]
+
+
+def test_mm_prefill_cold_group_excludes_already_running_image():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=1800,
+        max_model_len=4096,
+        long_prefill_token_threshold=600,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.num_prefill_lookahead = 1
+    earlier = _image_turn("earlier", 1201, "a", resumable=False)
+    scheduler.add_request(earlier)
+    _model_output(scheduler, scheduler.schedule(), [[]])
+    assert earlier.status == RequestStatus.RUNNING
+    (owner,) = create_requests(
+        1,
+        4066,
+        max_tokens=1,
+        mm_hashes_list=[list("aaabcd")],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=o, length=576)
+                for o in (601, 1178, 1754, 2331, 2907, 3483)
+            ]
+        ],
+    )
+    plan = scheduler._plan_whole_mm_prefill(owner, 0, 1800)
+    assert plan is not None and plan.cold_until == {"a": 2330}
+    assert plan.slots == scheduler.encoder_cache_manager.cache_size
+    scheduler.add_request(owner)
+    # Both text chunks would fit. The earlier reservation excludes the
+    # new cold group while the competing image is still to come.
+    assert scheduler.schedule().num_scheduled_tokens == {"earlier": 600}
+    assert owner.status == RequestStatus.WAITING
 
 
 @pytest.mark.parametrize("competitor", ["a", "other"])

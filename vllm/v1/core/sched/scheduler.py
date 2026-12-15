@@ -591,6 +591,47 @@ class Scheduler(SchedulerInterface):
         for i in manager.get_cached_input_ids(request) - prior:
             manager.free_encoder_input(request, i)
 
+    def _recover_stream_cycle(
+        self,
+        blocked: list[Request],
+        skipped: RequestQueue,
+        target_capacity: int,
+        timestamp: float,
+    ) -> None:
+        """Free at most one resource after an idle continuation scan."""
+        if self._has_decode_awaiting_cadence():
+            return
+        # A drained text prefix can yield its worker slot without giving
+        # up KV. It has no pin left, so won't get another prefix bypass.
+        if self._ready_encoder_pin_holders():
+            for req, reservation in self._mm_encoder_reservations.items():
+                if (
+                    not reservation.slots
+                    and req.resumable
+                    and req.is_prefill_chunk
+                    and not req.num_in_flight_tokens
+                    and not self.encoder_cache_manager.get_cached_input_ids(req)
+                ):
+                    self.running.remove(req)
+                    self._inflight_prefills.discard(req)
+                    del self._mm_encoder_reservations[req]
+                    self.reset_preempted_req_ids.add(req.request_id)
+                    req.status = RequestStatus.WAITING
+                    self.waiting.add_request(req)
+                    return
+
+        # An appended image can fit with the old KV but be impossible
+        # to replay from zero. Only reset a holder that can be re-added.
+        for req in reversed(blocked):
+            if (
+                req.resumable
+                and not req.num_in_flight_tokens
+                and self._plan_whole_mm_prefill(req, 0, target_capacity) is not None
+            ):
+                skipped.remove_request(req)
+                self._preempt_request(req, timestamp)
+                return
+
     def _whole_mm_spans(
         self, request: Request, computed: int, plan: _EncoderReservation | None = None
     ) -> Iterator[tuple[int, int]]:
@@ -672,7 +713,8 @@ class Scheduler(SchedulerInterface):
                 freeable.setdefault(key, sizes[key])
 
         def release_before(boundary: int) -> None:
-            for key, stop in list(pinned.items()):
+            # A later hit can extend a pin past a key inserted after it.
+            for key, stop in sorted(pinned.items(), key=lambda item: item[1]):
                 if stop + lookahead <= boundary:
                     freeable[key] = sizes[key]
                     del pinned[key]
@@ -776,8 +818,10 @@ class Scheduler(SchedulerInterface):
     def _clip_before_reserved_images(
         self, request: Request, computed: int, count: int
     ) -> int:
-        # Even a single-step prefill can turn a planned miss into a hit
-        # with a longer pin lifetime. Leave unrelated images schedulable.
+        # A cold group reserves the full cache. Other multi-step prefills
+        # cannot hold a positive reservation at the same time, and deferred
+        # streams must reserve before encoding. Single-step admissions can
+        # still warm an image and extend its pin lifetime, so clip them here.
         protected = {
             key
             for owner, plan in self._mm_encoder_reservations.items()
@@ -1211,7 +1255,7 @@ class Scheduler(SchedulerInterface):
             bypassed: Request | None = None
             step_skipped_waiting = create_request_queue(self.policy)
             resume_ids = self._ready_encoder_pin_holders() if hold_admission else None
-            replay_holder: Request | None = None
+            blocked_holders: list[Request] = []
 
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
                 if (
@@ -1240,7 +1284,9 @@ class Scheduler(SchedulerInterface):
                     # A text prefix of a competing image could take the
                     # last slot and then wait on a pin whose holder needs
                     # that very slot to resume.
-                    resume_ids = self._ready_encoder_pin_holders() or None
+                    resume_ids = (
+                        self._ready_encoder_pin_holders() - {request_id} or None
+                    )
                 if resume_ids is not None:
                     # Keep strict priority even if no holder can run this
                     # step. A text bypass could take the last KV block a
@@ -1416,6 +1462,7 @@ class Scheduler(SchedulerInterface):
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
                 prior_encoder_pins = None
+                reserved_blocks = 0
 
                 if load_kv_async:
                     if bypassed is not None:
@@ -1591,6 +1638,18 @@ class Scheduler(SchedulerInterface):
                                 external_load_encoder_input = []
                                 new_encoder_compute_budget = encoder_compute_budget
                                 encoder_plan = _EncoderReservation(0, {}, {})
+                                # Keep enough KV for another ready holder
+                                # to finish and release its own pin.
+                                reserved_blocks = min(
+                                    (
+                                        self._request_remaining_blocks(
+                                            self.requests[rid]
+                                        )
+                                        for rid in self._ready_encoder_pin_holders()
+                                        if rid != request_id
+                                    ),
+                                    default=0,
+                                )
                         num_new_tokens = prefix
                     if num_new_tokens == 0:
                         if prior_encoder_pins is not None:
@@ -1603,13 +1662,8 @@ class Scheduler(SchedulerInterface):
                             if holders:
                                 resume_ids = holders
                         if resume_ids is not None:
-                            if (
-                                prior_encoder_pins
-                                and request.resumable
-                                and not request.num_in_flight_tokens
-                                and whole_mm
-                            ):
-                                replay_holder = request
+                            if prior_encoder_pins and whole_mm:
+                                blocked_holders.append(request)
                             step_skipped_waiting.prepend_request(
                                 request_queue.pop_request()
                             )
@@ -1640,7 +1694,6 @@ class Scheduler(SchedulerInterface):
                         for i in encoder_inputs_to_schedule
                     )
 
-                reserved_blocks = 0
                 if load_kv_async:
                     # An async load holds its blocks for the whole transfer with
                     # no forward progress and isn't preemptible here. Admit it
@@ -1679,6 +1732,8 @@ class Scheduler(SchedulerInterface):
                         if holders:
                             resume_ids = holders
                     if resume_ids is not None:
+                        if not load_kv_async and whole_mm and prior_encoder_pins:
+                            blocked_holders.append(request)
                         step_skipped_waiting.prepend_request(
                             request_queue.pop_request()
                         )
@@ -1806,12 +1861,13 @@ class Scheduler(SchedulerInterface):
                     self._mm_text_bypass_used.add(bypassed)
                     break
 
-            # With no safe prefix and no other progress, two continuations
-            # can each need the other's pin. Replay at most one per idle
-            # step. A replay has no pins, so cannot be picked again.
-            if replay_holder is not None and not num_scheduled_tokens:
-                step_skipped_waiting.remove_request(replay_holder)
-                self._preempt_request(replay_holder, scheduled_timestamp)
+            if not num_scheduled_tokens and (hold_admission or blocked_holders):
+                self._recover_stream_cycle(
+                    blocked_holders,
+                    step_skipped_waiting,
+                    target_capacity,
+                    scheduled_timestamp,
+                )
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_waiting:
