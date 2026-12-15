@@ -319,7 +319,7 @@ class PPHandler:
         slot = self.queue.popleft()
         # Reserve this step's slot; `receive` overwrites it if applicable.
         self.queue.append(None)
-        assert not isinstance(slot, DeferredRecv), "posted by the previous step"
+        assert not isinstance(slot, DeferredRecv), "posted before consumption"
         if slot is None:
             return None
 
@@ -422,10 +422,10 @@ class PPHandler:
             self.queue[self.rank_in_group] = self._post_recv(slot)
 
     def flush_receives(self) -> None:
-        """Match every broadcast before idle, without advancing the PP queue."""
-        for i, slot in enumerate(self.queue):
+        """Post all deferred receives without advancing the PP queue."""
+        for index, slot in enumerate(self.queue):
             if isinstance(slot, DeferredRecv):
-                self.queue[i] = self._post_recv(slot)
+                self.queue[index] = self._post_recv(slot)
 
     def _post_recv(self, recv: DeferredRecv) -> PendingRecv:
         num_reqs = recv.num_reqs

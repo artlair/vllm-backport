@@ -5,15 +5,18 @@ sampled-token / draft-token relay under spec decode."""
 
 from collections import deque
 from contextlib import nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
 
 from vllm.distributed.parallel_state import GroupCoordinator, _split_tensor_dict
 from vllm.sequence import IntermediateTensors
+from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker import gpu_model_runner, gpu_worker
 from vllm.v1.worker.gpu import model_runner, pp_utils
 from vllm.v1.worker.gpu.pp_utils import PPHandler
@@ -1104,7 +1107,7 @@ def test_defer_sampled_receive_until_before_consume(monkeypatch, depth):
         assert len(calls) == 3
         handler.get_prev_sampled_outputs()
         handler.receive(make_input_batch(needs_sample=False))
-    assert [tuple(t.shape) for t in calls[3:]] == [(3, 5), (2, 4), (3, 4)]
+    assert [tuple(tensor.shape) for tensor in calls[3:]] == [(3, 5), (2, 4), (3, 4)]
     outputs = handler.get_prev_sampled_outputs()
     assert outputs is not None
     assert (outputs["broadcast_drafts"] == 7).all()
@@ -1156,47 +1159,47 @@ def test_pp_flush_before_idle_and_resume(monkeypatch, depth, rank, pause):
     )
     calls = record_broadcasts(monkeypatch, fill_value=7)
     batches = [1, 3, 5, 2, 6, 4, 7, 2, 1, 5, 4, 2, 6, 3]
-    for i, size in enumerate(batches):
+    for step, size in enumerate(batches):
         prev = handler.get_prev_sampled_outputs()
-        if i >= depth:
-            assert prev["sampled_tokens"].shape == (batches[i - depth], 5)
+        if step >= depth:
+            assert prev["sampled_tokens"].shape == (batches[step - depth], 5)
         handler.receive(make_input_batch(size))
         # The first receive initializes the communicator immediately.
-        assert len(calls) == 3 * max(1, i + 1 - (depth - 1 - rank))
+        assert len(calls) == 3 * max(1, step + 1 - (depth - 1 - rank))
 
-    runner = Mock(pp_handler=handler)
-    runner._no_forward = model_runner.GPUModelRunner._no_forward.__get__(runner)
-    runner.kv_connector.no_forward.return_value = None
-    runner.ec_connector.no_forward.return_value.ec_connector_output = None
-    runner.req_states.draft_tokens = None
-    runner.update_pp_decode_requests = (
-        model_runner.GPUModelRunner.update_pp_decode_requests.__get__(runner)
-    )
     if pause:
         worker = object.__new__(gpu_worker.Worker)
-        worker.model_runner = runner
+        worker.model_runner = SimpleNamespace(pp_handler=handler)
         worker.synchronize_device()
     else:
+        runner = Mock(pp_handler=handler)
+        runner._no_forward = model_runner.GPUModelRunner._no_forward.__get__(runner)
+        runner.kv_connector.no_forward.return_value = None
+        runner.ec_connector.no_forward.return_value.ec_connector_output = None
+        runner.req_states.draft_tokens = None
+        runner.update_pp_decode_requests = (
+            model_runner.GPUModelRunner.update_pp_decode_requests.__get__(runner)
+        )
         model_runner.GPUModelRunner.execute_model(
             runner, SimpleNamespace(total_num_scheduled_tokens=0)
         )
     assert len(calls) == 3 * len(batches)
-    for i, size in enumerate(batches):
-        tokens, counts, drafts = calls[3 * i : 3 * i + 3]
+    for batch_idx, size in enumerate(batches):
+        tokens, counts, drafts = calls[3 * batch_idx : 3 * batch_idx + 3]
         assert tokens.shape == (size, 5) and tokens.dtype == torch.int64
         assert counts.shape == (2, (size + 3) // 4 * 4) and counts.dtype == torch.int32
         assert drafts.shape == (size, 4) and drafts.dtype == torch.int64
     # A pause consumes no slot. A zero-token scheduler step consumes one.
     remaining = depth if pause else depth - 1
     resumed = list(range(1, depth + 1))
-    for i, size in enumerate(resumed):
+    for step, size in enumerate(resumed):
         prev = handler.get_prev_sampled_outputs()
-        if i < remaining:
-            assert prev["sampled_tokens"].shape == (batches[i - remaining], 5)
+        if step < remaining:
+            assert prev["sampled_tokens"].shape == (batches[step - remaining], 5)
         else:
             assert prev is None
         handler.receive(make_input_batch(size))
-        due = max(0, i + 1 - (depth - 1 - rank))
+        due = max(0, step + 1 - (depth - 1 - rank))
         assert len(calls) == 3 * (len(batches) + due)
     handler.flush_receives()
     assert len(calls) == 3 * (len(batches) + depth)
@@ -1205,10 +1208,6 @@ def test_pp_flush_before_idle_and_resume(monkeypatch, depth, rank, pause):
 
 
 def _nccl_relay_rank(rank: int, depth: int, port: int):
-    from datetime import timedelta
-
-    import torch.distributed as dist
-
     torch.cuda.set_device(rank)
     dist.init_process_group(
         backend="nccl",
@@ -1259,17 +1258,22 @@ def _nccl_relay_rank(rank: int, depth: int, port: int):
 @requires_cuda
 @pytest.mark.parametrize(
     "depth",
-    [pytest.param(d, marks=pytest.mark.distributed(num_gpus=d)) for d in (2, 4, 6)],
+    [
+        pytest.param(depth, marks=pytest.mark.distributed(num_gpus=depth))
+        for depth in (2, 4, 6)
+    ],
 )
 def test_deferred_receive_drains_before_nccl_idle(depth):
     """Wrap the PP queue, go idle and verify the last in-flight drafts."""
-    from vllm.utils.network_utils import get_open_port
-
     if torch.cuda.device_count() < depth:
         pytest.skip(f"Requires {depth} GPUs")
     torch.multiprocessing.spawn(
         _nccl_relay_rank, args=(depth, get_open_port()), nprocs=depth
     )
+
+
+def _call_names(events: Mock) -> list[str]:
+    return [call[0] for call in events.mock_calls]
 
 
 def test_worker_flushes_before_profiler_and_checkpoint(monkeypatch):
@@ -1285,13 +1289,13 @@ def test_worker_flushes_before_profiler_and_checkpoint(monkeypatch):
     )
     worker.rank = 0
     monkeypatch.setattr(
-        "vllm.distributed.utils.get_worker_rank_suffix", lambda **kw: "0"
+        "vllm.distributed.utils.get_worker_rank_suffix", lambda **kwargs: "0"
     )
     worker.profile(is_start=True)
     worker.annotate_profile(None)
     worker.profile(is_start=False)
     worker.checkpoint_prepare()
-    assert [call[0] for call in events.mock_calls] == [
+    assert _call_names(events) == [
         "handler.flush_receives",
         "profiler.start",
         "handler.flush_receives",
@@ -1306,6 +1310,7 @@ def test_worker_flushes_before_profiler_and_checkpoint(monkeypatch):
 @pytest.mark.parametrize("active", [True, False])
 def test_pp_profile_transition_before_activation_receive(pp_worker, active):
     worker, group = pp_worker
+    # Restore Worker.annotate_profile shadowed by the pp_worker fixture.
     del worker.annotate_profile
     worker.use_v2_model_runner = True
     worker.vllm_config.parallel_config.pipeline_parallel_size = 6
@@ -1319,7 +1324,7 @@ def test_pp_profile_transition_before_activation_receive(pp_worker, active):
     events.receive.return_value = ({"__pp_step_id__": 1}, [], [])
     worker.execute_model(SimpleNamespace(total_num_scheduled_tokens=4))
     expected = ["handler.flush_receives"] if active else []
-    assert [call[0] for call in events.mock_calls] == expected + [
+    assert _call_names(events) == expected + [
         "profiler.step",
         "receive",
     ]
@@ -1341,7 +1346,7 @@ def test_pp_flush_before_sleep_wake_and_shutdown(monkeypatch):
     worker._sleep_saved_draft_buffers = {}
     worker.sleep()
     worker.wake_up()
-    assert [call[0] for call in events.mock_calls] == [
+    assert _call_names(events) == [
         "sync",
         "handler.flush_receives",
         "sync",
